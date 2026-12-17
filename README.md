@@ -26,6 +26,21 @@ keyboard and screen are never touched.
   this server dies (crash, kill, EOF) the kernel kills its apps with it.
   Consequence for clients: after an app exits, the next MCP call sees the
   server gone; call `launch` again to start a new session.
+- **The window set is the apps', and something is always active.**
+  `list_windows` (and the window list `launch` returns) is scoped to the
+  processes this server launched plus any windows they own — message boxes,
+  owned dialogs, even windows another process hosts through the owner chain;
+  anything else on the agent desktop is disregarded. When more than one window
+  is shown they are all returned, unless a tool call names a specific `hwnd`.
+  The frontmost window — the desktop's active one — is marked `[front]`.
+  Activation is real, not simulated: a desktop foregrounds a window the moment
+  its app shows it (the app receives `WM_ACTIVATE`/`WM_SETFOCUS` on its own),
+  and wintest keeps the invariant by tracking the front and forcing activation
+  only when the front genuinely changes. The desktop's foreground/focus state
+  cannot be read back from the agent thread (`GetForegroundWindow` returns
+  NULL there, `GetGUIThreadInfo` fails), so wintest never re-asserts
+  activation blindly: `SetForegroundWindow` on a window that already *is* the
+  desktop's foreground makes win32k cycle `WM_NCACTIVATE` for seconds.
 - **Capture** grabs the window's DWM extended frame bounds into a 32-bpp
   top-down DIB via `PrintWindow(PW_RENDERFULLCONTENT)` (falling back to
   `BitBlt` from `GetWindowDC` when the app paints nothing), downscales with a
@@ -78,7 +93,7 @@ The agent works entirely in **screenshot-pixel space**:
 | Tool | Properties |
 | --- | --- |
 | `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early if the process exits without a window) |
-| `list_windows` | — |
+| `list_windows` | — (the apps' window set; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd*` |
 | `capture` | `hwnd*`, `fps` (default 5, max 10), `frames` (default 5, max 20) |
 | `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space) |
@@ -92,7 +107,7 @@ The agent works entirely in **screenshot-pixel space**:
 | `minimize_window` | `hwnd*` |
 | `maximize_window` | `hwnd*` |
 | `restore_window` | `hwnd*` |
-| `bring_to_front` | `hwnd*` (best effort — a private desktop has no system foreground window) |
+| `bring_to_front` | `hwnd*` (best effort: z-order to the top plus an attach-based `SetForegroundWindow`) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
@@ -145,8 +160,8 @@ A desktop name already owned by a process in another security context cannot
 be opened, so two servers at different integrity levels need different names.
 
 The server logs its lifecycle to stderr: the pid and desktop at startup, the
-app-exit watch firing, and the loop ending (stdin EOF, `shutdown`, or the
-app-exit stop hook).
+front window it is keeping active, the app-exit watch firing, and the loop
+ending (stdin EOF, `shutdown`, or the app-exit stop hook).
 
 ## Testing
 
@@ -166,8 +181,13 @@ app-exit stop hook).
 
 - Message-based input (see above): no raw-input apps, no global hotkeys, no
   system dialogs.
-- A private desktop has no system foreground window; `bring_to_front` only
-  reorders the agent desktop's z-order.
+- The agent desktop's foreground/focus state cannot be read back from the
+  agent thread, so activation is enforced on front changes rather than
+  continuously verified, and `bring_to_front` stays best effort.
+- Launching a binary written moments ago can transiently fail with
+  `CreateProcess error 2` on machines with aggressive real-time scanning (seen
+  on this development machine); the error names the command line, and a retry
+  usually succeeds.
 - Some apps misbehave on a non-input desktop. Store stubs (the modern
   `notepad.exe`) never show a window there; `C:/Windows/System32/charmap.exe`
   is a reliable target but starts slowly — give it a generous `wait_ms`.

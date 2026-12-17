@@ -70,9 +70,10 @@ wintest_detach (DWORD tid)
 int
 wintest_window_bring_to_front (HWND hwnd)
 {
-	//NOTE: a private desktop has no system foreground window (SetForeground-
-	//NOTE: Window fails there), so this is best-effort: reorder to the top of
-	//NOTE: the agent desktop's z-order and try the foreground attach anyway.
+	//NOTE: the agent desktop has its own foreground state (foreground is
+	//NOTE: per-desktop), but it cannot be read back from this thread, so this
+	//NOTE: is best-effort: reorder to the top of the agent desktop's z-order
+	//NOTE: and try the foreground attach anyway.
 	DWORD tid = wintest_attach_foreground (hwnd);
 	BringWindowToTop (hwnd);
 	wintest_detach (tid);

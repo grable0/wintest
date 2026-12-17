@@ -347,12 +347,29 @@ wintest_list_windows (struct wintest_window* out, size_t cap)
 	//NOTE: GetLastError()==0 (verified); the count is what matters.
 	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
 	if (ctx.overflow) return -1;
-	//NOTE: the frontmost window of the set is the one no window precedes in
-	//NOTE: z-order: the desktop's de facto active window. At most one.
+	//NOTE: the frontmost window of the set: the one with no set member above
+	//NOTE: it in z-order. Walking only until the next set member matters:
+	//NOTE: invisible windows above the set would otherwise hide it (a bare
+	//NOTE: GW_HWNDPREV == NULL test marked nothing).
 	for (ssize_t i = 0; i < ctx.n; i++)
 		out[i].front = false;
 	for (ssize_t i = 0; i < ctx.n; i++) {
-		if (GetWindow (out[i].hwnd, GW_HWNDPREV) == NULL) {
+		bool above = false;
+		HWND w = GetWindow (out[i].hwnd, GW_HWNDPREV);
+		for (int k = 0; w && k < 128; k++) {
+			bool in_set = false;
+			for (ssize_t j = 0; j < ctx.n; j++)
+				if (out[j].hwnd == w) {
+					in_set = true;
+					break;
+				}
+			if (in_set) {
+				above = true;
+				break;
+			}
+			w = GetWindow (w, GW_HWNDPREV);
+		}
+		if (!above) {
 			out[i].front = true;
 			break;
 		}
@@ -361,20 +378,25 @@ wintest_list_windows (struct wintest_window* out, size_t cap)
 }
 
 
-//NOTE: the activation invariant. Foreground and focus are per-desktop, and the
-//NOTE: agent thread is attached to the agent desktop, so from here these calls
-//NOTE: act on that desktop's own foreground/focus state and never touch the
-//NOTE: user's. After every job and on every idle tick: whichever window of the
-//NOTE: session's apps is frontmost becomes the desktop's foreground, and its
-//NOTE: thread gets a focused window when it holds none — so something the agent
-//NOTE: is watching is always active, and an app that checks GetForegroundWindow
-//NOTE: or its own focus sees itself active. Nothing is simulated; if the app
-//NOTE: changes the front (a message box opens), we put it back.
+//NOTE: the activation invariant. Foreground and focus are per-desktop: the
+//NOTE: agent thread is attached to the agent desktop, so activation calls made
+//NOTE: here act on that desktop's own state and never touch the user's. What
+//NOTE: makes a window active for real is the desktop foregrounding it when the
+//NOTE: app shows it — verified: a freshly shown window receives WM_ACTIVATE
+//NOTE: and WM_SETFOCUS with no help from us. Reading that state back from here
+//NOTE: is impossible (GetForegroundWindow returns NULL and GetGUIThreadInfo
+//NOTE: fails for the agent thread), and SetForegroundWindow on a window that
+//NOTE: already is the desktop's foreground leaves win32k cycling WM_NCACTIVATE
+//NOTE: for seconds. So: mark the frontmost window and log it every tick, and
+//NOTE: only force activation on a genuine front change that is not the session's
+//NOTE: first window — a message box opening, the app switching windows — where
+//NOTE: the new front may not have been foregrounded on its own. Nothing is
+//NOTE: simulated; the app's own activation messages prove the invariant.
 static void
 wintest_keep_focus (void)
 {
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
-	static HWND wlast_front;	// lifecycle log: only when the front changes
+	static HWND wlast_front;
 	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
 	if (n <= 0) return;
 	HWND front = wins[0].hwnd;
@@ -383,37 +405,32 @@ wintest_keep_focus (void)
 			front = wins[i].hwnd;
 			break;
 		}
-	if (GetForegroundWindow () != front) {
-		SetForegroundWindow (front);
-		if (GetForegroundWindow () != front) {
-			//NOTE: the foreground lock can refuse a background caller:
-			//NOTE: share the current foreground thread's input queue,
-			//NOTE: retry, and detach again. Same desktop, so safe.
-			HWND cur = GetForegroundWindow ();
-			DWORD self = GetCurrentThreadId ();
-			DWORD curt = 0;
-			if (cur && (curt = GetWindowThreadProcessId (cur, NULL)) && curt != self) {
-				bool attached = AttachThreadInput (self, curt, TRUE);
-				SetForegroundWindow (front);
-				if (attached)
-					AttachThreadInput (self, curt, FALSE);
-			}
-		}
-	}
-	DWORD tid = 0;
-	GetWindowThreadProcessId (front, &tid);
-	GUITHREADINFO gi = { 0 };
-	gi.cbSize = sizeof gi;
-	if (GetGUIThreadInfo (tid, &gi) && gi.hwndFocus == NULL) {
-		//NOTE: the app's thread holds no focus: give its active window one,
-		//NOTE: so posted input and the app's own focus logic see a focus.
-		SetFocus (gi.hwndActive ? gi.hwndActive : front);
-	}
-	//NOTE: lifecycle log, only when the front actually changed and stuck.
-	if (front != wlast_front && GetForegroundWindow () == front) {
-		wlast_front = front;
-		fprintf (stderr, "wintest: front window %llu is the desktop foreground\n",
-			 (unsigned long long) (intptr_t) front);
+	if (front == wlast_front)
+		return;
+	//NOTE: the first front of a session is foregrounded by the desktop itself
+	//NOTE: the moment the app shows its window; SetForegroundWindow on a window
+	//NOTE: that is already the desktop's foreground leaves win32k cycling
+	//NOTE: WM_NCACTIVATE for seconds, so the first front only gets logged.
+	bool first = (wlast_front == NULL);
+	wlast_front = front;
+	//NOTE: lifecycle log: which window the session now keeps active.
+	fprintf (stderr, "wintest: front window %llu; keeping it the desktop foreground\n",
+		 (unsigned long long) (intptr_t) front);
+	if (!first) {
+		//NOTE: a genuine front change (a message box opened, the app switched
+		//NOTE: windows): force it foreground from this thread, which is
+		//NOTE: attached to the agent desktop, sharing the app's input queue
+		//NOTE: for the call, then detach again.
+		DWORD atid = wintest_attach_foreground (front);
+		wintest_detach (atid);
+		//NOTE: grant focus once per front change: the app's thread may hold
+		//NOTE: none, so posted input and its own focus logic see a focus.
+		DWORD tid = 0;
+		GetWindowThreadProcessId (front, &tid);
+		GUITHREADINFO gi = { 0 };
+		gi.cbSize = sizeof gi;
+		if (GetGUIThreadInfo (tid, &gi) && gi.hwndFocus == NULL)
+			SetFocus (gi.hwndActive ? gi.hwndActive : front);
 	}
 }
 
@@ -511,13 +528,18 @@ wintest_launch_job (void* arg)
 	//NOTE: called from the agent thread, so the child and its primary thread
 	//NOTE: inherit the agent desktop — that is the whole point.
 	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, FALSE, 0, NULL, wcwd, &si, &pi);
-	free (wcmd);
-	free (wcwd);
 	if (!ok) {
 		DWORD err = GetLastError ();
-		fprintf (stderr, "wintest: CreateProcess failed (err %lu)\n", (unsigned long) err);
+		//NOTE: the command line in the message: "file not found" is only
+		//NOTE: actionable knowing which file was not found.
+		fprintf (stderr, "wintest: CreateProcess failed (err %lu) for '%ls'\n",
+			 (unsigned long) err, wcmd);
+		free (wcmd);
+		free (wcwd);
 		return -(int) err;	//NOTE: negative rc carries the Win32 error.
 	}
+	free (wcmd);
+	free (wcwd);
 	CloseHandle (pi.hThread);
 	la->pid = pi.dwProcessId;
 	//NOTE: put the child in the kill-on-close job: when this server dies (crash

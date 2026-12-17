@@ -27,7 +27,8 @@ wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_ACTIVATE:
 	case WM_SETFOCUS:
 	case WM_KILLFOCUS:
-		fprintf (stderr, "anim: msg %u wp %lu\n", (unsigned) msg, (unsigned long) wp);
+		fprintf (stderr, "anim: t=%llu msg %u wp %lu\n",
+			 (unsigned long long) GetTickCount64 (), (unsigned) msg, (unsigned long) wp);
 		break;
 	}
 	switch (msg) {
