@@ -16,6 +16,11 @@
 
 static int ball_x = 20, ball_y = 20;
 static int vx = 3, vy = 2;
+//NOTE: verification aid: a second owned window pops at t=1s, so a driver can
+//NOTE: check the app-scoped window set (both returned, one [front]) and the
+//NOTE: front-change activation path.
+static HWND second = NULL;
+static ULONGLONG t0 = 0;
 
 static LRESULT CALLBACK
 wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -34,9 +39,21 @@ wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	switch (msg) {
 	case WM_CREATE:
 		SetTimer (hwnd, ID_TIMER, 50, NULL);
+		t0 = GetTickCount64 ();
 		return 0;
 
 	case WM_TIMER: {
+		//NOTE: pop the second owned window once, 1 s in.
+		if (!second && GetTickCount64 () - t0 >= 1000) {
+			second = CreateWindowExW (0, L"wintest.anim", L"wintest anim child",
+						  WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+						  CW_USEDEFAULT, 240, 160, hwnd, NULL,
+						  GetModuleHandle (NULL), NULL);
+			if (second) {
+				ShowWindow (second, SW_SHOW);
+				UpdateWindow (second);
+			}
+		}
 		RECT rc;
 		GetClientRect (hwnd, &rc);
 		ball_x += vx;
