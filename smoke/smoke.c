@@ -1,0 +1,630 @@
+// smoke.c — interactive end-to-end driver for the wintest MCP server.
+//
+// Starts the server as a child process, speaks newline-delimited JSON-RPC
+// over its stdin/stdout, and exercises the whole tool surface:
+// launch, wait_for_window, list_windows, screenshot (decodes the PNG and
+// checks its dimensions), get_text, type_text, mouse_click, capture,
+// move_window, resize_window, close_window and shutdown. Exits nonzero on
+// the first failed check; the server is terminated if it misbehaves.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <getopt.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+
+//
+//	logging and failure
+//
+
+static HANDLE g_srv = NULL;	// the server process, for cleanup on failure
+static bool g_done = false;	// the session finished; the watchdog stands down
+
+
+//NOTE: if a tool call wedges the server, the driver would block in ReadFile
+//NOTE: forever; this watchdog kills the server after a while so the blocked
+//NOTE: ReadFile fails and the log shows the last step that completed.
+static DWORD WINAPI
+watchdog (void* arg)
+{
+	(void) arg;
+	Sleep (60000);
+	if (g_done) return 0;
+	fprintf (stderr, "smoke: WATCHDOG: no progress for 60s; killing the server\n");
+	fflush (stderr);
+	if (g_srv) TerminateProcess (g_srv, 1);
+	return 0;
+}
+
+
+static void
+note (const char* fmt, ...)
+{
+	va_list ap;
+	fprintf (stdout, "smoke: ");
+	va_start (ap, fmt);
+	vfprintf (stdout, fmt, ap);
+	va_end (ap);
+	fputc ('\n', stdout);
+	fflush (stdout);
+}
+
+
+static void
+die (const char* fmt, ...) __attribute__ ((noreturn, format (printf, 1, 2)));
+
+static void
+die (const char* fmt, ...)
+{
+	fflush (stdout);
+	va_list ap;
+	fprintf (stderr, "smoke: FAILED: ");
+	va_start (ap, fmt);
+	vfprintf (stderr, fmt, ap);
+	va_end (ap);
+	fputc ('\n', stderr);
+	if (g_srv && WaitForSingleObject (g_srv, 1000) == WAIT_TIMEOUT)
+		TerminateProcess (g_srv, 1);
+	exit (1);
+}
+
+
+static void*
+xmalloc (size_t n)
+{
+	void* p = malloc (n);
+	if (!p) die ("out of memory");
+	return p;
+}
+
+
+// Two-pass asprintf; MinGW's stdio has no portable asprintf.
+static char*
+xfmt (const char* fmt, ...)
+{
+	va_list ap;
+	va_start (ap, fmt);
+	va_list cp;
+	va_copy (cp, ap);
+	int n = vsnprintf (NULL, 0, fmt, cp);
+	va_end (cp);
+	if (n < 0) die ("vsnprintf sizing failed");
+	char* buf = xmalloc ((size_t) n + 1);
+	vsnprintf (buf, (size_t) n + 1, fmt, ap);
+	va_end (ap);
+	return buf;
+}
+
+
+//
+//	JSON-RPC over the server's stdio pipes
+//
+
+struct sess {
+	HANDLE to_srv;		// server's stdin
+	HANDLE from_srv;	// server's stdout
+	long id;
+};
+
+//NOTE: a capture response carries every frame base64-inlined, so lines can
+//NOTE: reach tens of megabytes; grow the buffer and cap at 256 MiB.
+#define LINE_CAP	((size_t) 256 << 20)
+
+static char*
+recv_line (struct sess* s)
+{
+	size_t cap = 64 << 10;
+	size_t len = 0;
+	char* buf = xmalloc (cap);
+	for (;;) {
+		if (len + 1 >= cap) {
+			if (cap >= LINE_CAP)
+				die ("response line exceeds %llu MiB",
+				     (unsigned long long) (LINE_CAP >> 20));
+			cap *= 2;
+			buf = realloc (buf, cap);
+			if (!buf) die ("out of memory");
+		}
+		DWORD got = 0;
+		if (!ReadFile (s->from_srv, buf + len, (DWORD) (cap - len - 1), &got, NULL))
+			die ("ReadFile failed (err %lu)", (unsigned long) GetLastError ());
+		if (!got) {
+			free (buf);
+			return NULL;	// server closed stdout
+		}
+		len += got;
+		buf[len] = '\0';
+		if (got && buf[len - 1] == '\n') break;
+	}
+	// the loop only returns on a '\n' terminator; strip it
+	if (len && buf[len - 1] == '\n') buf[len - 1] = '\0';
+	return buf;
+}
+
+
+static void
+send_line (struct sess* s, const char* line)
+{
+	//NOTE: the callers pass bare JSON; the wire framing is newline-delimited,
+	//NOTE: so append the '\n' here. mcpc's framer fires on the closing '}' and
+	//NOTE: then treats a stray NUL as line junk that swallows every later line.
+	size_t n = strlen (line);
+	char* buf = xmalloc (n + 2);
+	memcpy (buf, line, n);
+	buf[n] = '\n';
+	buf[n + 1] = '\0';
+	DWORD sent = 0;
+	if (!WriteFile (s->to_srv, buf, (DWORD) (n + 1), &sent, NULL)
+	    || sent != (DWORD) (n + 1))
+		die ("WriteFile failed (err %lu)", (unsigned long) GetLastError ());
+	free (buf);
+}
+
+
+// Send a request and return the response line; NULL means the server died.
+static char*
+rpc (struct sess* s, const char* method, const char* params)
+{
+	char* req = params
+		 ? xfmt ("{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"%s\",\"params\":%s}",
+			 s->id++, method, params)
+		 : xfmt ("{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"%s\"}", s->id++, method);
+	note ("-> %s", method);
+	fflush (stdout);
+	send_line (s, req);
+	free (req);
+	char* resp = recv_line (s);
+	note ("<- %s (%s)", method, resp ? "ok" : "EOF");
+	return resp;
+}
+
+
+// Call a tool and return its response line, dying on a protocol-level error.
+static char*
+call_tool (struct sess* s, const char* name, const char* args)
+{
+	char* params = xfmt ("{\"name\":\"%s\",\"arguments\":%s}", name, args);
+	char* resp = rpc (s, "tools/call", params);
+	free (params);
+	if (!resp) die ("server died answering %s", name);
+	if (strstr (resp, "\"error\":"))
+		die ("%s returned a protocol error: %.400s", name, resp);
+	if (strstr (resp, "\"isError\":true"))
+		die ("%s failed: %.600s", name, resp);
+	return resp;
+}
+
+
+//
+//	extraction helpers over the raw response text
+//
+
+static long long
+find_num (const char* hay, const char* key)
+{
+	const char* p = strstr (hay, key);
+	if (!p) return -1;
+	p += strlen (key);
+	char* end = NULL;
+	long long v = strtoll (p, &end, 10);
+	if (!end || end == p) return -1;
+	return v;
+}
+
+
+static bool
+find_rect (const char* hay, int* x, int* y, int* w, int* h)
+{
+	const char* p = strstr (hay, "rect=");
+	if (!p) return false;
+	return sscanf (p + 5, "%d,%d %dx%d", x, y, w, h) == 4;
+}
+
+
+// The frame line states the exact PNG size: "frame 1/1: 246x219 image, ...".
+static bool
+find_frame_dims (const char* hay, int* w, int* h)
+{
+	const char* p = strstr (hay, "frame ");
+	if (!p) return false;
+	return sscanf (p, "frame %*d/%*d: %dx%d", w, h) == 2;
+}
+
+
+//
+//	base64 decode and PNG checks
+//
+
+static ssize_t
+b64_decode (const char* in, size_t inlen, uint8_t* out, size_t outcap)
+{
+	static int8_t rev[256];
+	static bool init = false;
+	if (!init) {
+		static const char tbl[] =
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		for (int i = 0; i < 256; i++) rev[i] = -1;
+		for (int i = 0; i < 64; i++) rev[(uint8_t) tbl[i]] = (int8_t) i;
+		init = true;
+	}
+	size_t o = 0;
+	int acc = 0;
+	int bits = 0;
+	for (size_t i = 0; i < inlen; i++) {
+		char ch = in[i];
+		if (ch == '=') break;
+		if (ch == '\n' || ch == '\r' || ch == ' ') continue;
+		int v = rev[(uint8_t) ch];
+		if (v < 0) return -1;
+		acc = (acc << 6) | v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			if (o >= outcap) return -1;
+			out[o++] = (uint8_t) (acc >> bits);
+		}
+	}
+	return (ssize_t) o;
+}
+
+
+// Decode the first (or only) "data" block of a tool response to PNG bytes.
+static uint8_t*
+extract_png (const char* resp, size_t* outlen)
+{
+	const char* p = strstr (resp, "\"data\":\"");
+	if (!p) return NULL;
+	p += strlen ("\"data\":\"");
+	const char* q = strchr (p, '"');
+	if (!q) return NULL;
+	size_t b64len = (size_t) (q - p);
+	size_t cap = b64len / 4 * 3 + 3;
+	uint8_t* out = xmalloc (cap);
+	ssize_t n = b64_decode (p, b64len, out, cap);
+	if (n < 0) {
+		free (out);
+		return NULL;
+	}
+	*outlen = (size_t) n;
+	return out;
+}
+
+
+static size_t
+count_pngs (const char* resp)
+{
+	size_t n = 0;
+	const char* p = resp;
+	while ((p = strstr (p, "\"data\":\"")) != NULL) {
+		n++;
+		p += 8;
+	}
+	return n;
+}
+
+
+// Write every "data" block of a response to dir as frameNN.png, for -o.
+// Additive: the normal checks never call this, so the default run is unchanged.
+static void
+save_pngs (const char* resp, const char* dir)
+{
+	const char* p = resp;
+	int n = 0;
+	while ((p = strstr (p, "\"data\":\"")) != NULL) {
+		p += 8;
+		const char* q = strchr (p, '"');
+		if (!q) break;
+		size_t b64len = (size_t) (q - p);
+		size_t cap = b64len / 4 * 3 + 3;
+		uint8_t* out = xmalloc (cap);
+		ssize_t len = b64_decode (p, b64len, out, cap);
+		if (len < 0) {
+			free (out);
+			die ("save_pngs: base64 decode failed");
+		}
+		char path[512];
+		snprintf (path, sizeof path, "%s/frame%02d.png", dir, ++n);
+		FILE* f = fopen (path, "wb");
+		if (!f) die ("save_pngs: cannot open %s", path);
+		if (fwrite (out, 1, (size_t) len, f) != (size_t) len)
+			die ("save_pngs: short write to %s", path);
+		fclose (f);
+		free (out);
+		note ("saved %s (%lld bytes)", path, (long long) len);
+		p = q;
+	}
+	if (n == 0)
+		note ("save_pngs: no images in response");
+}
+
+
+static int
+be32 (const uint8_t* p)
+{
+	return (int) (((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16)
+		      | ((uint32_t) p[2] << 8) | (uint32_t) p[3]);
+}
+
+
+static void
+check_png (const uint8_t* p, size_t n, int expw, int exh, const char* what)
+{
+	static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+	if (n < 24 || memcmp (p, sig, sizeof sig))
+		die ("%s: not a PNG (%llu bytes)", what, (unsigned long long) n);
+	int w = be32 (p + 16);
+	int h = be32 (p + 20);
+	if (w != expw || h != exh)
+		die ("%s: PNG is %dx%d, expected %dx%d", what, w, h, expw, exh);
+	note ("%s: PNG %dx%d OK (%llu bytes)", what, w, h, (unsigned long long) n);
+}
+
+
+//
+//	drive
+//
+
+static const char* tool_names[] = {
+	"launch", "list_windows", "screenshot", "capture", "mouse_move", "mouse_click",
+	"mouse_drag", "mouse_scroll", "type_text", "press_keys", "move_window", "resize_window",
+	"minimize_window", "maximize_window", "restore_window", "bring_to_front", "close_window",
+	"kill", "wait_for_window", "get_text", "shutdown",
+};
+
+
+static void
+usage (void) __attribute__ ((noreturn));
+
+static void
+usage (void)
+{
+	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR]\n"
+		"  -e, --exe PATH    wintest server binary (default ./wintest.exe)\n"
+		"  -s, --scale F     session scale factor (default 0.5)\n"
+		"  -a, --app PATH    app to launch (default charmap)\n"
+		"  -o, --out DIR     also write every capture frame to DIR/frameNN.png\n");
+	exit (0);
+}
+
+
+int
+main (int argc, char** argv)
+{
+	const char* exe = "wintest.exe";
+	const char* scale = "0.5";
+	const char* app = "C:/Windows/System32/charmap.exe";
+	const char* outdir = NULL;
+
+	static struct option longopts[] = {
+		{ "exe",   required_argument, NULL, 'e' },
+		{ "scale", required_argument, NULL, 's' },
+		{ "app",   required_argument, NULL, 'a' },
+		{ "out",   required_argument, NULL, 'o' },
+		{ "help",  no_argument,       NULL, 'h' },
+		{ NULL, 0, NULL, 0 },
+	};
+	int c;
+	while ((c = getopt_long (argc, argv, "e:s:a:o:h", longopts, NULL)) != -1) {
+		switch (c) {
+		case 'e': exe = optarg; break;
+		case 's': scale = optarg; break;
+		case 'a': app = optarg; break;
+		case 'o': outdir = optarg; break;
+		case 'h': usage ();
+		default:
+			fprintf (stderr, "smoke: bad option\n");
+			exit (2);
+		}
+	}
+
+	// start the server with two anonymous pipes
+	HANDLE pin_rd = NULL;
+	HANDLE pin_wr = NULL;
+	HANDLE pout_rd = NULL;
+	HANDLE pout_wr = NULL;
+	if (!CreatePipe (&pin_rd, &pin_wr, NULL, 0)
+	    || !CreatePipe (&pout_rd, &pout_wr, NULL, 0))
+		die ("CreatePipe failed (err %lu)", (unsigned long) GetLastError ());
+	//NOTE: CreatePipe handles are non-inheritable by default; exactly the
+	//NOTE: two ends the child receives must be marked inheritable, or its
+	//NOTE: stdio handles come up invalid and it exits at once.
+	SetHandleInformation (pin_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+	SetHandleInformation (pout_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+	SetHandleInformation (pin_wr, HANDLE_FLAG_INHERIT, 0);
+	SetHandleInformation (pout_rd, HANDLE_FLAG_INHERIT, 0);
+
+	STARTUPINFOW si = { 0 };
+	si.cb = sizeof si;
+	si.hStdInput = pin_rd;
+	si.hStdOutput = pout_wr;
+	si.hStdError = GetStdHandle (STD_ERROR_HANDLE);
+	si.dwFlags = STARTF_USESTDHANDLES;
+	PROCESS_INFORMATION pi = { 0 };
+
+	//NOTE: CreateProcessW wants UTF-16; build the command line narrow and
+	//NOTE: convert, as desktop.c does for the launched apps.
+	char* cmdline = xfmt ("\"%s\" --scale=%s", exe, scale);
+	wchar_t wcmd[1024];
+	if (!MultiByteToWideChar (CP_UTF8, 0, cmdline, -1, wcmd,
+				  (int) (sizeof wcmd / sizeof *wcmd)))
+		die ("command line too wide");
+	free (cmdline);
+	if (!CreateProcessW (NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
+		die ("CreateProcess failed (err %lu)", (unsigned long) GetLastError ());
+	g_srv = pi.hProcess;
+	CloseHandle (pin_rd);
+	CloseHandle (pout_wr);
+	note ("server pid %lu", (unsigned long) pi.dwProcessId);
+
+	HANDLE wd = CreateThread (NULL, 0, watchdog, NULL, 0, NULL);
+	if (wd) CloseHandle (wd);
+
+	struct sess s = { pin_wr, pout_rd, 1 };
+
+	// initialize
+	char* resp = rpc (&s, "initialize",
+			  "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
+			  "\"clientInfo\":{\"name\":\"smoke\",\"version\":\"0\"}}");
+	if (!resp) die ("server died on initialize");
+	if (!strstr (resp, "serverInfo")) die ("bad initialize response: %.300s", resp);
+	note ("initialize OK");
+	free (resp);
+
+	// notifications carry no id and no response
+	send_line (&s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+	// tools/list: every registered tool must be present
+	resp = rpc (&s, "tools/list", NULL);
+	if (!resp) die ("server died on tools/list");
+	for (size_t i = 0; i < sizeof tool_names / sizeof *tool_names; i++) {
+		char* key = xfmt ("\"name\":\"%s\"", tool_names[i]);
+		if (!strstr (resp, key)) die ("tools/list is missing tool '%s'", tool_names[i]);
+		free (key);
+	}
+	note ("tools/list OK (%zu tools)", sizeof tool_names / sizeof *tool_names);
+	free (resp);
+
+	// launch
+	char* args = xfmt ("{\"path\":\"%s\",\"wait_ms\":20000}", app);
+	resp = call_tool (&s, "launch", args);
+	free (args);
+	if (strstr (resp, "launch failed"))
+		die ("launch failed: %.400s", resp);
+	long long pid = find_num (resp, "pid=");
+	if (pid <= 0) die ("launch reported no pid: %.400s", resp);
+	note ("launch OK (pid=%lld)", pid);
+	free (resp);
+
+	// wait_for_window: charmap can be slow to draw its first window
+	args = xfmt ("{\"pid\":%lld,\"timeout_ms\":30000}", pid);
+	resp = call_tool (&s, "wait_for_window", args);
+	free (args);
+	note ("wait_for_window OK");
+	free (resp);
+
+	// list_windows: grab the hwnd and the scaled rect
+	resp = call_tool (&s, "list_windows", "{}");
+	long long hwnd = find_num (resp, "hwnd=");
+	int rx = 0;
+	int ry = 0;
+	int rw = 0;
+	int rh = 0;
+	bool have_rect = find_rect (resp, &rx, &ry, &rw, &rh);
+	if (hwnd <= 0 || !have_rect) die ("list_windows gave no usable window: %.400s", resp);
+	note ("list_windows OK (hwnd=%lld rect %dx%d)", hwnd, rw, rh);
+	free (resp);
+
+	char* hargs = xfmt ("{\"hwnd\":%lld}", hwnd);
+
+	// screenshot: decode and verify against the frame line and the list rect
+	resp = call_tool (&s, "screenshot", hargs);
+	size_t pnglen = 0;
+	uint8_t* png = extract_png (resp, &pnglen);
+	if (!png) die ("screenshot returned no decodable image");
+	int fw = 0;
+	int fh = 0;
+	if (!find_frame_dims (resp, &fw, &fh)) die ("screenshot has no frame dims: %.300s", resp);
+	check_png (png, pnglen, fw, fh, "screenshot");
+	//NOTE: capture uses the DWM frame bounds while list_windows reports
+	//NOTE: GetWindowRect, so allow a small discrepancy.
+	if (abs (fw - rw) > 16 || abs (fh - rh) > 16)
+		die ("screenshot %dx%d disagrees with listed rect %dx%d", fw, fh, rw, rh);
+	free (png);
+	free (resp);
+
+	// get_text
+	resp = call_tool (&s, "get_text", hargs);
+	if (strlen (resp) < 100) die ("get_text response looks empty: %s", resp);
+	note ("get_text OK (%zu bytes of JSON)", strlen (resp));
+	free (resp);
+
+	// type_text and mouse_click: prove the input path; charmap has no text
+	// field, so the keystrokes simply go nowhere.
+	resp = call_tool (&s, "type_text", xfmt ("{\"hwnd\":%lld,\"text\":\"hello\"}", hwnd));
+	free (resp);
+	note ("type_text OK");
+	char* click = xfmt ("{\"hwnd\":%lld,\"x\":%d,\"y\":%d}", hwnd, rw / 2, rh / 2);
+	resp = call_tool (&s, "mouse_click", click);
+	free (click);
+	note ("mouse_click OK");
+	free (resp);
+
+	// second screenshot: identical bytes are expected (charmap is static)
+	resp = call_tool (&s, "screenshot", hargs);
+	uint8_t* png2 = extract_png (resp, &pnglen);
+	if (!png2) die ("second screenshot returned no decodable image");
+	check_png (png2, pnglen, fw, fh, "screenshot2");
+	free (png2);
+	free (resp);
+
+	// capture slideshow
+	resp = call_tool (&s, "capture", xfmt ("{\"hwnd\":%lld,\"fps\":5,\"frames\":3}", hwnd));
+	if (count_pngs (resp) != 3)
+		die ("capture returned %llu frames, expected 3",
+		     (unsigned long long) count_pngs (resp));
+	note ("capture OK (3 frames)");
+	if (outdir)
+		save_pngs (resp, outdir);
+	free (resp);
+
+	// move and resize, then re-check the geometry
+	resp = call_tool (&s, "move_window", xfmt ("{\"hwnd\":%lld,\"x\":20,\"y\":20}", hwnd));
+	free (resp);
+	note ("move_window OK");
+	resp = call_tool (&s, "resize_window", xfmt ("{\"hwnd\":%lld,\"width\":300,\"height\":200}", hwnd));
+	free (resp);
+	note ("resize_window OK");
+
+	resp = call_tool (&s, "list_windows", "{}");
+	int nw = 0;
+	int nh = 0;
+	if (!find_rect (resp, &rx, &ry, &nw, &nh) || abs (nw - 300) > 16 || abs (nh - 200) > 16)
+		die ("after resize, rect is %dx%d, expected ~300x200", nw, nh);
+	note ("post-resize rect OK (%dx%d)", nw, nh);
+	free (resp);
+
+	resp = call_tool (&s, "screenshot", hargs);
+	uint8_t* png3 = extract_png (resp, &pnglen);
+	if (!png3) die ("post-resize screenshot returned no image");
+	int pw = 0;
+	int ph = 0;
+	if (!find_frame_dims (resp, &pw, &ph)) die ("post-resize screenshot has no dims");
+	check_png (png3, pnglen, pw, ph, "screenshot3");
+	if (abs (pw - nw) > 16 || abs (ph - nh) > 16)
+		die ("post-resize screenshot %dx%d disagrees with rect %dx%d", pw, ph, nw, nh);
+	free (png3);
+	free (resp);
+	free (hargs);
+
+	// close_window, then verify it is gone
+	resp = call_tool (&s, "close_window", xfmt ("{\"hwnd\":%lld,\"timeout_ms\":8000}", hwnd));
+	free (resp);
+	note ("close_window OK");
+	resp = call_tool (&s, "list_windows", "{}");
+	char* hkey = xfmt ("hwnd=%lld", hwnd);
+	if (strstr (resp, hkey)) die ("window still listed after close_window");
+	free (hkey);
+	note ("window gone after close");
+	free (resp);
+
+	// shutdown: the server must exit 0 on its own
+	resp = call_tool (&s, "shutdown", "{}");
+	free (resp);
+	if (WaitForSingleObject (g_srv, 15000) != WAIT_OBJECT_0)
+		die ("server did not exit after shutdown");
+	DWORD code = 1;
+	GetExitCodeProcess (g_srv, &code);
+	if (code != 0) die ("server exited with code %lu", (unsigned long) code);
+	note ("shutdown OK (exit 0)");
+	note ("SMOKE PASSED");
+	g_done = true;
+	return 0;
+}

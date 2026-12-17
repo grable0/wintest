@@ -1,0 +1,226 @@
+// wintest capture: PrintWindow grabs of windows on the agent desktop (works
+// cross-desktop within the window station — no screen grabbing involved) and
+// PNG encoding through libpng's memory-write API.
+
+#include "wintest.h"
+
+#include <png.h>
+#include <stdlib.h>
+#include <string.h>
+
+
+//
+//	grab
+//
+
+// True when the bitmap is (nearly) uniformly black — what an app that does not
+// paint into WM_PRINT hands back.
+static bool
+wintest_bmp_is_black (const struct wintest_bmp* bmp)
+{
+	size_t n = bmp->w * bmp->h;
+	if (!n) return true;
+	//NOTE: sample a coarse grid; a full scan costs more than the check saves.
+	size_t stride = n / 64 + 1;
+	for (size_t i = 0; i < n; i += stride) {
+		const uint8_t* p = bmp->px + i * 4;
+		if (p[0] || p[1] || p[2]) return false;
+	}
+	return true;
+}
+
+
+static int
+wintest_grab (HWND hwnd, struct wintest_bmp* bmp, bool use_printwindow)
+{
+	RECT r = { 0 };
+	//NOTE: DWM extended frame bounds exclude the invisible resize border that
+	//NOTE: GetWindowRect includes on Win10+, so they are preferred; input.c
+	//NOTE: maps image-space click coordinates through the same rect (keep the
+	//NOTE: two in step or clicks land off the pixels the agent sees).
+	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r))
+		GetWindowRect (hwnd, &r);
+	if (r.right <= r.left || r.bottom <= r.top) return -1;
+
+	size_t w = (size_t) (r.right - r.left);
+	size_t h = (size_t) (r.bottom - r.top);
+	if (w > WINTEST_CAPTURE_MAX_DIM || h > WINTEST_CAPTURE_MAX_DIM) return -1;
+
+	uint8_t* px = calloc (w * h, 4);
+	if (!px) return -1;
+
+	// Top-down 32bpp DIB section; the bits are the bitmap directly.
+	BITMAPINFO bmi = { 0 };
+	bmi.bmiHeader.biSize = sizeof bmi.bmiHeader;
+	bmi.bmiHeader.biWidth = (LONG) w;
+	bmi.bmiHeader.biHeight = -(LONG) h;	// negative: top-down
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	HDC screen = GetDC (NULL);
+	HDC dc = CreateCompatibleDC (screen);
+	ReleaseDC (NULL, screen);
+	if (!dc) { free (px); return -1; }
+
+	void* bits = NULL;
+	HBITMAP dib = CreateDIBSection (dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+	if (!dib || !bits) {
+		DeleteDC (dc);
+		free (px);
+		return -1;
+	}
+	HGDIOBJ old = SelectObject (dc, dib);
+
+	int ok;
+	if (use_printwindow) {
+		//NOTE: PW_RENDERFULLCONTENT reaches DWM-composited and
+		//NOTE: DirectComposition content; it also works for windows that are
+		//NOTE: not visible on any screen (our whole point).
+		ok = PrintWindow (hwnd, dc, PW_RENDERFULLCONTENT);
+	} else {
+		HDC wdc = GetWindowDC (hwnd);
+		ok = wdc && BitBlt (dc, 0, 0, (int) w, (int) h, wdc, 0, 0, SRCCOPY);
+		if (wdc) ReleaseDC (hwnd, wdc);
+	}
+
+	if (ok) {
+		// 32bpp DIB sections have no row padding; take the bits as-is.
+		memcpy (px, bits, w * h * 4);
+	}
+
+	SelectObject (dc, old);
+	DeleteObject (dib);
+	DeleteDC (dc);
+	if (!ok) {
+		free (px);
+		return -1;
+	}
+	bmp->w = w;
+	bmp->h = h;
+	bmp->px = px;
+	return 0;
+}
+
+
+int
+wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
+{
+	if (!out) return -1;
+	out->px = NULL;
+	out->w = out->h = 0;
+
+	if (wintest_grab (hwnd, out, true)) return -1;
+	//NOTE: apps that ignore WM_PRINT come back black; try the GDI fallback and
+	//NOTE: keep whichever capture has content.
+	if (wintest_bmp_is_black (out)) {
+		struct wintest_bmp alt = { 0 };
+		if (!wintest_grab (hwnd, &alt, false) && !wintest_bmp_is_black (&alt)) {
+			free (out->px);
+			*out = alt;
+		}
+	}
+	//NOTE: PrintWindow leaves alpha untouched (often 0); force opaque so
+	//NOTE: viewers do not render the capture as transparent.
+	for (size_t i = 3; i < out->w * out->h * 4; i += 4)
+		if (!out->px[i]) out->px[i] = 255;
+	return 0;
+}
+
+
+//
+//	PNG encoding (libpng memory write)
+//
+
+struct wintest_png_wr {
+	uint8_t* buf;
+	size_t len;
+	size_t cap;
+	bool err;
+};
+
+
+static void
+wintest_png_write_cb (png_structp png, png_bytep data, png_size_t length)
+{
+	struct wintest_png_wr* wr = (struct wintest_png_wr*) png_get_io_ptr (png);
+	if (wr->len + length > wr->cap) {
+		wr->err = true;
+		png_error (png, "output buffer overflow");
+		return;
+	}
+	memcpy (wr->buf + wr->len, data, length);
+	wr->len += length;
+}
+
+
+static void
+wintest_png_err_cb (png_structp png, png_const_charp msg)
+{
+	(void) msg;
+	png_longjmp (png, 1);
+}
+
+
+int
+wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_out)
+{
+	if (!bmp || !bmp->px || !png_out) return -1;
+	*png_out = NULL;
+	if (len_out) *len_out = 0;
+
+	struct wintest_png_wr wr = { NULL, 0, bmp->w * bmp->h * 4 + 65536, false };
+	wr.buf = malloc (wr.cap);
+	if (!wr.buf) return -1;
+
+	png_structp png = png_create_write_struct (PNG_LIBPNG_VER_STRING, NULL, wintest_png_err_cb, NULL);
+	if (!png) { free (wr.buf); return -1; }
+	png_infop info = png_create_info_struct (png);
+	if (!info) {
+		png_destroy_write_struct (&png, NULL);
+		free (wr.buf);
+		return -1;
+	}
+	if (setjmp (png_jmpbuf (png))) {
+		png_destroy_write_struct (&png, &info);
+		free (wr.buf);
+		return -1;
+	}
+
+	png_set_write_fn (png, &wr, wintest_png_write_cb, NULL);
+	png_set_IHDR (png, info, (png_uint_32) bmp->w, (png_uint_32) bmp->h, 8,
+		      PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+		      PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+	png_write_info (png, info);
+
+	//NOTE: PNG stores scanlines top-down like our top-down bmp: row 0 of the
+	//NOTE: file is the top row, so feed the rows in order (an earlier revision
+	//NOTE: reversed them and shipped every capture upside down). Swap BGRA to
+	//NOTE: RGBA on the fly.
+	uint8_t* row = malloc (bmp->w * 4);
+	if (!row) {
+		png_write_end (png, NULL);
+		png_destroy_write_struct (&png, &info);
+		free (wr.buf);
+		return -1;
+	}
+	for (size_t y = 0; y < bmp->h; y++) {
+		const uint8_t* src = bmp->px + y * bmp->w * 4;
+		for (size_t x = 0; x < bmp->w; x++) {
+			row[x * 4 + 0] = src[x * 4 + 2];
+			row[x * 4 + 1] = src[x * 4 + 1];
+			row[x * 4 + 2] = src[x * 4 + 0];
+			row[x * 4 + 3] = src[x * 4 + 3];
+		}
+		png_write_row (png, row);
+	}
+	free (row);
+
+	png_write_end (png, NULL);
+	png_destroy_write_struct (&png, &info);
+	if (wr.err) { free (wr.buf); return -1; }
+
+	*png_out = wr.buf;
+	if (len_out) *len_out = wr.len;
+	return 0;
+}

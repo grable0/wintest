@@ -1,0 +1,640 @@
+// wintest desktop session: the private desktop, the agent thread that owns
+// it, launch, window enumeration and process cleanup.
+
+#include "wintest.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+
+HDESK wintest_desktop;
+double wintest_scale = 1.0;
+const wchar_t* wintest_desktop_name = WINTEST_DESKTOP_NAME;
+
+// Launched process table, filled by launch jobs on the agent thread and read
+// by cleanup on the server thread once the queue is idle. The handles stay
+// open so the agent thread can watch them: a launched app that exits or
+// crashes closes the whole session (the server stops), and the kill-on-close
+// job below does the reverse (a dead server kills its apps).
+static DWORD wintest_procs[WINTEST_MAX_PROCS];
+static HANDLE wintest_phnd[WINTEST_MAX_PROCS];
+static size_t wintest_nprocs;
+static HANDLE wintest_job;		// KILL_ON_JOB_CLOSE, created at init
+void (*wintest_session_exit) (void);	// set by main.c: stops the mcpc server
+
+
+//
+//	agent thread and job queue
+//
+
+struct wintest_job {
+	wintest_jobfn fn;
+	void* arg;
+	int rc;
+};
+
+static struct wintest_job wjob;
+static bool wjob_pending;
+static bool wagent_dead;		// agent thread died (desktop attach failed)
+static bool wagent_exit;		// agent thread left on purpose (session closed)
+static CRITICAL_SECTION wjob_cs;
+static HANDLE wjob_work;		// server -> agent: a job was posted
+static HANDLE wjob_done;		// agent -> server: the job finished
+
+
+void
+wintest_pump (void)
+{
+	MSG msg;
+	while (PeekMessage (&msg, NULL, 0, 0, PM_REMOVE)) {
+		TranslateMessage (&msg);
+		DispatchMessage (&msg);
+	}
+}
+
+
+// Watch the launched apps: the session must never outlive them. Returns true
+// when one exited or crashed, after tearing the session down. Runs on the
+// agent thread, which is attached to the desktop, so the cleanup enumeration
+// below is safe here.
+static bool
+wintest_watch (void)
+{
+	for (size_t i = 0; i < wintest_nprocs; i++) {
+		if (WaitForSingleObject (wintest_phnd[i], 0) != WAIT_OBJECT_0)
+			continue;
+		fprintf (stderr, "wintest: launched app pid=%lu exited or crashed; closing the session\n",
+			 (unsigned long) wintest_procs[i]);
+		wintest_desktop_cleanup ();
+		if (wintest_session_exit)
+			wintest_session_exit ();
+		return true;
+	}
+	return false;
+}
+
+
+static void wintest_keep_focus (void);
+
+static DWORD WINAPI
+wintest_agent_main (void* arg)
+{
+	(void) arg;
+	if (!SetThreadDesktop (wintest_desktop)) {
+		fprintf (stderr, "wintest: agent thread cannot attach to the desktop (err %lu)\n",
+			 (unsigned long) GetLastError ());
+		EnterCriticalSection (&wjob_cs);
+		wagent_dead = true;
+		LeaveCriticalSection (&wjob_cs);
+		return 1;
+	}
+	for (;;) {
+		//NOTE: bounded, not INFINITE: idle time watches the launched apps
+		//NOTE: so their exit closes the session (see wintest_watch).
+		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
+			if (wintest_watch ())
+				break;
+			wintest_keep_focus ();
+			continue;
+		}
+		EnterCriticalSection (&wjob_cs);
+		struct wintest_job job = wjob;
+		LeaveCriticalSection (&wjob_cs);
+		if (job.fn == NULL)		// quit request
+			break;
+		job.rc = job.fn (job.arg);
+		wintest_keep_focus ();
+		EnterCriticalSection (&wjob_cs);
+		wjob.rc = job.rc;
+		wjob_pending = false;
+		LeaveCriticalSection (&wjob_cs);
+		SetEvent (wjob_done);
+	}
+	//NOTE: the loop ended (quit request or session closed): mark it so a
+	//NOTE: late wintest_agent_run fails fast instead of polling wjob_done
+	//NOTE: forever — that hang once made list_windows stall the server.
+	EnterCriticalSection (&wjob_cs);
+	wagent_exit = true;
+	LeaveCriticalSection (&wjob_cs);
+	return 0;
+}
+
+
+int
+wintest_agent_start (void)
+{
+	InitializeCriticalSection (&wjob_cs);
+	wjob_work = CreateEvent (NULL, FALSE, FALSE, NULL);
+	wjob_done = CreateEvent (NULL, FALSE, FALSE, NULL);
+	if (!wjob_work || !wjob_done) return -1;
+	HANDLE th = CreateThread (NULL, 0, wintest_agent_main, NULL, 0, NULL);
+	if (!th) return -1;
+	CloseHandle (th);
+	return 0;
+}
+
+
+int
+wintest_agent_run (wintest_jobfn fn, void* arg)
+{
+	EnterCriticalSection (&wjob_cs);
+	if (wjob_pending) {
+		LeaveCriticalSection (&wjob_cs);
+		return -1;
+	}
+	wjob.fn = fn;
+	wjob.arg = arg;
+	wjob_pending = true;
+	LeaveCriticalSection (&wjob_cs);
+	SetEvent (wjob_work);
+	//NOTE: wait, but give up if the agent thread died on the way in.
+	while (WaitForSingleObject (wjob_done, 100) == WAIT_TIMEOUT) {
+		EnterCriticalSection (&wjob_cs);
+		//NOTE: wagent_exit too: once the session closed the agent thread is
+		//NOTE: gone and no job can ever complete; fail fast, do not hang.
+		bool dead = wagent_dead || wagent_exit;
+		LeaveCriticalSection (&wjob_cs);
+		if (dead) return -1;
+	}
+	EnterCriticalSection (&wjob_cs);
+	int rc = wjob.rc;
+	LeaveCriticalSection (&wjob_cs);
+	return rc;
+}
+
+
+//
+//	desktop lifecycle
+//
+
+static HDESK
+wintest_desktop_open (void)
+{
+	HDESK dsk = CreateDesktopW (wintest_desktop_name, NULL, NULL, 0, DESKTOP_ALL_ACCESS, NULL);
+	if (dsk) return dsk;
+	//NOTE: a crashed earlier run may have left the desktop behind (with orphan
+	//NOTE: windows on it); reuse it so those windows stay controllable.
+	if (GetLastError () != ERROR_ALREADY_EXISTS) return NULL;
+	return OpenDesktopW (wintest_desktop_name, 0, FALSE, DESKTOP_ALL_ACCESS);
+}
+
+
+int
+wintest_desktop_init (void)
+{
+	wintest_desktop = wintest_desktop_open ();
+	if (!wintest_desktop) {
+		//NOTE: err 5 usually means the name is owned by a process in another
+		//NOTE: security context (elevated vs normal), where neither create nor
+		//NOTE: open is allowed; --desktop=NAME picks another one.
+		fprintf (stderr, "wintest: cannot open the agent desktop '%ls' (err %lu); "
+			 "if it is held by another security context, pass --desktop=NAME\n",
+			 wintest_desktop_name, (unsigned long) GetLastError ());
+		return -1;
+	}
+	//NOTE: kill-on-close job: every launched app is assigned to it, so when
+	//NOTE: this server dies the kernel kills the apps with it. The handle is
+	//NOTE: kept open for the whole life on purpose — closing it early would
+	//NOTE: kill the apps while the session is still supposed to live.
+	wintest_job = CreateJobObjectW (NULL, NULL);
+	if (!wintest_job)
+		fprintf (stderr, "wintest: CreateJobObject failed (err %lu); "
+			 "apps will outlive a server crash\n", (unsigned long) GetLastError ());
+	else {
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION eli = { 0 };
+		eli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		if (!SetInformationJobObject (wintest_job, JobObjectExtendedLimitInformation,
+					      &eli, sizeof eli)) {
+			fprintf (stderr, "wintest: SetInformationJobObject failed (err %lu); "
+				 "apps will outlive a server crash\n",
+				 (unsigned long) GetLastError ());
+			CloseHandle (wintest_job);
+			wintest_job = NULL;
+		}
+	}
+	return wintest_agent_start ();
+}
+
+
+//
+//	window enumeration (agent thread)
+//
+
+struct wintest_enum_ctx {
+	DWORD pid;			// 0: any pid
+	const char* title_contains;	// NULL: any title
+	const char* cls;		// NULL: any class
+	HWND match;			// find this exact window
+	bool scoped;			// only the session's apps (see wintest_pid_tracked)
+	struct wintest_window* out;
+	size_t cap;
+	ssize_t n;
+	bool overflow;
+};
+
+//NOTE: the session's apps: the pids this server launched. The window set we
+//NOTE: report is theirs and theirs only; anything else on the agent desktop is
+//NOTE: disregarded.
+static bool
+wintest_pid_tracked (DWORD pid)
+{
+	for (size_t i = 0; i < wintest_nprocs; i++)
+		if (wintest_procs[i] == pid)
+			return true;
+	return false;
+}
+
+//NOTE: a window owned by one of ours (a message box, a dialog) counts even when
+//NOTE: another process hosts it: walk the owner chain, capped against loops.
+static bool
+wintest_owned_by_tracked (HWND hwnd)
+{
+	for (int depth = 0; depth < 8; depth++) {
+		HWND owner = GetWindow (hwnd, GW_OWNER);
+		if (!owner)
+			return false;
+		DWORD pid = 0;
+		GetWindowThreadProcessId (owner, &pid);
+		if (wintest_pid_tracked (pid))
+			return true;
+		hwnd = owner;
+	}
+	return false;
+}
+
+bool
+wintest_window_shows (HWND hwnd)
+{
+	// Visible, not a tool window, not cloaked (hidden UWP surfaces), and not
+	// a zero-size stray.
+	if (!IsWindowVisible (hwnd)) return false;
+	LONG_PTR ex = GetWindowLongPtr (hwnd, GWL_EXSTYLE);
+	if (ex & WS_EX_TOOLWINDOW) return false;
+	BOOL cloaked = FALSE;
+	if (SUCCEEDED (DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked)
+		return false;
+	RECT r;
+	if (!GetWindowRect (hwnd, &r)) return false;
+	return (r.right - r.left > 0 && r.bottom - r.top > 0) || IsIconic (hwnd);
+}
+
+
+static BOOL CALLBACK
+wintest_enum_cb (HWND hwnd, LPARAM lp)
+{
+	struct wintest_enum_ctx* ctx = (struct wintest_enum_ctx*) lp;
+	if (!wintest_window_shows (hwnd)) return TRUE;
+	DWORD pid = 0;
+	GetWindowThreadProcessId (hwnd, &pid);
+	if (ctx->match) {
+		if (hwnd == ctx->match) {
+			ctx->n = 1;
+			return FALSE;
+		}
+		return TRUE;
+	}
+	//NOTE: scoped sets (the reported window set) keep the session's apps and
+	//NOTE: the windows they own, and disregard everything else.
+	if (ctx->scoped && !wintest_pid_tracked (pid) && !wintest_owned_by_tracked (hwnd))
+		return TRUE;
+	if (ctx->pid && pid != ctx->pid) return TRUE;
+	if (ctx->title_contains) {
+		char title[512];
+		GetWindowTextA (hwnd, title, (int) sizeof title);
+		if (!strstr (title, ctx->title_contains)) return TRUE;
+	}
+	if (ctx->cls) {
+		char cls[256];
+		if (!GetClassNameA (hwnd, cls, (int) sizeof cls)) return TRUE;
+		if (strcmp (cls, ctx->cls) != 0) return TRUE;
+	}
+	if (ctx->out && ctx->n < (ssize_t) ctx->cap) {
+		struct wintest_window* w = &ctx->out[ctx->n];
+		w->hwnd = hwnd;
+		w->pid = pid;
+		w->title[0] = w->cls[0] = '\0';
+		GetWindowTextA (hwnd, w->title, (int) sizeof w->title);
+		GetClassNameA (hwnd, w->cls, (int) sizeof w->cls);
+		GetWindowRect (hwnd, &w->rect);
+		w->minimized = IsIconic (hwnd);
+		ctx->n++;
+	} else if (ctx->out) {
+		ctx->overflow = true;
+	}
+	return TRUE;
+}
+
+
+bool
+wintest_window_on_desktop (HWND hwnd)
+{
+	struct wintest_enum_ctx ctx = { 0 };
+	ctx.match = hwnd;
+	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
+	return ctx.n == 1;
+}
+
+
+ssize_t
+wintest_list_windows (struct wintest_window* out, size_t cap)
+{
+	struct wintest_enum_ctx ctx = { 0 };
+	ctx.out = out;
+	ctx.cap = cap;
+	ctx.scoped = true;
+	//NOTE: on an empty desktop EnumDesktopWindows returns FALSE with
+	//NOTE: GetLastError()==0 (verified); the count is what matters.
+	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
+	if (ctx.overflow) return -1;
+	//NOTE: the frontmost window of the set is the one no window precedes in
+	//NOTE: z-order: the desktop's de facto active window. At most one.
+	for (ssize_t i = 0; i < ctx.n; i++)
+		out[i].front = false;
+	for (ssize_t i = 0; i < ctx.n; i++) {
+		if (GetWindow (out[i].hwnd, GW_HWNDPREV) == NULL) {
+			out[i].front = true;
+			break;
+		}
+	}
+	return ctx.n;
+}
+
+
+//NOTE: the activation invariant. Foreground and focus are per-desktop, and the
+//NOTE: agent thread is attached to the agent desktop, so from here these calls
+//NOTE: act on that desktop's own foreground/focus state and never touch the
+//NOTE: user's. After every job and on every idle tick: whichever window of the
+//NOTE: session's apps is frontmost becomes the desktop's foreground, and its
+//NOTE: thread gets a focused window when it holds none — so something the agent
+//NOTE: is watching is always active, and an app that checks GetForegroundWindow
+//NOTE: or its own focus sees itself active. Nothing is simulated; if the app
+//NOTE: changes the front (a message box opens), we put it back.
+static void
+wintest_keep_focus (void)
+{
+	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+	static HWND wlast_front;	// lifecycle log: only when the front changes
+	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
+	if (n <= 0) return;
+	HWND front = wins[0].hwnd;
+	for (ssize_t i = 0; i < n; i++)
+		if (wins[i].front) {
+			front = wins[i].hwnd;
+			break;
+		}
+	if (GetForegroundWindow () != front) {
+		SetForegroundWindow (front);
+		if (GetForegroundWindow () != front) {
+			//NOTE: the foreground lock can refuse a background caller:
+			//NOTE: share the current foreground thread's input queue,
+			//NOTE: retry, and detach again. Same desktop, so safe.
+			HWND cur = GetForegroundWindow ();
+			DWORD self = GetCurrentThreadId ();
+			DWORD curt = 0;
+			if (cur && (curt = GetWindowThreadProcessId (cur, NULL)) && curt != self) {
+				bool attached = AttachThreadInput (self, curt, TRUE);
+				SetForegroundWindow (front);
+				if (attached)
+					AttachThreadInput (self, curt, FALSE);
+			}
+		}
+	}
+	DWORD tid = 0;
+	GetWindowThreadProcessId (front, &tid);
+	GUITHREADINFO gi = { 0 };
+	gi.cbSize = sizeof gi;
+	if (GetGUIThreadInfo (tid, &gi) && gi.hwndFocus == NULL) {
+		//NOTE: the app's thread holds no focus: give its active window one,
+		//NOTE: so posted input and the app's own focus logic see a focus.
+		SetFocus (gi.hwndActive ? gi.hwndActive : front);
+	}
+	//NOTE: lifecycle log, only when the front actually changed and stuck.
+	if (front != wlast_front && GetForegroundWindow () == front) {
+		wlast_front = front;
+		fprintf (stderr, "wintest: front window %llu is the desktop foreground\n",
+			 (unsigned long long) (intptr_t) front);
+	}
+}
+
+
+// Find the first shown window of pid; 0 when none yet.
+static HWND
+wintest_find_pid_window (DWORD pid)
+{
+	struct wintest_enum_ctx ctx = { 0 };
+	ctx.pid = pid;
+	ctx.cap = 1;
+	ctx.out = (struct wintest_window[1]) { 0 };
+	//NOTE: cap 1 with out set collects into the array; a match shows up as n==1.
+	//NOTE: cap MUST be set: with the zeroed cap below the callback overflows
+	//NOTE: and never collects, which once made the launch wait time out forever.
+	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
+	return ctx.n == 1 ? ctx.out[0].hwnd : NULL;
+}
+
+
+//
+//	launch (agent thread)
+//
+
+struct wintest_launch_args {
+	const char* path;
+	const char* const* args;
+	size_t nargs;
+	const char* cwd;
+	int wait_ms;
+	DWORD pid;
+};
+
+// Quote one command-line token the CreateProcess way: always quoted when it
+// contains spaces or quotes; embedded quotes doubled.
+static ssize_t
+wintest_quote (char* dst, size_t cap, const char* s)
+{
+	bool need = strchr (s, ' ') != NULL || strchr (s, '\t') != NULL || *s == '\0';
+	if (!need)
+		return (ssize_t) snprintf (dst, cap, "%s", s);
+	ssize_t n = snprintf (dst, cap, "\"");
+	for (const char* p = s; *p; p++) {
+		if (*p == '"') {
+			if ((size_t) n + 3 >= cap) return -1;
+			n += snprintf (dst + n, cap - (size_t) n, "\\\"");
+		} else {
+			if ((size_t) n + 2 >= cap) return -1;
+			n += snprintf (dst + n, cap - (size_t) n, "%c", *p);
+		}
+	}
+	if ((size_t) n + 2 >= cap) return -1;
+	n += snprintf (dst + n, cap - (size_t) n, "\"");
+	return n;
+}
+
+
+static int
+wintest_launch_job (void* arg)
+{
+	struct wintest_launch_args* la = (struct wintest_launch_args*) arg;
+
+	// Build the command line, then its UTF-16 form for CreateProcessW.
+	char* cmdline = malloc (8192);
+	if (!cmdline) return -1;
+	ssize_t n = wintest_quote (cmdline, 8192, la->path);
+	if (n < 0) { free (cmdline); return -1; }
+	for (size_t i = 0; i < la->nargs; i++) {
+		if ((size_t) n + 2 >= 8192) break;
+		cmdline[n++] = ' ';
+		ssize_t q = wintest_quote (cmdline + n, 8192 - (size_t) n, la->args[i]);
+		if (q < 0) { free (cmdline); return -1; }
+		n += q;
+	}
+	wchar_t* wcmd = malloc ((n + 1) * sizeof (wchar_t));
+	if (!wcmd) { free (cmdline); return -1; }
+	MultiByteToWideChar (CP_UTF8, 0, cmdline, (int) n, wcmd, (int) n + 1);
+	free (cmdline);
+
+	wchar_t* wcwd = NULL;
+	if (la->cwd && *la->cwd) {
+		wcwd = malloc ((strlen (la->cwd) + 1) * sizeof (wchar_t));
+		if (!wcwd) { free (wcmd); return -1; }
+		MultiByteToWideChar (CP_UTF8, 0, la->cwd, -1, wcwd, (int) strlen (la->cwd) + 1);
+	}
+
+	STARTUPINFOW si = { 0 };
+	si.cb = sizeof si;
+	//NOTE: without this the child lands on the Default desktop even when the
+	//NOTE: calling thread is attached to the agent desktop (verified on Win11:
+	//NOTE: calling-thread inheritance is NOT honored by CreateProcessW here).
+	//NOTE: lpDesktop is non-const in the SDK; we never write through it.
+	si.lpDesktop = (LPWSTR) wintest_desktop_name;
+	PROCESS_INFORMATION pi = { 0 };
+	//NOTE: called from the agent thread, so the child and its primary thread
+	//NOTE: inherit the agent desktop — that is the whole point.
+	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, FALSE, 0, NULL, wcwd, &si, &pi);
+	free (wcmd);
+	free (wcwd);
+	if (!ok) {
+		DWORD err = GetLastError ();
+		fprintf (stderr, "wintest: CreateProcess failed (err %lu)\n", (unsigned long) err);
+		return -(int) err;	//NOTE: negative rc carries the Win32 error.
+	}
+	CloseHandle (pi.hThread);
+	la->pid = pi.dwProcessId;
+	//NOTE: put the child in the kill-on-close job: when this server dies (crash
+	//NOTE: or kill) the kernel kills the app too, so the session and its app
+	//NOTE: live and die together. Best effort: a failure only loses that guard.
+	if (wintest_job && !AssignProcessToJobObject (wintest_job, pi.hProcess))
+		fprintf (stderr, "wintest: cannot put pid=%lu in the job (err %lu)\n",
+			 (unsigned long) pi.dwProcessId, (unsigned long) GetLastError ());
+
+	// Poll for the first visible window of the child, with a second indicator:
+	// a child that exits before showing anything is a stub or a launcher, and
+	// waiting it out teaches nothing.
+	ULONGLONG deadline = GetTickCount64 () + (ULONGLONG) la->wait_ms;
+	bool exited = false;
+	do {
+		HWND hwnd = wintest_find_pid_window (pi.dwProcessId);
+		if (hwnd) {
+			//NOTE: tracked from here on: the app is the session's, and the
+			//NOTE: agent thread watches it until the session closes.
+			if (wintest_nprocs < WINTEST_MAX_PROCS) {
+				wintest_procs[wintest_nprocs] = pi.dwProcessId;
+				wintest_phnd[wintest_nprocs] = pi.hProcess;
+				wintest_nprocs++;
+			} else
+				CloseHandle (pi.hProcess);
+			return 0;
+		}
+		if (WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) {
+			exited = true;
+			break;
+		}
+		Sleep (100);
+		wintest_pump ();
+	} while (GetTickCount64 () < deadline);
+
+	//NOTE: no window yet is not necessarily a failure — the process may be a
+	//NOTE: slow launcher; the caller reports the pid either way, and a slow
+	//NOTE: launcher that never exits is still tracked and watched.
+	if (!exited && wintest_nprocs < WINTEST_MAX_PROCS) {
+		wintest_procs[wintest_nprocs] = pi.dwProcessId;
+		wintest_phnd[wintest_nprocs] = pi.hProcess;
+		wintest_nprocs++;
+	} else {
+		//NOTE: exited before showing a window (or the table is full): nothing
+		//NOTE: to watch, so the handle goes away untracked.
+		CloseHandle (pi.hProcess);
+	}
+	return exited ? 2 : 1;
+}
+
+
+int
+wintest_launch (const char* path, const char* const* args, size_t nargs, const char* cwd,
+		int wait_ms, DWORD* pid_out)
+{
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0 };
+	int rc = wintest_agent_run (wintest_launch_job, &la);
+	if (pid_out) *pid_out = la.pid;
+	return rc;	// 0 window found, 1 timed out, negative: -Win32Error
+}
+
+
+//NOTE: same as wintest_launch but for callers already running ON the agent
+//NOTE: thread (the job queue is single-slot, so nesting would deadlock-fail).
+int
+wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
+		      int wait_ms, DWORD* pid_out)
+{
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0 };
+	int rc = wintest_launch_job (&la);
+	if (pid_out) *pid_out = la.pid;
+	return rc;
+}
+
+
+//
+//	cleanup
+//
+
+static void
+wintest_pid_close (DWORD pid)
+{
+	// WM_CLOSE to every shown window of the pid first, so apps can save.
+	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+	struct wintest_enum_ctx ctx = { 0 };
+	ctx.pid = pid;
+	ctx.out = wins;
+	ctx.cap = WINTEST_MAX_WINDOWS;
+	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
+	for (ssize_t i = 0; i < ctx.n; i++)
+		PostMessage (wins[i].hwnd, WM_CLOSE, 0, 0);
+
+	HANDLE proc = OpenProcess (PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+	if (!proc) return;
+	ULONGLONG deadline = GetTickCount64 () + 2000;
+	while (GetTickCount64 () < deadline) {
+		if (WaitForSingleObject (proc, 100) == WAIT_OBJECT_0) break;
+	}
+	if (WaitForSingleObject (proc, 0) != WAIT_OBJECT_0)
+		TerminateProcess (proc, 1);
+	CloseHandle (proc);
+}
+
+
+void
+wintest_desktop_cleanup (void)
+{
+	for (size_t i = 0; i < wintest_nprocs; i++) {
+		wintest_pid_close (wintest_procs[i]);
+		if (wintest_phnd[i]) {
+			CloseHandle (wintest_phnd[i]);
+			wintest_phnd[i] = NULL;
+		}
+	}
+	wintest_nprocs = 0;
+	if (wintest_desktop) {
+		CloseDesktop (wintest_desktop);
+		wintest_desktop = NULL;
+	}
+}
