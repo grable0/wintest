@@ -159,13 +159,9 @@ extern int wintest_launch (const char* path, const char* const* args, size_t nar
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
 				 const char* cwd, int wait_ms, DWORD* pid_out);
 
-// One process with windows on the agent desktop (see wintest_list_processes).
-struct wintest_procinfo {
-	DWORD pid;
-	char name[260];		// image base name, or "" when it could not be read
-	size_t nwindows;
-	bool front;			// the process owns the desktop's front window
-};
+// The image base name of pid into buf, or "" when it cannot be read (exited,
+// access denied, or a protected process).
+extern void wintest_proc_name (DWORD pid, char* buf, size_t cap);
 
 // Build the UTF-16 command line for CreateProcessW: forward slashes in path
 // become backslashes (CreateProcess rejects '/'), then each arg is quoted as
@@ -218,11 +214,6 @@ extern int wintest_wait_for_window (DWORD pid, const char* title_contains, const
 // thread's focus chain (GetGUIThreadInfo) plus the capture window.
 // Formatted like wintest_get_text; 0 success, negative failure.
 extern int wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out);
-
-// Distinct pids across the reported window set (wintest_list_windows), into
-// out (at most cap): pid, image base name ("" when unreadable), window count,
-// front marker. Returns the count; -1 when the set itself overflows cap.
-extern ssize_t wintest_list_processes (struct wintest_procinfo* out, size_t cap);
 
 // SendMessageTimeoutW with SMTO_ABORTIFHUNG on the agent thread. When text
 // (UTF-8) is given, lparam becomes a UTF-16 buffer of that string (WM_SETTEXT
@@ -285,9 +276,9 @@ extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, si
 
 
 //
-//	auto-capture recorder (rec.c)
+//	capture recorder (rec.c)
 //
-//	An independent recording session: started with autocapture_start, frames
+//	An independent recording session: started with capture_start, frames
 //	arrive from a time trigger (the agent thread's 200 ms idle tick) and/or
 //	action triggers (before/after every state-changing tool call), target the
 //	front window of the scoped set, and every frame is deduplicated by a
@@ -324,7 +315,7 @@ enum wintest_rec_trigger {
 };
 
 struct wintest_rec_frame {
-	uint8_t* png;			// owned; transfers to the caller at stop
+	uint8_t* png;			// owned; transfers to the caller at stop (NULL for a duplicate)
 	size_t len;
 	ULONGLONG t;			// GetTickCount64 at capture
 	HWND hwnd;
@@ -338,6 +329,9 @@ struct wintest_rec_frame {
 	enum wintest_rec_trigger trigger;
 	ULONGLONG action_seq;		// 0 for INIT/TIME/STOP
 	bool before;			// ACTION only
+	uint64_t hash;			// pixel hash of this capture, the dedup set
+	bool dup;			// a duplicate: no pixels, a copy of dup_of's image
+	size_t dup_of;			// 0-based index of the unique frame it duplicates
 };
 
 struct wintest_rec_event {
@@ -349,21 +343,11 @@ struct wintest_rec_event {
 	int rc;			// filled after the job ran (-1 = n/a)
 };
 
-struct wintest_rec_note {		// a suppressed duplicate capture
-	ULONGLONG t;
-	enum wintest_rec_trigger trigger;
-	ULONGLONG action_seq;
-	bool before;
-	size_t dup_of;		// index of the identical kept frame
-};
-
 struct wintest_rec_result {		// ownership transfers to the caller at stop
 	struct wintest_rec_frame* frames;
 	size_t nframes;
 	struct wintest_rec_event* events;
 	size_t nevents;
-	struct wintest_rec_note* notes;
-	size_t nnotes;
 	size_t total_bytes;
 	double final_scale;
 	bool capped;		// the frame cap was reached
@@ -402,6 +386,42 @@ extern void wintest_rec_set_rc (ULONGLONG seq, int rc);
 extern int wintest_rec_stop (struct wintest_rec_result* out);
 
 extern void wintest_rec_result_free (struct wintest_rec_result* r);
+
+// One frame handed to capture_frame: metadata copied out of the session, png
+// a malloc'd copy the caller frees.
+struct wintest_rec_frame_ref {
+	uint8_t* png;
+	size_t len;
+	ULONGLONG t;
+	HWND hwnd;
+	char title[512];
+	int real_w;
+	int real_h;
+	int img_w;
+	int img_h;
+	double scale;
+	bool scaled_down;
+	enum wintest_rec_trigger trigger;
+	ULONGLONG action_seq;
+	bool before;
+	bool dup;			// the image is a copy of frame dup_of + 1
+	size_t dup_of;
+};
+
+// Hand a stopped session's frames to the recorder, which keeps them for
+// capture_frame until the next capture_start (replacing any earlier kept
+// frames). Takes ownership of r->frames and its pngs and leaves r->frames
+// NULL, so the caller's wintest_rec_result_free still frees the events and
+// notes.
+extern void wintest_rec_keep (struct wintest_rec_result* r);
+
+// Frames reachable by capture_frame: the live session's kept frames while
+// recording, else the kept stopped session's; 0 when neither exists.
+extern size_t wintest_rec_frame_count (void);
+
+// Copy frame n (1-based) of the live or kept session into out, with a
+// malloc'd png copy. 0 success, -1 no such frame or out of memory.
+extern int wintest_rec_get_frame (size_t n, struct wintest_rec_frame_ref* out);
 
 
 //

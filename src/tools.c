@@ -49,23 +49,27 @@ errf (mcpc_ucbr_t* ucbr, const char* fmt, ...)
 
 
 // One window line with dual geometry: the scaled-space rect the agent works
-// in, and the real-pixel rect, plus the session scale.
+// in, and the real-pixel rect, plus the session scale. The exe base name of
+// the owning process comes along ("" unreadable prints as (unknown)).
 static void
 fmt_window (char* buf, size_t cap, const struct wintest_window* w)
 {
+	char exe[260] = { 0 };
+	wintest_proc_name (w->pid, exe, sizeof exe);
+	const char* exn = exe[0] ? exe : "(unknown)";
 	if (wintest_scale >= 1.0) {
-		snprintf (buf, cap, "hwnd=%llu pid=%u title=\"%s\" class=%s rect=%d,%d %dx%d%s%s",
-			  (unsigned long long) (intptr_t) w->hwnd, (unsigned) w->pid, w->title, w->cls,
-			  (int) w->rect.left, (int) w->rect.top,
+		snprintf (buf, cap, "hwnd=%llu pid=%u exe=%s title=\"%s\" class=%s rect=%d,%d %dx%d%s%s",
+			  (unsigned long long) (intptr_t) w->hwnd, (unsigned) w->pid, exn, w->title,
+			  w->cls, (int) w->rect.left, (int) w->rect.top,
 			  (int) (w->rect.right - w->rect.left),
 			  (int) (w->rect.bottom - w->rect.top), w->minimized ? " [minimized]" : "",
 			  w->front ? " [front]" : "");
 		return;
 	}
 	snprintf (buf, cap,
-		  "hwnd=%llu pid=%u title=\"%s\" class=%s rect=%d,%d %dx%d%s%s "
+		  "hwnd=%llu pid=%u exe=%s title=\"%s\" class=%s rect=%d,%d %dx%d%s%s "
 		  "(real %d,%d %dx%d, scale %g)",
-		  (unsigned long long) (intptr_t) w->hwnd, (unsigned) w->pid, w->title, w->cls,
+		  (unsigned long long) (intptr_t) w->hwnd, (unsigned) w->pid, exn, w->title, w->cls,
 		  wintest_scaled_coord (w->rect.left), wintest_scaled_coord (w->rect.top),
 		  wintest_scaled_coord (w->rect.right - w->rect.left),
 		  wintest_scaled_coord (w->rect.bottom - w->rect.top),
@@ -334,80 +338,89 @@ static int op_close (HWND h, void* p)	{ struct wintest_op* o = p; return wintest
 
 
 static void
-move_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+set_window_rect_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	int x = get_i32 (tool, ucbr, "x", 0);
-	int y = get_i32 (tool, ucbr, "y", 0);
-	if (x == INT32_MIN || y == INT32_MIN) return;
-	struct wintest_op o = { wintest_real_coord (x), wintest_real_coord (y) };
-	char detail[128];
-	snprintf (detail, sizeof detail, "x=%d y=%d", o.a, o.b);
-	if (run_validated (hwnd, ucbr, "move_window", op_move, &o, detail)) {
-		textf (ucbr, "moved to real %d,%d (scaled %d,%d)", o.a, o.b, x, y);
-	}
-}
-
-
-static void
-resize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	HWND hwnd = get_hwnd (tool, ucbr);
-	if (!hwnd) return;
-	int w = get_i32 (tool, ucbr, "width", 0);
-	int h = get_i32 (tool, ucbr, "height", 0);
-	if (w == INT32_MIN || h == INT32_MIN) return;
-	if (w <= 0 || h <= 0) {
-		errf (ucbr, "'width' and 'height' must be positive");
+	bool has_x = mcpc_tool_has_tpropval (tool, "x");
+	bool has_y = mcpc_tool_has_tpropval (tool, "y");
+	bool has_w = mcpc_tool_has_tpropval (tool, "width");
+	bool has_h = mcpc_tool_has_tpropval (tool, "height");
+	if (has_x != has_y) {
+		errf (ucbr, "give both 'x' and 'y', or neither");
 		return;
 	}
-	struct wintest_op o = { wintest_real_coord (w), wintest_real_coord (h) };
-	char detail[128];
-	snprintf (detail, sizeof detail, "w=%d h=%d", o.a, o.b);
-	if (run_validated (hwnd, ucbr, "resize_window", op_resize, &o, detail)) {
+	if (has_w != has_h) {
+		errf (ucbr, "give both 'width' and 'height', or neither");
+		return;
+	}
+	if (!has_x && !has_w) {
+		errf (ucbr, "give at least one of the x/y or width/height pairs");
+		return;
+	}
+	int x = 0, y = 0;
+	if (has_x) {
+		x = get_i32 (tool, ucbr, "x", 0);
+		y = get_i32 (tool, ucbr, "y", 0);
+		if (x == INT32_MIN || y == INT32_MIN) return;
+	}
+	int w = 0, h = 0;
+	if (has_w) {
+		w = get_i32 (tool, ucbr, "width", 0);
+		h = get_i32 (tool, ucbr, "height", 0);
+		if (w == INT32_MIN || h == INT32_MIN) return;
+		if (w <= 0 || h <= 0) {
+			errf (ucbr, "'width' and 'height' must be positive");
+			return;
+		}
+	}
+	if (has_x) {
+		struct wintest_op o = { wintest_real_coord (x), wintest_real_coord (y) };
+		char detail[128];
+		snprintf (detail, sizeof detail, "x=%d y=%d", o.a, o.b);
+		if (!run_validated (hwnd, ucbr, "set_window_rect", op_move, &o, detail))
+			return;
+		textf (ucbr, "moved to real %d,%d (scaled %d,%d)", o.a, o.b, x, y);
+	}
+	if (has_w) {
+		struct wintest_op o = { wintest_real_coord (w), wintest_real_coord (h) };
+		char detail[128];
+		snprintf (detail, sizeof detail, "w=%d h=%d", o.a, o.b);
+		if (!run_validated (hwnd, ucbr, "set_window_rect", op_resize, &o, detail))
+			return;
 		textf (ucbr, "resized to real %dx%d (scaled %dx%d)", o.a, o.b, w, h);
 	}
 }
 
 
 static void
-minimize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+window_state_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "minimize_window", op_minimize, NULL, NULL))
-		textf (ucbr, "minimized");
-}
-
-
-static void
-maximize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	HWND hwnd = get_hwnd (tool, ucbr);
-	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "maximize_window", op_maximize, NULL, NULL))
-		textf (ucbr, "maximized");
-}
-
-
-static void
-restore_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	HWND hwnd = get_hwnd (tool, ucbr);
-	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "restore_window", op_restore, NULL, NULL))
-		textf (ucbr, "restored");
-}
-
-
-static void
-bring_to_front_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	HWND hwnd = get_hwnd (tool, ucbr);
-	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "bring_to_front", op_front, NULL, NULL))
-		textf (ucbr, "brought to front on the agent desktop");
+	char action[32] = { 0 };
+	if (!get_str (tool, ucbr, "action", action, sizeof action, true)) return;
+	int (*op) (HWND, void*);
+	const char* done;
+	if (!strcmp (action, "minimize")) {
+		op = op_minimize;
+		done = "minimized";
+	} else if (!strcmp (action, "maximize")) {
+		op = op_maximize;
+		done = "maximized";
+	} else if (!strcmp (action, "restore")) {
+		op = op_restore;
+		done = "restored";
+	} else if (!strcmp (action, "front")) {
+		op = op_front;
+		done = "brought to front on the agent desktop";
+	} else {
+		errf (ucbr, "'action' must be minimize, maximize, restore or front, got \"%s\"",
+		      action);
+		return;
+	}
+	if (run_validated (hwnd, ucbr, "window_state", op, NULL, action))
+		textf (ucbr, "%s", done);
 }
 
 
@@ -953,64 +966,13 @@ screenshot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 }
 
 
-static void
-capture_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	shot_call (tool, ucbr, 0, 0);
-}
-
-
-//
-//	text, kill, shutdown
-//
-
-struct wintest_text_job {
-	HWND hwnd;
-	char* buf;
-	size_t cap;
-	size_t len;
-};
-
-
-static int
-wintest_text_run (void* a)
-{
-	struct wintest_text_job* j = (struct wintest_text_job*) a;
-	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
-	return wintest_get_text (j->hwnd, j->buf, j->cap, &j->len);
-}
-
-
-static void
-get_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	HWND hwnd = get_hwnd (tool, ucbr);
-	if (!hwnd) return;
-	struct wintest_text_job j = { hwnd, NULL, 0, 0 };
-	j.buf = malloc (256 * 1024);
-	if (!j.buf) {
-		errf (ucbr, "out of memory");
-		return;
-	}
-	j.cap = 256 * 1024;
-	int rc = wintest_agent_run (wintest_text_run, &j);
-	if (rc == -100)
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-	else if (rc)
-		errf (ucbr, "get_text failed");
-	else
-		textf (ucbr, "%s", j.buf);
-	free (j.buf);
-}
-
-
 //
 //	inspection and manipulation
 //
 
 struct wintest_desc_job {
 	HWND hwnd;
+	bool texts;
 	char* buf;
 	size_t cap;
 	size_t len;
@@ -1022,7 +984,14 @@ wintest_desc_run (void* a)
 {
 	struct wintest_desc_job* j = (struct wintest_desc_job*) a;
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
-	return wintest_describe_window (j->hwnd, j->buf, j->cap, &j->len);
+	int rc = wintest_describe_window (j->hwnd, j->buf, j->cap, &j->len);
+	if (rc || !j->texts) return rc;
+	//NOTE: the texts block appends into the same buffer right after the
+	//NOTE: identity block; both run on the agent thread.
+	size_t appended = 0;
+	rc = wintest_get_text (j->hwnd, j->buf + j->len, j->cap - j->len, &appended);
+	if (!rc) j->len += appended;
+	return rc;
 }
 
 
@@ -1031,13 +1000,15 @@ describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	struct wintest_desc_job j = { hwnd, NULL, 0, 0 };
-	j.buf = malloc (64 * 1024);
+	int texts = get_i32 (tool, ucbr, "texts", 0);
+	if (texts == INT32_MIN) return;
+	struct wintest_desc_job j = { hwnd, texts != 0, NULL, 0, 0 };
+	j.buf = malloc (256 * 1024);
 	if (!j.buf) {
 		errf (ucbr, "out of memory");
 		return;
 	}
-	j.cap = 64 * 1024;
+	j.cap = 256 * 1024;
 	int rc = wintest_agent_run (wintest_desc_run, &j);
 	if (rc == -100)
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
@@ -1047,47 +1018,6 @@ describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	else
 		textf (ucbr, "%s", j.buf);
 	free (j.buf);
-}
-
-
-struct wintest_procs_job {
-	char text[8192];
-};
-
-
-static int
-wintest_procs_run (void* a)
-{
-	struct wintest_procs_job* j = (struct wintest_procs_job*) a;
-	static struct wintest_procinfo procs[WINTEST_MAX_PROCS];
-	ssize_t n = wintest_list_processes (procs, WINTEST_MAX_PROCS);
-	if (n < 0) {
-		snprintf (j->text, sizeof j->text, "too many distinct pids (> %d)",
-			  WINTEST_MAX_PROCS);
-		return -1;
-	}
-	size_t off = (size_t) snprintf (j->text, sizeof j->text,
-					"%zd process(es) with windows on the agent desktop", n);
-	for (ssize_t i = 0; i < n; i++) {
-		int k = snprintf (j->text + off, sizeof j->text - off,
-				  "\npid=%u name=%s windows=%zu%s",
-				  (unsigned) procs[i].pid,
-				  procs[i].name[0] ? procs[i].name : "(unknown)",
-				  procs[i].nwindows, procs[i].front ? " [front]" : "");
-		if (k < 0 || (size_t) k >= sizeof j->text - off) break;
-		off += (size_t) k;
-	}
-	return 0;
-}
-
-
-static void
-list_processes_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
-{
-	(void) tool;
-	struct wintest_procs_job j = { { 0 } };
-	wintest_agent_run (wintest_procs_run, &j);
-	textf (ucbr, "%s", j.text);
 }
 
 
@@ -1483,11 +1413,11 @@ kill_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 
 //
-//	auto-capture
+//	capture
 //
 
 static void
-autocapture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+capture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	int every_ms = get_i32 (tool, ucbr, "every_ms", 0);
 	int before = get_i32 (tool, ucbr, "before", 1);
@@ -1510,13 +1440,13 @@ autocapture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	if (wintest_rec_begin (every_ms, before != 0, after != 0, max_frames)) {
-		errf (ucbr, "autocapture is already running; stop it first");
+		errf (ucbr, "capture is already running; stop it first");
 		return;
 	}
 	//NOTE: the initial capture, through the same grab path (front window,
 	//NOTE: dedup set fresh so it always lands).
 	wintest_rec_shot (REC_INIT, 0, true);
-	textf (ucbr, "autocapture started: every_ms=%d, before=%d, after=%d, max_frames=%d; "
+	textf (ucbr, "capture started: every_ms=%d, before=%d, after=%d, max_frames=%d; "
 	       "initial frame captured%s",
 	       every_ms, before != 0, after != 0, max_frames,
 	       clamped ? " (every_ms clamped to the 200 ms tick)" : "");
@@ -1526,16 +1456,16 @@ autocapture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 // The trigger's manifest name: "action#2 before" for action frames, the rest
 // are single words.
 static const char*
-rec_trigger_desc (const struct wintest_rec_frame* f)
+rec_trigger_desc (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 {
 	static char tmp[64];
-	switch (f->trigger) {
+	switch (trig) {
 		case REC_INIT:	return "init";
 		case REC_TIME:	return "time";
 		case REC_STOP:	return "stop";
 		case REC_ACTION:
 			snprintf (tmp, sizeof tmp, "action#%llu %s",
-				  (unsigned long long) f->action_seq, f->before ? "before" : "after");
+				  (unsigned long long) seq, before ? "before" : "after");
 			return tmp;
 	}
 	return "?";
@@ -1543,11 +1473,11 @@ rec_trigger_desc (const struct wintest_rec_frame* f)
 
 
 static void
-autocapture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+capture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	(void) tool;
 	if (!wintest_rec_active ()) {
-		errf (ucbr, "autocapture is not running");
+		errf (ucbr, "capture is not running");
 		return;
 	}
 	//NOTE: the final screenshot: the front window at the moment of stopping,
@@ -1555,22 +1485,35 @@ autocapture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	wintest_rec_shot (REC_STOP, 0, false);
 	struct wintest_rec_result res;
 	if (wintest_rec_stop (&res)) {
-		errf (ucbr, "autocapture is not running");
+		errf (ucbr, "capture is not running");
 		return;
 	}
 
 	for (size_t i = 0; i < res.nframes; i++) {
 		const struct wintest_rec_frame* f = &res.frames[i];
+		if (f->dup) {
+			textf (ucbr,
+				"frame %zu/%zu: t=+%llu ms, %s, hwnd=%llu title=\"%s\", "
+				"duplicate of frame %zu (identical image; capture_frame "
+				"serves a copy of it)",
+				i + 1, res.nframes, (unsigned long long) (f->t - res.t0),
+				rec_trigger_desc (f->trigger, f->action_seq, f->before),
+				(unsigned long long) (intptr_t) f->hwnd, f->title,
+				f->dup_of + 1);
+			continue;
+		}
 		textf (ucbr,
 			"frame %zu/%zu: t=+%llu ms, %s, hwnd=%llu title=\"%s\", real %dx%d, "
 			"image %dx%d, %zu bytes, scale %g%s",
 			i + 1, res.nframes, (unsigned long long) (f->t - res.t0),
-			rec_trigger_desc (f),
+			rec_trigger_desc (f->trigger, f->action_seq, f->before),
 			(unsigned long long) (intptr_t) f->hwnd, f->title,
 			f->real_w, f->real_h, f->img_w, f->img_h, f->len, f->scale,
 			f->scaled_down ? ", auto-halved" : "");
-		mcpc_ucbr_toolcall_add_image (ucbr, f->png, f->len, "image/png");
 	}
+	if (res.nframes)
+		textf (ucbr, "the %zu frame(s) are kept; fetch one with capture_frame "
+		       "(1-based index, -1 = last)", res.nframes);
 
 	for (size_t i = 0; i < res.nevents; i++) {
 		const struct wintest_rec_event* e = &res.events[i];
@@ -1599,27 +1542,10 @@ autocapture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 				e->hwnd ? (unsigned long long) (intptr_t) e->hwnd : 0ull, e->rc, corr);
 	}
 
-	for (size_t i = 0; i < res.nnotes; i++) {
-		const struct wintest_rec_note* n = &res.notes[i];
-		const char* trig = n->trigger == REC_TIME ? "time"
-				 : n->trigger == REC_STOP ? "final" : "action";
-		if (n->trigger == REC_ACTION) {
-			char buf[128];
-			snprintf (buf, sizeof buf, "action#%llu %s",
-				  (unsigned long long) n->action_seq, n->before ? "before" : "after");
-			trig = buf;	//NOTE: static storage would alias across notes;
-			textf (ucbr, "t=+%llu ms, %s capture: no change since frame %zu "
-			       "(identical image)",
-			       (unsigned long long) (n->t - res.t0), buf, n->dup_of + 1);
-			continue;
-		}
-		textf (ucbr, "t=+%llu ms, %s capture: no change since frame %zu (identical image)",
-			(unsigned long long) (n->t - res.t0), trig, n->dup_of + 1);
-	}
-
-	textf (ucbr, "autocapture stopped: %zu frames (%zu duplicate captures suppressed), "
-	       "%zu events, %.1f MiB of images",
-	       res.nframes, res.duplicates, res.nevents, (double) res.total_bytes / (1024.0 * 1024.0));
+	textf (ucbr, "capture stopped: %zu frames (%zu of them duplicates kept as "
+	       "copies of the frame they match), %zu events, %.1f MiB of images",
+	       res.nframes, res.duplicates, res.nevents,
+	       (double) res.total_bytes / (1024.0 * 1024.0));
 	if (res.capped)
 		textf (ucbr, "frame cap reached: later triggers recorded events only");
 	if (res.hard_capped)
@@ -1627,15 +1553,58 @@ autocapture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			(unsigned) (WINTEST_REC_HARD_BYTES >> 20));
 	if (res.skipped)
 		textf (ucbr, "%zu capture(s) skipped (window gone mid-flight)", res.skipped);
-	//NOTE: a suppressed final capture means the current state IS the kept
-	//NOTE: frame; say so instead of delivering a duplicate image.
-	for (size_t i = 0; i < res.nnotes; i++)
-		if (res.notes[i].trigger == REC_STOP) {
-			textf (ucbr, "the final state equals frame %zu; no extra image delivered",
-			       res.notes[i].dup_of + 1);
-			break;
-		}
+	//NOTE: the frames stay reachable by capture_frame until the next
+	//NOTE: capture_start; the events were the caller's to print.
+	wintest_rec_keep (&res);
 	wintest_rec_result_free (&res);
+}
+
+
+static void
+capture_frame_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int index = get_i32 (tool, ucbr, "index", -1);
+	if (index == INT32_MIN) return;
+	size_t total = wintest_rec_frame_count ();
+	if (!total) {
+		errf (ucbr, "no capture session; capture_start first "
+		       "(kept frames live until the next capture_start)");
+		return;
+	}
+	size_t n;
+	if (index < 0) {
+		n = total;		//NOTE: -1: the last kept frame.
+	} else if (index == 0) {
+		errf (ucbr, "'index' is 1-based; 0 is not a frame");
+		return;
+	} else {
+		n = (size_t) index;
+	}
+	if (n > total) {
+		errf (ucbr, "no frame %zu; the session kept %zu", n, total);
+		return;
+	}
+	struct wintest_rec_frame_ref f;
+	//NOTE: a live session may have appended frames since the count; the
+	//NOTE: getter re-checks under the recorder's lock and this only fails
+	//NOTE: on OOM or a vanished frame.
+	if (wintest_rec_get_frame (n, &f)) {
+		errf (ucbr, "frame %zu could not be read (out of memory?)", n);
+		return;
+	}
+	char dup[64] = "";
+	if (f.dup)
+		snprintf (dup, sizeof dup, ", duplicate of frame %zu (a copy of its image)",
+			  f.dup_of + 1);
+	textf (ucbr, "frame %zu/%zu: t=+%llu ms, %s, hwnd=%llu title=\"%s\", real %dx%d, "
+	       "image %dx%d, %zu bytes, scale %g%s%s",
+	       n, total, (unsigned long long) f.t,
+	       rec_trigger_desc (f.trigger, f.action_seq, f.before),
+	       (unsigned long long) (intptr_t) f.hwnd, f.title,
+	       f.real_w, f.real_h, f.img_w, f.img_h, f.len, f.scale,
+	       f.scaled_down ? ", auto-halved" : "", dup);
+	mcpc_ucbr_toolcall_add_image (ucbr, f.png, f.len, "image/png");
+	free (f.png);
 }
 
 
@@ -1683,12 +1652,6 @@ static const struct wintest_tprop launch_props[] = {
 
 static const struct wintest_tprop shot_props[] = { HWND_PROP };
 
-static const struct wintest_tprop capture_props[] = {
-	HWND_PROP,
-	P_IO ("fps", "Frames per second (default 5, max 10)."),
-	P_IO ("frames", "Number of frames (default 5, max 20)."),
-};
-
 static const struct wintest_tprop move_props[] = {
 	HWND_PROP,
 	P_I ("x", "Scaled-space x of the point in the window's image (0 = left edge of its screenshot)."),
@@ -1728,19 +1691,25 @@ static const struct wintest_tprop keys_props[] = {
 	P_J ("keys", "Key names in press order, e.g. [\"ctrl\",\"shift\",\"s\"]."),
 };
 
-static const struct wintest_tprop winmove_props[] = {
+static const struct wintest_tprop rect_props[] = {
 	HWND_PROP,
-	P_I ("x", "Scaled-space x of the window's new top-left corner (screen space)."),
-	P_I ("y", "Scaled-space y of the window's new top-left corner (screen space)."),
+	P_IO ("x", "Scaled-space x of the window's new top-left corner (screen space); give with 'y'."),
+	P_IO ("y", "Scaled-space y of the window's new top-left corner (screen space); give with 'x'."),
+	P_IO ("width", "New width in scaled pixels; give with 'height'."),
+	P_IO ("height", "New height in scaled pixels; give with 'width'."),
 };
 
-static const struct wintest_tprop resize_props[] = {
+static const struct wintest_tprop wstate_props[] = {
 	HWND_PROP,
-	P_I ("width", "New width in scaled pixels."),
-	P_I ("height", "New height in scaled pixels."),
+	P_S ("action", "minimize, maximize, restore or front (front switches which window the "
+		       "desktop keeps active; a z-order reorder may not commit)."),
 };
 
-static const struct wintest_tprop hwnd_props[] = { HWND_PROP };
+static const struct wintest_tprop desc_props[] = {
+	HWND_PROP,
+	P_IO ("texts", "Append the window title, its child controls' texts (WM_GETTEXT) and a "
+		       "UIA name/value peek (default 0)."),
+};
 
 static const struct wintest_tprop close_props[] = {
 	HWND_PROP,
@@ -1766,6 +1735,11 @@ static const struct wintest_tprop rec_start_props[] = {
 	P_IO ("after", "Capture after every state-changing tool call (default 1)."),
 	P_IO ("max_frames",
 	       "Frame cap (default 120, max 500); at the cap events keep recording but frames stop."),
+};
+
+static const struct wintest_tprop frame_props[] = {
+	P_IO ("index", "1-based frame number as listed in the capture_stop manifest (frame N/M); "
+		       "-1 (default) = the last kept frame."),
 };
 
 static const struct wintest_tprop point_props[] = {
@@ -1814,7 +1788,7 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  launch_call, launch_props),
 	T ("list_windows",
 	  "List the top-level windows of the launched apps on the agent desktop "
-	  "(hwnd, pid, title, class, rect). Message boxes and other windows the "
+	  "(hwnd, pid, exe, title, class, rect). Message boxes and other windows the "
 	  "apps own are included; anything else is disregarded. The topmost "
 	  "window in z-order is marked [front]; that is a z-order marker, not "
 	  "an activation state, and input does not need a window to be [front].",
@@ -1822,10 +1796,6 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	T ("screenshot",
 	  "Capture the window as a PNG image (PrintWindow, works off-screen).",
 	  screenshot_call, shot_props),
-	T ("capture",
-	  "Slideshow: capture the window repeatedly at a fixed rate and return all frames as "
-	  "PNG images, for watching real-time changes.",
-	  capture_call, capture_props),
 	T ("mouse_move", "Move the pointer to an image point of the window (screenshot-pixel "
 	  "space; the hidden desktop has no cursor of its own).",
 	  mouse_move_call, move_props),
@@ -1847,17 +1817,18 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "win, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, "
 	  "up, down, left, right, f1..f24, or single letters/digits.",
 	  press_keys_call, keys_props),
-	T ("move_window", "Move the window to (x,y) in scaled screen space.", move_window_call, winmove_props),
-	T ("resize_window", "Resize the window to width x height in scaled pixels.",
-	  resize_window_call, resize_props),
-	T ("minimize_window", "Minimize the window.", minimize_window_call, hwnd_props),
-	T ("maximize_window", "Maximize the window.", maximize_window_call, hwnd_props),
-	T ("restore_window", "Restore the window from minimized/maximized.", restore_window_call, hwnd_props),
-	T ("bring_to_front", "Make the window the agent desktop's foreground (active) window "
-	  "and try to raise its z-order to the top. The raise may not commit on a "
-	  "private desktop; input and capture never depend on it, so treat this as "
-	  "switching which window the desktop keeps active.",
-	  bring_to_front_call, hwnd_props),
+	T ("set_window_rect",
+	  "Move and/or resize the window. Give the x/y pair for a new top-left corner "
+	  "(scaled screen space) and/or the width/height pair in scaled pixels; at least "
+	  "one pair is required, both members of a pair.",
+	  set_window_rect_call, rect_props),
+	T ("window_state",
+	  "Change the window's state: minimize, maximize, restore (from minimized or "
+	  "maximized) or front. The front action makes the window the agent desktop's "
+	  "foreground (active) window and tries to raise its z-order to the top; the "
+	  "raise may not commit on a private desktop, and input and capture never "
+	  "depend on it, so treat it as switching which window the desktop keeps active.",
+	  window_state_call, wstate_props),
 	T ("close_window",
 	  "Ask the window to close (WM_CLOSE); terminates its process if it lingers.",
 	  close_window_call, close_props),
@@ -1865,21 +1836,14 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	T ("wait_for_window",
 	  "Poll until a window matches pid, title_contains or class (at least one).",
 	  wait_for_window_call, wait_props),
-	T ("get_text",
-	  "Read the window title, its child controls' texts (WM_GETTEXT) and a UI Automation "
-	  "name/value peek.",
-	  get_text_call, hwnd_props),
 	T ("describe_window",
 	  "One text block about a window for debugging: identity (hwnd, pid, thread, class, "
 	  "title), GWL_STYLE/GWL_EXSTYLE, owner/parent, z-order index, frame/client geometry "
 	  "(scaled + real), state flags (visible, minimized, cloaked, zoomed), thread "
-	  "responsiveness and the thread's focus chain plus the capture window.",
-	  describe_window_call, hwnd_props),
-	T ("list_processes",
-	  "The distinct processes with windows on the agent desktop: pid, image base name, "
-	  "window count, [front] marker. Scope: processes that have a reported window; a "
-	  "process whose window is not up yet is not listed.",
-	  list_processes_call, none_props),
+	  "responsiveness and the thread's focus chain plus the capture window. With "
+	  "texts=1 it also appends the title, the child controls' texts (WM_GETTEXT) and "
+	  "a UI Automation name/value peek.",
+	  describe_window_call, desc_props),
 	T ("hit_test",
 	  "Which window an image point lands on, through the same mapping a click uses: the "
 	  "child control under the point (hwnd, class, title, control id, client rect) or the "
@@ -1909,20 +1873,27 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "Does to the app what a user's click or keypress would, without coordinates. Same "
 	  "trust note as send_message: a wrong action can upset the app.",
 	  uia_action_call, uact_props),
-	T ("autocapture_start",
-	  "Start an auto-capture recording: an initial frame is taken immediately, then frames "
+	T ("capture_start",
+	  "Start a capture recording: an initial frame is taken immediately, then frames "
 	  "arrive from the time trigger (every_ms) and/or action triggers (before/after every "
-	  "state-changing tool call). The front window is the target, identical frames are "
-	  "suppressed (noted in the manifest), and autocapture_stop delivers every unique frame "
-	  "plus a manifest of what happened.",
-	  autocapture_start_call, rec_start_props),
-	T ("autocapture_stop",
-	  "Stop the auto-capture recording: takes one final screenshot of the front window "
-	  "(through the same duplicate check), then returns all kept frames as PNG images and a "
-	  "manifest: per frame (time, trigger, window, sizes, scale), per action event (tool, "
-	  "details, rc, correlated frames) and per suppressed duplicate (\"no change since "
-	  "frame N\").",
-	  autocapture_stop_call, none_props),
+	  "state-changing tool call). The front window is the target, identical captures become "
+	  "duplicate frames (no pixels; capture_frame serves them as a copy of the frame they "
+	  "match, noted in the manifest). Starting replaces any frames kept from a "
+	  "previous session.",
+	  capture_start_call, rec_start_props),
+	T ("capture_stop",
+	  "Stop the capture recording: takes one final screenshot of the front window "
+	  "(through the same duplicate check), then returns the manifest — per frame (time, "
+	  "trigger, window, sizes, scale, and duplicate marks) and per action event (tool, "
+	  "details, rc, correlated frames) — without the images. The frames are kept; fetch "
+	  "each one with capture_frame.",
+	  capture_stop_call, none_props),
+	T ("capture_frame",
+	  "Deliver one frame of the current capture session as a PNG image, with its manifest "
+	  "line: from a recording in progress or from the stopped session whose frames are "
+	  "kept (until the next capture_start). index is the 1-based frame number from the "
+	  "capture_stop manifest; -1 (default) is the last kept frame.",
+	  capture_frame_call, frame_props),
 	T ("shutdown",
 	  "Close every app launched on the agent desktop, destroy the desktop and stop the "
 	  "server.",
@@ -1960,7 +1931,7 @@ wintest_tools_register (struct mcpc_server* sv_)
 		"wintest drives Windows applications on a private desktop away from the user's "
 		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
 		"giving its size, the window's real size and the scale factor. Inspect with "
-		"describe_window, hit_test, get_pixel, uia_tree and list_processes; drive "
+		"list_windows, describe_window, hit_test, get_pixel and uia_tree; drive "
 		"controls directly with send_message and uia_action.");
 
 	for (size_t i = 0; i < countof (wintest_tooltable); i++)

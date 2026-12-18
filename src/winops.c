@@ -1,8 +1,9 @@
 // wintest window operations: geometry, show state, foreground, close/kill,
-// wait-for-window, and the inspection reads (describe_window, list_processes)
-// and raw send_message. All run as jobs on the agent thread (callers go
-// through wintest_agent_run in tools.c); coordinates are real pixels here —
-// the tool layer converts from scaled space.
+// wait-for-window, the inspection read (describe_window), the process-name
+// read (wintest_proc_name) and raw send_message. All run as jobs on the
+// agent thread (callers go through wintest_agent_run in tools.c);
+// coordinates are real pixels here — the tool layer converts from scaled
+// space.
 
 #include "wintest.h"
 
@@ -350,7 +351,7 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 
 
 //
-//	inspection: list_processes
+//	inspection: process name
 //
 
 #ifndef PROCESS_QUERY_LIMITED_INFORMATION
@@ -359,7 +360,7 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).
-static void
+void
 wintest_proc_name (DWORD pid, char* buf, size_t cap)
 {
 	buf[0] = '\0';
@@ -373,32 +374,6 @@ wintest_proc_name (DWORD pid, char* buf, size_t cap)
 		WideCharToMultiByte (CP_UTF8, 0, base, -1, buf, (int) cap - 1, NULL, NULL);
 	}
 	CloseHandle (h);
-}
-
-
-ssize_t
-wintest_list_processes (struct wintest_procinfo* out, size_t cap)
-{
-	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
-	ssize_t nw = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
-	if (nw < 0) return -1;
-	size_t n = 0;
-	for (ssize_t i = 0; i < nw; i++) {
-		size_t k;
-		for (k = 0; k < n; k++)
-			if (out[k].pid == wins[i].pid) break;
-		if (k == n) {
-			if (n >= cap) return -1;
-			memset (&out[n], 0, sizeof out[n]);
-			out[n].pid = wins[i].pid;
-			n++;
-		}
-		out[k].nwindows++;
-		if (wins[i].front) out[k].front = true;
-	}
-	for (size_t k = 0; k < n; k++)
-		wintest_proc_name (out[k].pid, out[k].name, sizeof out[k].name);
-	return (ssize_t) n;
 }
 
 

@@ -3,9 +3,10 @@
 // Starts the server as a child process, speaks newline-delimited JSON-RPC
 // over its stdin/stdout, and exercises the whole tool surface:
 // launch, wait_for_window, list_windows, screenshot (decodes the PNG and
-// checks its dimensions), get_text, type_text, mouse_click, capture,
-// move_window, resize_window, close_window and shutdown. Exits nonzero on
-// the first failed check; the server is terminated if it misbehaves.
+// checks its dimensions), describe_window, type_text, mouse_click,
+// capture_start/capture_stop/capture_frame, set_window_rect, close_window
+// and shutdown. Exits nonzero on the first failed check; the server is
+// terminated if it misbehaves.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -239,6 +240,16 @@ find_frame_dims (const char* hay, int* w, int* h)
 }
 
 
+// The manifest line states it as "image WxH": capture_frame's frame header.
+static bool
+find_img_dims (const char* hay, int* w, int* h)
+{
+	const char* p = strstr (hay, "image ");
+	if (!p) return false;
+	return sscanf (p, "image %dx%d", w, h) == 2;
+}
+
+
 //
 //	base64 decode and PNG checks
 //
@@ -373,10 +384,11 @@ check_png (const uint8_t* p, size_t n, int expw, int exh, const char* what)
 //
 
 static const char* tool_names[] = {
-	"launch", "list_windows", "screenshot", "capture", "mouse_move", "mouse_click",
-	"mouse_drag", "mouse_scroll", "type_text", "press_keys", "move_window", "resize_window",
-	"minimize_window", "maximize_window", "restore_window", "bring_to_front", "close_window",
-	"kill", "wait_for_window", "get_text", "shutdown",
+	"launch", "list_windows", "screenshot", "capture_start", "capture_stop",
+	"capture_frame", "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+	"type_text", "press_keys", "set_window_rect", "window_state", "close_window",
+	"kill", "wait_for_window", "describe_window", "hit_test", "get_pixel",
+	"send_message", "uia_tree", "uia_action", "shutdown",
 };
 
 
@@ -541,17 +553,17 @@ main (int argc, char** argv)
 	int fh = 0;
 	if (!find_frame_dims (resp, &fw, &fh)) die ("screenshot has no frame dims: %.300s", resp);
 	check_png (png, pnglen, fw, fh, "screenshot");
-	//NOTE: capture uses the DWM frame bounds while list_windows reports
+	//NOTE: screenshot uses the DWM frame bounds while list_windows reports
 	//NOTE: GetWindowRect, so allow a small discrepancy.
 	if (abs (fw - rw) > 16 || abs (fh - rh) > 16)
 		die ("screenshot %dx%d disagrees with listed rect %dx%d", fw, fh, rw, rh);
 	free (png);
 	free (resp);
 
-	// get_text
-	resp = call_tool (&s, "get_text", hargs);
-	if (strlen (resp) < 100) die ("get_text response looks empty: %s", resp);
-	note ("get_text OK (%zu bytes of JSON)", strlen (resp));
+	// describe_window with the texts block
+	resp = call_tool (&s, "describe_window", xfmt ("{\"hwnd\":%lld,\"texts\":1}", hwnd));
+	if (strlen (resp) < 100) die ("describe_window response looks empty: %s", resp);
+	note ("describe_window texts=1 OK (%zu bytes of JSON)", strlen (resp));
 	free (resp);
 
 	// type_text and mouse_click: prove the input path; charmap has no text
@@ -573,23 +585,44 @@ main (int argc, char** argv)
 	free (png2);
 	free (resp);
 
-	// capture slideshow
-	resp = call_tool (&s, "capture", xfmt ("{\"hwnd\":%lld,\"fps\":5,\"frames\":3}", hwnd));
-	if (count_pngs (resp) != 3)
-		die ("capture returned %llu frames, expected 3",
+	// capture recording: start, let a time trigger fire, stop (manifest only)
+	resp = call_tool (&s, "capture_start", xfmt ("{\"every_ms\":400}"));
+	if (!strstr (resp, "capture started"))
+		die ("capture_start did not report a start: %.300s", resp);
+	Sleep (700);
+	free (resp);
+	resp = call_tool (&s, "capture_stop", "{}");
+	if (!strstr (resp, "capture stopped"))
+		die ("capture_stop did not report a stop: %.300s", resp);
+	if (count_pngs (resp) != 0)
+		die ("capture_stop should carry only the manifest, got %llu image(s)",
 		     (unsigned long long) count_pngs (resp));
-	note ("capture OK (3 frames)");
-	if (outdir)
-		save_pngs (resp, outdir);
+	note ("capture_stop OK (manifest only)");
 	free (resp);
 
-	// move and resize, then re-check the geometry
-	resp = call_tool (&s, "move_window", xfmt ("{\"hwnd\":%lld,\"x\":20,\"y\":20}", hwnd));
+	// capture_frame: the last kept frame arrives as an image on request
+	resp = call_tool (&s, "capture_frame", "{\"index\":-1}");
+	uint8_t* cfpng = extract_png (resp, &pnglen);
+	if (!cfpng) die ("capture_frame returned no image: %.300s", resp);
+	int cfw = 0;
+	int cfh = 0;
+	if (!find_img_dims (resp, &cfw, &cfh))
+		die ("capture_frame has no frame dims: %.300s", resp);
+	check_png (cfpng, pnglen, cfw, cfh, "capture_frame");
+	free (cfpng);
+	if (outdir)
+		save_pngs (resp, outdir);
+	note ("capture_frame OK");
 	free (resp);
-	note ("move_window OK");
-	resp = call_tool (&s, "resize_window", xfmt ("{\"hwnd\":%lld,\"width\":300,\"height\":200}", hwnd));
+
+	// move and resize in one call, then re-check the geometry
+	resp = call_tool (&s, "set_window_rect",
+			  xfmt ("{\"hwnd\":%lld,\"x\":20,\"y\":20,\"width\":300,\"height\":200}",
+				hwnd));
+	if (!strstr (resp, "moved") || !strstr (resp, "resized"))
+		die ("set_window_rect did not report both steps: %.300s", resp);
+	note ("set_window_rect OK");
 	free (resp);
-	note ("resize_window OK");
 
 	resp = call_tool (&s, "list_windows", "{}");
 	int nw = 0;

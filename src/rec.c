@@ -1,11 +1,13 @@
-// wintest auto-capture recorder: an independent recording session with time
+// wintest capture recorder: an independent recording session with time
 // and action triggers. Every capture runs on the agent thread (the idle tick
 // for the time trigger, a posted job for INIT/ACTION/STOP), targets the
 // frontmost window of the scoped set, and is deduplicated by a 64-bit FNV-1a
-// hash of its real pixels — identical frames are not kept, they become notes
-// ("no change since frame N"). Frames and hashes are written only by the
-// agent thread; events are written only by the server thread; one critical
-// section guards the shared state, and no Win32 call happens under it.
+// hash of its real pixels — an identical capture becomes a duplicate frame:
+// it keeps its slot, time and trigger but stores no pixels, and capture_frame
+// serves it as a copy of the frame it duplicates. Frames are written only by
+// the agent thread; events are written only by the server thread; one
+// critical section guards the shared state, and no Win32 call happens under
+// it.
 
 #include "wintest.h"
 
@@ -29,23 +31,29 @@ struct wintest_rec {
 	struct wintest_rec_event* events;
 	size_t nevents;
 	size_t ecap;
-	struct wintest_rec_note* notes;
-	size_t nnotes;
-	size_t ncap;
-	uint64_t* hashes;		// kept frames' pixel hashes, dedup set
-	size_t nhashes;
-	size_t hcap;
 	size_t total_bytes;
 	double scale;			// capture scale, halves past the soft cap
 	bool capped;			// the frame cap was reached
 	bool hard_capped;		// the hard byte cap stopped adding frames
 	size_t skipped;
-	size_t duplicates;
+	size_t duplicates;		// captures that duplicated an earlier frame
 };
 
 static struct wintest_rec rec;
+static struct wintest_rec_result kept;	// the last stopped session's frames, for capture_frame
 static CRITICAL_SECTION rec_cs;
 static bool rec_inited;
+
+
+// Free the kept frames (rec_cs held).
+static void
+rec_keep_free (void)
+{
+	for (size_t i = 0; i < kept.nframes; i++)
+		free (kept.frames[i].png);
+	free (kept.frames);
+	memset (&kept, 0, sizeof kept);
+}
 
 
 //
@@ -174,17 +182,30 @@ rec_grab (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 		free (bmp.px);
 		return;
 	}
-	for (size_t i = 0; i < rec.nhashes; i++) {
-		if (rec.hashes[i] != hash) continue;
-		//NOTE: dedup is per window: identical pixels in a different window
-		//NOTE: (two instances of one app, a dialog beside its parent) are a
-		//NOTE: different fact and must be kept, not suppressed as "no change".
-		if (rec.frames[i].hwnd != hwnd) continue;
-		struct wintest_rec_note note = { t, trig, seq, before, i };
-		if (!rec_grow ((void**) &rec.notes, &rec.ncap, rec.nnotes + 1, sizeof *rec.notes))
-			break;
-		rec.notes[rec.nnotes++] = note;
-		rec.duplicates++;
+	//NOTE: dedup is per window: identical pixels in a different window
+	//NOTE: (two instances of one app, a dialog beside its parent) are a
+	//NOTE: different fact and must be kept, not marked a duplicate.
+	size_t dup_of = (size_t) -1;
+	for (size_t i = 0; i < rec.nframes; i++) {
+		const struct wintest_rec_frame* k = &rec.frames[i];
+		if (k->dup || k->hash != hash || k->hwnd != hwnd) continue;
+		dup_of = i;
+		break;
+	}
+	if (dup_of != (size_t) -1) {
+		//NOTE: a duplicate keeps its slot — time, trigger, window — so
+		//NOTE: capture_frame can serve it as a copy of the frame it matches.
+		if (rec_grow ((void**) &rec.frames, &rec.fcap, rec.nframes + 1, sizeof *rec.frames)) {
+			struct wintest_rec_frame f = { NULL, 0, t, hwnd, { 0 }, real_w, real_h,
+						(int) bmp.w, (int) bmp.h, scale,
+						scale < 1.0, trig, seq, before,
+						hash, true, dup_of };
+			snprintf (f.title, sizeof f.title, "%s", title);
+			rec.frames[rec.nframes++] = f;
+			rec.duplicates++;
+		} else {
+			rec.skipped++;
+		}
 		LeaveCriticalSection (&rec_cs);
 		free (bmp.px);
 		return;
@@ -212,14 +233,12 @@ rec_grab (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 	}
 
 	EnterCriticalSection (&rec_cs);
-	if (rec_grow ((void**) &rec.frames, &rec.fcap, rec.nframes + 1, sizeof *rec.frames) &&
-	    rec_grow ((void**) &rec.hashes, &rec.hcap, rec.nhashes + 1, sizeof *rec.hashes)) {
+	if (rec_grow ((void**) &rec.frames, &rec.fcap, rec.nframes + 1, sizeof *rec.frames)) {
 		struct wintest_rec_frame f = { png, len, t, hwnd, { 0 }, real_w, real_h,
 						(int) bmp.w, (int) bmp.h, scale, scaled_down,
-						trig, seq, before };
+						trig, seq, before, hash, false, 0 };
 		snprintf (f.title, sizeof f.title, "%s", title);
 		rec.frames[rec.nframes++] = f;
-		rec.hashes[rec.nhashes++] = hash;
 		rec.total_bytes += len;
 	} else {
 		//NOTE: OOM on the record: keep the session alive without this
@@ -314,8 +333,7 @@ wintest_rec_free (void)
 	EnterCriticalSection (&rec_cs);
 	free (rec.frames);
 	free (rec.events);
-	free (rec.notes);
-	free (rec.hashes);
+	rec_keep_free ();
 	memset (&rec, 0, sizeof rec);
 	LeaveCriticalSection (&rec_cs);
 	DeleteCriticalSection (&rec_cs);
@@ -345,8 +363,8 @@ wintest_rec_begin (int every_ms, bool cap_before, bool cap_after, int max_frames
 	}
 	free (rec.frames);
 	free (rec.events);
-	free (rec.notes);
-	free (rec.hashes);
+	//NOTE: a new session replaces any kept frames from a previous one.
+	rec_keep_free ();
 	memset (&rec, 0, sizeof rec);
 	rec.scale = wintest_scale > 0.0 ? wintest_scale : 1.0;
 	rec.every_ms = every_ms;
@@ -416,8 +434,6 @@ wintest_rec_stop (struct wintest_rec_result* out)
 	out->nframes = rec.nframes;
 	out->events = rec.events;
 	out->nevents = rec.nevents;
-	out->notes = rec.notes;
-	out->nnotes = rec.nnotes;
 	out->total_bytes = rec.total_bytes;
 	out->final_scale = rec.scale;
 	out->capped = rec.capped;
@@ -440,6 +456,86 @@ wintest_rec_result_free (struct wintest_rec_result* r)
 		free (r->frames[i].png);
 	free (r->frames);
 	free (r->events);
-	free (r->notes);
 	memset (r, 0, sizeof *r);
+}
+
+
+//
+//	frame retention for capture_frame
+//
+
+void
+wintest_rec_keep (struct wintest_rec_result* r)
+{
+	if (!rec_inited || !r) return;
+	EnterCriticalSection (&rec_cs);
+	rec_keep_free ();
+	kept.frames = r->frames;
+	kept.nframes = r->nframes;
+	kept.t0 = r->t0;		//NOTE: capture_frame's t=+ lines are relative to it
+	//NOTE: the caller's result_free must not touch the frames twice.
+	r->frames = NULL;
+	r->nframes = 0;
+	LeaveCriticalSection (&rec_cs);
+}
+
+
+size_t
+wintest_rec_frame_count (void)
+{
+	if (!rec_inited) return 0;
+	EnterCriticalSection (&rec_cs);
+	size_t n = rec.active ? rec.nframes : kept.nframes;
+	LeaveCriticalSection (&rec_cs);
+	return n;
+}
+
+
+int
+wintest_rec_get_frame (size_t n, struct wintest_rec_frame_ref* out)
+{
+	if (!rec_inited || !n || !out) return -1;
+	EnterCriticalSection (&rec_cs);
+	//NOTE: a live session's frames are appended under this same critical
+	//NOTE: section, so reading one here is safe from the server thread.
+	const struct wintest_rec_frame* src = NULL;
+	size_t cnt = 0;
+	if (rec.active) {
+		src = rec.frames;
+		cnt = rec.nframes;
+	} else {
+		src = kept.frames;
+		cnt = kept.nframes;
+	}
+	int rc = -1;
+	if (src && n <= cnt) {
+		const struct wintest_rec_frame* f = &src[n - 1];
+		//NOTE: a duplicate stores no pixels: the image (and its sizes, which
+		//NOTE: the copy carries) is the one it duplicates.
+		const struct wintest_rec_frame* img = f->dup ? &src[f->dup_of] : f;
+		uint8_t* png = malloc (img->len ? img->len : 1);
+		if (png) {
+			memcpy (png, img->png, img->len);
+			out->png = png;
+			out->len = img->len;
+			//NOTE: relative to the session start, like the manifest's t=+ lines.
+			out->t = f->t - (rec.active ? rec.t0 : kept.t0);
+			out->hwnd = f->hwnd;
+			snprintf (out->title, sizeof out->title, "%s", f->title);
+			out->real_w = img->real_w;
+			out->real_h = img->real_h;
+			out->img_w = img->img_w;
+			out->img_h = img->img_h;
+			out->scale = img->scale;
+			out->scaled_down = img->scaled_down;
+			out->trigger = f->trigger;
+			out->action_seq = f->action_seq;
+			out->before = f->before;
+			out->dup = f->dup;
+			out->dup_of = f->dup_of;
+			rc = 0;
+		}
+	}
+	LeaveCriticalSection (&rec_cs);
+	return rc;
 }

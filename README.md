@@ -102,8 +102,8 @@ The agent works entirely in **screenshot-pixel space**:
 - Every image is accompanied by a text line giving the mapping:
   `frame 1/5: 246x219 image, 19636 bytes (window 491x437 real, scale 0.5)`.
   The first `WxH` are the PNG's own dimensions.
-- For long slideshows the scale is halved automatically (floor `0.125`) once
-  the accumulated payload approaches the 4 MiB cap, so `capture` stays
+- For long recordings the scale is halved automatically (floor `0.125`) once
+  the accumulated payload approaches the 4 MiB cap, so a capture session stays
   deliverable; the affected frame lines say `, auto-halved`.
 
 ## Tools
@@ -114,34 +114,28 @@ The agent works entirely in **screenshot-pixel space**:
 | Tool | Properties |
 | --- | --- |
 | `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early if the process exits without a window) |
-| `list_windows` | — (the apps' window set; the frontmost is marked `[front]`) |
+| `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd*` |
-| `capture` | `hwnd*`, `fps` (default 5, max 10), `frames` (default 5, max 20) |
+| `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
+| `capture_stop` | — (final screenshot + the manifest; the images are *not* sent) |
+| `capture_frame` | `index` (1-based frame number from the manifest, `-1` default = last kept frame) |
 | `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space) |
 | `mouse_click` | `hwnd*`, `x*`, `y*` (image point), `button` (left/right/middle), `clicks` (1 or 2) |
 | `mouse_drag` | `hwnd*`, `x1*`, `y1*`, `x2*`, `y2*` (image points), `button`, `duration_ms` (default 300) |
 | `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up) |
 | `type_text` | `hwnd*`, `text*` (UTF-8) |
 | `press_keys` | `keys*` (array of key names, pressed in order, released in reverse) |
-| `move_window` | `hwnd*`, `x*`, `y*` (window top-left, screen space, scaled) |
-| `resize_window` | `hwnd*`, `width*`, `height*` (scaled pixels) |
-| `minimize_window` | `hwnd*` |
-| `maximize_window` | `hwnd*` |
-| `restore_window` | `hwnd*` |
-| `bring_to_front` | `hwnd*` (switches the desktop's active window; a z-order reorder may not commit) |
+| `set_window_rect` | `hwnd*`, `x`, `y` (new top-left, screen space, scaled — both or neither), `width`, `height` (scaled pixels — both or neither); at least one pair |
+| `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`; front switches the desktop's active window, a z-order reorder may not commit) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
-| `get_text` | `hwnd*` |
-| `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain) |
-| `list_processes` | — (the distinct pids with windows on the agent desktop) |
+| `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also the title, child-control texts and a UIA name/value peek) |
 | `hit_test` | `hwnd*`, `x*`, `y*` (image point; which control a click there would hit) |
 | `get_pixel` | `hwnd*`, `x*`, `y*` (image point; R/G/B/#RRGGBB from a real capture) |
 | `send_message` | `hwnd*`, `msg*` (decimal), `wparam`, `lparam`, `text` (UTF-8 → UTF-16 lparam buffer), `timeout_ms` (default 2000, max 30000) |
 | `uia_tree` | `hwnd*`, `max_depth` (default 6, max 12), `max_elements` (default 256, max 1024), `bounds` (1: each element's screen rect) |
 | `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus), `name` (target a descendant by UIA Name), `value` (for set_value) |
-| `autocapture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
-| `autocapture_stop` | — (final screenshot + all frames + manifest) |
 | `shutdown` | — |
 
 Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
@@ -163,9 +157,9 @@ for driving without coordinates:
   (visible, minimized, cloaked via DWM, zoomed), whether the UI thread answers
   (`WM_NULL` with a 500 ms timeout), and the thread's focus chain
   (`GetGUIThreadInfo`: focused and active windows) plus the capture window.
-- **`list_processes`** — the distinct pids across the reported window set with
-  their image base names and window counts: which pid is which exe. A process
-  whose window is not up yet is not listed.
+- **`list_windows`** — the apps' window set, every line carrying the owning
+  exe's base name (`exe=`): which pid is which exe. A process whose window is
+  not up yet has no line.
 - **`hit_test`** — an image point through the same mapping a click uses: the
   child control under it (hwnd, class, title, control id, client rect in real
   and image space) or the top-level window itself. The question behind the
@@ -202,12 +196,12 @@ target and can crash or confuse it. Nothing here touches the user's desktop,
 input devices or clipboard — deliberately so: there are no message hooks
 (cross-process hooks need DLL injection), no clipboard access (it is
 session-global and the user's), and no raw input. Like every mutating tool,
-`send_message` and `uia_action` are recorded by a running autocapture.
+`send_message` and `uia_action` are recorded by a running capture session.
 
-## Auto-capture
+## Capture
 
-Unlike the fixed `capture` slideshow, `autocapture_start` begins an independent
-recording session and `autocapture_stop` ends it with everything at once:
+`capture_start` begins an independent recording session and `capture_stop`
+ends it with everything at once (a single still grab is just `screenshot`):
 
 - **Initial capture** at start, then frames until stopped, from:
   - a **time trigger** — one frame every `every_ms` (driven by the agent
@@ -220,23 +214,32 @@ recording session and `autocapture_stop` ends it with everything at once:
   they appear (each frame records its own hwnd and title).
 - **Final screenshot at stop**: the front window at the moment of stopping goes
   through the same path as every other frame.
-- **Duplicate suppression**: every capture is hashed (64-bit FNV-1a over its
-  real, pre-scale pixels). An identical image **of the same window** is **not**
-  kept — the manifest notes instead when it happened and which frame it matches
-  ("no change since frame N"), so only unique frames are delivered. Identical
-  pixels in a *different* window (two instances of one app, a dialog beside its
-  parent) are kept: they are a different fact, not "no change".
+- **Stop returns the manifest, not the images**: `capture_stop` lists the kept
+  frames (with their indices) plus events, and the frames are **kept** —
+  `capture_frame` delivers one as a PNG on request (`index` is the manifest's
+  1-based `frame N/M` number, `-1` = last). The kept frames live until the
+  next `capture_start`, which replaces them, and die with the session. While a
+  session is recording, `capture_frame` reads the frames kept so far the same
+  way.
+- **Duplicate frames**: every capture is hashed (64-bit FNV-1a over its real,
+  pre-scale pixels). An identical image **of the same window** becomes a
+  **duplicate frame**: it keeps its slot, time and trigger but stores no
+  pixels, and `capture_frame` serves it as a copy of the frame it duplicates
+  ("duplicate of frame N"). Identical pixels in a *different* window (two
+  instances of one app, a dialog beside its parent) are kept as unique frames:
+  they are a different fact, not a duplicate.
 - **Payload policy**: the scale auto-halves (floor 0.125) past 8 MiB, frames
   stop at the `max_frames` cap (events keep recording) or a 16 MiB hard cap;
   the manifest says which happened.
-- **Manifest** at stop, alongside the PNG image blocks: per frame
+- **Manifest** at stop, as text only: per frame
   (`frame 3/24: t=+1234 ms, action#2 after, hwnd=… title="Character Map", real
-  491x437, image 246x219, 19636 bytes, scale 0.5`), per action event
+  491x437, image 246x219, 19636 bytes, scale 0.5`; duplicates get a shorter
+  line with their `duplicate of frame N` mark), per action event
   (`event 2: t=+1200 ms, mouse_click, hwnd=…, x=100 y=200 …, rc=0, frames
-  3(before) 4(after)`), per suppressed duplicate, and a totals line.
+  3(before) 4(after)`), and a totals line.
 - **Lifecycle caveat**: a running recording dies with the session — its frames
   are lost when the last launched app exits or the server stops. Call
-  `autocapture_stop` before that.
+  `capture_stop` before that.
 
 ## Build
 
@@ -291,12 +294,14 @@ last-app-exit stop hook).
   table, and the launch command-line builder (UTF-16 termination, path slash
   normalization, argument quoting).
 - `make smoke` — the interactive driver (`smoke/smoke.c`) spawns
-  `wintest.exe`, speaks JSON-RPC over anonymous pipes, and exercises the full
-  surface against `charmap` on the agent desktop: launch → wait → list →
-  screenshot (decodes the PNG and checks its dimensions) → get_text →
-  type_text → mouse_click → capture slideshow → move → resize → screenshot →
-  close (verifies the window is gone) → shutdown (verifies exit 0). It never
-  touches the user's desktop.
+  `wintest.exe`, speaks JSON-RPC over anonymous pipes, checks every tool name
+  in `tools/list`, and exercises the surface against `charmap` on the agent
+  desktop: launch → wait → list → screenshot (decodes the PNG and checks its
+  dimensions) → describe_window (texts=1) → type_text → mouse_click →
+  capture round-trip (manifest-only stop + capture_frame) → set_window_rect →
+  screenshot → close (verifies the
+  window is gone) → shutdown (verifies exit 0). It never touches the user's
+  desktop.
 
 ## Limitations
 
@@ -305,9 +310,9 @@ last-app-exit stop hook).
 - The desktop-wide foreground window cannot be read back from the agent thread
   (`GetForegroundWindow` returns NULL there); per-thread active/focus state is
   checked with `GetGUIThreadInfo` when the tracked front changes, not every
-  tick while it stays the same. `bring_to_front` switches which window the
-  desktop keeps active; a z-order reorder from outside the owning thread does
-  not commit on a private desktop (`BringWindowToTop` and
+  tick while it stays the same. `window_state` with `action=front` switches
+  which window the desktop keeps active; a z-order reorder from outside the
+  owning thread does not commit on a private desktop (`BringWindowToTop` and
   `SetWindowPos(HWND_TOP)` both return success yet the order is unchanged), so
   nothing in the product depends on that reorder — input is addressed by hwnd,
   capture is `PrintWindow`.
@@ -331,7 +336,7 @@ last-app-exit stop hook).
   thread, desktop lifecycle, launch, enumeration), `winops.c` (window ops),
   `input.c` (message-based input synthesis), `scale.c` (coordinate scaling),
   `capture.c` (PrintWindow capture + PNG), `text.c` (text extraction),
-  `rec.c` (the auto-capture recorder), `tools.c` (the MCP tool layer).
+  `rec.c` (the capture recorder), `tools.c` (the MCP tool layer).
 - `mcpc/` — vendored MCP protocol library.
 - `smoke/` — the end-to-end smoke driver.
 - `tst/` — unit tests.
