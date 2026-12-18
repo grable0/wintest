@@ -70,6 +70,16 @@ else
 ANIM_BIN := smoke/anim
 endif
 
+#NOTE: the SDL2 gamepad/keyboard verification game; SDL2 and SDL2_ttf come
+#NOTE: from $(PNGROOT) (~/usr), and the two runtime DLLs must sit next to
+#NOTE: the exe for it to start when launched from elsewhere.
+PAD_SRC := smoke/pad.c
+ifeq ($(OS),Windows_NT)
+PAD_BIN := smoke/pad.exe
+else
+PAD_BIN := smoke/pad
+endif
+
 all: $(BIN)
 
 $(BIN): $(OBJ)
@@ -95,6 +105,79 @@ $(ANIM_BIN): $(ANIM_SRC)
 	@mkdir -p smoke
 	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lgdi32 -luser32
 
+pad: $(PAD_BIN)
+
+$(PAD_BIN): $(PAD_SRC)
+	@mkdir -p smoke
+	$(CC) $(CSTD) $(WARN) $(OPT) -I$(PNGROOT)/include -o $@ $< \
+	    -L$(PNGROOT)/lib -lSDL2 -lSDL2_ttf -lm
+	cp $(PNGROOT)/bin/SDL2.dll $(PNGROOT)/bin/SDL2_ttf.dll smoke/
+
+#NOTE: the gamepad-synthesis probe (Part 3): WinRT + XInput + SDL checks.
+VPAD_SRC := smoke/gfx/vpad.c
+VPAD_BIN := smoke/gfx/vpad.exe
+
+vpad: $(VPAD_BIN)
+
+$(VPAD_BIN): $(VPAD_SRC)
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) -I$(PNGROOT)/include -o $@ $< \
+	    -L$(PNGROOT)/lib -lSDL2 -lole32
+
+#NOTE: the graphics-capture probes (Part 4): one animated window each,
+#NOTE: rendering with Direct2D, Direct3D 11, OpenGL, Vulkan and a Media
+#NOTE: Foundation video decoder, so wintest's capture can prove it sees
+#NOTE: live frames from every renderer.
+#NOTE: the Vulkan probe needs the SDK's headers + vulkan-1.lib; the SDK
+#NOTE: installer pins its location in the VULKAN_SDK environment variable.
+VKS := $(subst \,/,$(VULKAN_SDK))
+FFMPEG := $(PNGROOT)/bin/ffmpeg.exe
+GFX_SRC := smoke/gfx/d2d.c smoke/gfx/d3d11.c smoke/gfx/gl.c \
+	smoke/gfx/vk.c smoke/gfx/vid.c
+ifeq ($(OS),Windows_NT)
+GFX_BINS := $(GFX_SRC:.c=.exe)
+else
+GFX_BINS := $(GFX_SRC:.c=)
+endif
+
+gfx: $(GFX_BINS) smoke/gfx/clip.mp4
+
+smoke/gfx/d2d.exe: smoke/gfx/d2d.c
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -ld2d1 -ldxgi -lgdi32 -luser32 -lm
+
+smoke/gfx/d3d11.exe: smoke/gfx/d3d11.c
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -ld3d11 -ldxgi -lgdi32 -luser32 -lm
+
+smoke/gfx/gl.exe: smoke/gfx/gl.c
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lopengl32 -lgdi32 -luser32
+
+smoke/gfx/vk.exe: smoke/gfx/vk.c
+	@mkdir -p smoke/gfx
+ifneq ($(VKS),)
+	$(CC) $(CSTD) $(WARN) $(OPT) -I$(VKS)/Include -I$(PNGROOT)/include \
+	    -o $@ $< -L$(VKS)/Lib -lvulkan-1 -L$(PNGROOT)/lib -lSDL2
+	cp $(PNGROOT)/bin/SDL2.dll smoke/gfx/
+else
+	@echo "smoke/gfx/vk: VULKAN_SDK is not set; install the Vulkan SDK" >&2
+	@exit 1
+endif
+
+smoke/gfx/vid.exe: smoke/gfx/vid.c
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lmfplat -lmfreadwrite -lmfuuid -luuid -lole32 -lgdi32 -luser32
+
+#NOTE: the test clip for the video probe: 10 s of ffmpeg's testsrc2 pattern
+#NOTE: at the probe's native size, H.264 so the reader exercises a real
+#NOTE: decoder. Generated on demand; never committed (see .gitignore).
+smoke/gfx/clip.mp4:
+	@test -x "$(FFMPEG)" || { echo "smoke/gfx/clip.mp4: no ffmpeg at $(FFMPEG)" >&2; exit 1; }
+	"$(FFMPEG)" -hide_banner -loglevel error -y -f lavfi \
+	    -i testsrc2=size=640x480:rate=30 -t 10 -c:v libx264 \
+	    -pix_fmt yuv420p -movflags +faststart $@
+
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -112,7 +195,7 @@ release:
 	$(MAKE) OPT="-O2 -s" $(BIN)
 
 clean:
-	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN)
+	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) smoke/gfx/clip.mp4
 
 help:
 	@echo "wintest targets:"
@@ -120,10 +203,13 @@ help:
 	@echo "  test     build and run every tst/test*.c unit test"
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
+	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
+	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
+	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
 	@echo "  release  size-optimized rebuild of $(BIN)"
 	@echo "  clean    remove objects and binaries"
 	@echo "  help     this message"
 
 -include $(DEP)
 
-.PHONY: all test smoke anim release clean help
+.PHONY: all test smoke anim pad gfx vpad release clean help

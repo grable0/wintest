@@ -4,3 +4,10 @@ obj/
 *.d
 *.exe
 *out/
+
+#NOTE: SDL2 runtime DLLs copied next to smoke exes by the pad/gfx recipes
+smoke/*.dll
+smoke/gfx/*.dll
+
+#NOTE: the generated test clip for the video probe (smoke/gfx/vid.c)
+smoke/gfx/clip.mp4
