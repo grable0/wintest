@@ -488,7 +488,8 @@ struct wintest_launch_args {
 static ssize_t
 wintest_quote (char* dst, size_t cap, const char* s)
 {
-	bool need = strchr (s, ' ') != NULL || strchr (s, '\t') != NULL || *s == '\0';
+	bool need = strchr (s, ' ') != NULL || strchr (s, '\t') != NULL
+		 || strchr (s, '"') != NULL || *s == '\0';
 	if (!need)
 		return (ssize_t) snprintf (dst, cap, "%s", s);
 	ssize_t n = snprintf (dst, cap, "\"");
@@ -506,6 +507,46 @@ wintest_quote (char* dst, size_t cap, const char* s)
 	return n;
 }
 
+// Copy a path with forward slashes normalized to backslashes: CreateProcess
+// does not accept '/' in the module path (nor in a working directory).
+static char*
+wintest_path_fix (const char* path)
+{
+	size_t len = strlen (path);
+	char* out = malloc (len + 1);
+	if (!out) return NULL;
+	for (size_t i = 0; i <= len; i++)
+		out[i] = path[i] == '/' ? '\\' : path[i];
+	return out;
+}
+
+wchar_t*
+wintest_launch_cmdline (const char* path, const char* const* args, size_t nargs)
+{
+	char* fixed = wintest_path_fix (path);
+	if (!fixed) return NULL;
+	char* cmdline = malloc (8192);
+	if (!cmdline) { free (fixed); return NULL; }
+	ssize_t n = wintest_quote (cmdline, 8192, fixed);
+	free (fixed);
+	if (n < 0 || (size_t) n >= 8192) { free (cmdline); return NULL; }
+	for (size_t i = 0; i < nargs; i++) {
+		if ((size_t) n + 2 >= 8192) break;
+		cmdline[n++] = ' ';
+		ssize_t q = wintest_quote (cmdline + n, 8192 - (size_t) n, args[i]);
+		if (q < 0 || (size_t) n + (size_t) q >= 8192) { free (cmdline); return NULL; }
+		n += q;
+	}
+	//NOTE: -1 makes MultiByteToWideChar include the terminator. An explicit
+	//NOTE: byte count would leave wcmd[n] uninitialized, and CreateProcessW
+	//NOTE: would read garbage past the module path (ERROR_FILE_NOT_FOUND 2).
+	wchar_t* wcmd = malloc (((size_t) n + 1) * sizeof (wchar_t));
+	if (!wcmd) { free (cmdline); return NULL; }
+	int wn = MultiByteToWideChar (CP_UTF8, 0, cmdline, -1, wcmd, (int) n + 1);
+	free (cmdline);
+	if (wn <= 0) { free (wcmd); return NULL; }
+	return wcmd;
+}
 
 static int
 wintest_launch_job (void* arg)
@@ -513,27 +554,19 @@ wintest_launch_job (void* arg)
 	struct wintest_launch_args* la = (struct wintest_launch_args*) arg;
 
 	// Build the command line, then its UTF-16 form for CreateProcessW.
-	char* cmdline = malloc (8192);
-	if (!cmdline) return -1;
-	ssize_t n = wintest_quote (cmdline, 8192, la->path);
-	if (n < 0) { free (cmdline); return -1; }
-	for (size_t i = 0; i < la->nargs; i++) {
-		if ((size_t) n + 2 >= 8192) break;
-		cmdline[n++] = ' ';
-		ssize_t q = wintest_quote (cmdline + n, 8192 - (size_t) n, la->args[i]);
-		if (q < 0) { free (cmdline); return -1; }
-		n += q;
-	}
-	wchar_t* wcmd = malloc ((n + 1) * sizeof (wchar_t));
-	if (!wcmd) { free (cmdline); return -1; }
-	MultiByteToWideChar (CP_UTF8, 0, cmdline, (int) n, wcmd, (int) n + 1);
-	free (cmdline);
+	wchar_t* wcmd = wintest_launch_cmdline (la->path, la->args, la->nargs);
+	if (!wcmd) return -1;
 
 	wchar_t* wcwd = NULL;
 	if (la->cwd && *la->cwd) {
-		wcwd = malloc ((strlen (la->cwd) + 1) * sizeof (wchar_t));
-		if (!wcwd) { free (wcmd); return -1; }
-		MultiByteToWideChar (CP_UTF8, 0, la->cwd, -1, wcwd, (int) strlen (la->cwd) + 1);
+		char* fixed = wintest_path_fix (la->cwd);
+		if (!fixed) { free (wcmd); return -1; }
+		size_t len = strlen (fixed);
+		wcwd = malloc ((len + 1) * sizeof (wchar_t));
+		if (!wcwd) { free (fixed); free (wcmd); return -1; }
+		int wn = MultiByteToWideChar (CP_UTF8, 0, fixed, -1, wcwd, (int) len + 1);
+		free (fixed);
+		if (wn <= 0) { free (wcwd); free (wcmd); return -1; }
 	}
 
 	STARTUPINFOW si = { 0 };

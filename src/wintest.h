@@ -159,6 +159,12 @@ extern int wintest_launch (const char* path, const char* const* args, size_t nar
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
 				 const char* cwd, int wait_ms, DWORD* pid_out);
 
+// Build the UTF-16 command line for CreateProcessW: forward slashes in path
+// become backslashes (CreateProcess rejects '/'), then each arg is quoted as
+// needed. Returns a malloc'd null-terminated string, or NULL on failure.
+extern wchar_t* wintest_launch_cmdline (const char* path, const char* const* args,
+					size_t nargs);
+
 // Collect top-level windows of the agent desktop into out (at most cap).
 // Returns the count, or -1 on failure.
 extern ssize_t wintest_list_windows (struct wintest_window* out, size_t cap);

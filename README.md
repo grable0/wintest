@@ -8,18 +8,21 @@ keyboard and screen are never touched.
 
 ## How it works
 
-- At startup wintest creates (or reopens) a private desktop — named `wintest`
-  unless `--desktop=NAME` overrides it — in `WinSta0` and keeps a dedicated
-  **agent thread** permanently attached to it. Every Win32 operation runs on
-  that thread through a single-slot job queue; tool callbacks on the server
-  thread post one job and block for the result.
+- At startup wintest creates (or reopens) a private desktop in `WinSta0` —
+  named `wintest-<pid>` unless `--desktop=NAME` overrides it — and keeps a
+  dedicated **agent thread** permanently attached to it. Every Win32 operation
+  runs on that thread through a single-slot job queue; tool callbacks on the
+  server thread post one job and block for the result.
 - `launch` starts the app with `STARTUPINFO.lpDesktop` set to that desktop, so
-  its windows exist only there — invisible to the user. The default desktop
-  name is unique per server process (`wintest-<pid>`): two servers must never
-  share one desktop — they would fight over its foreground and could destroy
-  each other's windows. `--desktop=NAME` reuses that name on purpose (test
-  drivers rely on it); a name already owned by a process in another security
-  context (elevated vs normal) cannot be opened (`ERROR_ACCESS_DENIED`).
+  its windows exist only there — invisible to the user. `path` and `cwd` may
+  use `/` or `\`; forward slashes are normalized to backslashes because
+  `CreateProcess` rejects them in the module path (arguments are untouched).
+  The default desktop name is unique per server process (`wintest-<pid>`):
+  two servers must never share one desktop — they would fight over its
+  foreground and could destroy each other's windows. `--desktop=NAME` reuses
+  that name on purpose (test drivers rely on it); a name already owned by a
+  process in another security context (elevated vs normal) cannot be opened
+  (`ERROR_ACCESS_DENIED`).
 - **The session ends with its last app.** While apps launched by this server
   are running, the session is valid; the agent thread watches the launched
   process handles while idle, and when the last one exits or crashes the
@@ -219,8 +222,9 @@ last-app-exit stop hook).
 
 - `make test` — unit tests: the scale mapping (including the invariant that
   a scaled bitmap's dimensions equal the reported scaled dimensions), the PNG
-  codec round-trip (decoded with libpng, orientation pinned), and the key
-  name table.
+  codec round-trip (decoded with libpng, orientation pinned), the key name
+  table, and the launch command-line builder (UTF-16 termination, path slash
+  normalization, argument quoting).
 - `make smoke` — the interactive driver (`smoke/smoke.c`) spawns
   `wintest.exe`, speaks JSON-RPC over anonymous pipes, and exercises the full
   surface against `charmap` on the agent desktop: launch → wait → list →
@@ -241,12 +245,6 @@ last-app-exit stop hook).
   both return success yet the order is unchanged), so nothing in the product
   depends on that reorder — input is addressed by hwnd, capture is
   `PrintWindow`.
-- Launching can intermittently fail with `CreateProcess error 2` for certain
-  (exe, server-process) combinations while other exes launch in the same
-  minute, and a bare `CreateProcessW` probe launches the same exes fine —
-  environmental on this development machine, not the product's launch path
-  (which `make test` and `make smoke` cover). Retry, or launch the exe from
-  another location.
 - Some apps misbehave on a non-input desktop. Store stubs (the modern
   `notepad.exe`) never show a window there; `C:/Windows/System32/charmap.exe`
   is a reliable target but starts slowly — give it a generous `wait_ms`.
