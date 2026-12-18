@@ -397,20 +397,31 @@ wintest_list_windows (struct wintest_window* out, size_t cap)
 }
 
 
+static bool
+wintest_focus_is_in (HWND focus, HWND front)
+{
+	return focus && (focus == front || IsChild (front, focus));
+}
+
+
 //NOTE: the activation invariant. Foreground and focus are per-desktop: the
 //NOTE: agent thread is attached to the agent desktop, so activation calls made
 //NOTE: here act on that desktop's own state and never touch the user's. What
 //NOTE: makes a window active for real is the desktop foregrounding it when the
 //NOTE: app shows it — verified: a freshly shown window receives WM_ACTIVATE
-//NOTE: and WM_SETFOCUS with no help from us. Reading that state back from here
-//NOTE: is impossible (GetForegroundWindow returns NULL and GetGUIThreadInfo
-//NOTE: fails for the agent thread), and SetForegroundWindow on a window that
-//NOTE: already is the desktop's foreground leaves win32k cycling WM_NCACTIVATE
-//NOTE: for seconds. So: mark the frontmost window and log it every tick, and
-//NOTE: only force activation on a genuine front change that is not the session's
-//NOTE: first window — a message box opening, the app switching windows — where
-//NOTE: the new front may not have been foregrounded on its own. Nothing is
-//NOTE: simulated; the app's own activation messages prove the invariant.
+//NOTE: and WM_SETFOCUS with no help from us. GetForegroundWindow still returns
+//NOTE: NULL from the agent thread, but the app thread's active/focus windows
+//NOTE: can be read with GetGUIThreadInfo (using the thread id returned by
+//NOTE: GetWindowThreadProcessId, not its process-id out parameter): when the
+//NOTE: front is already active with focus inside it, do nothing.
+//NOTE: SetForegroundWindow on a window that already is the desktop's
+//NOTE: foreground leaves win32k cycling WM_NCACTIVATE for seconds, so only
+//NOTE: force activation when the app thread reports the front inactive; when
+//NOTE: only focus is missing, share its input queue and call SetFocus, never
+//NOTE: SetForegroundWindow. The first front is checked the same way: a fresh
+//NOTE: desktop foregrounds it on its own, but an app that shows its window
+//NOTE: without activation gets repaired too. Nothing is simulated; the app's
+//NOTE: own activation messages prove the invariant.
 static void
 wintest_keep_focus (void)
 {
@@ -426,31 +437,40 @@ wintest_keep_focus (void)
 		}
 	if (front == wlast_front)
 		return;
-	//NOTE: the first front of a session is foregrounded by the desktop itself
-	//NOTE: the moment the app shows its window; SetForegroundWindow on a window
-	//NOTE: that is already the desktop's foreground leaves win32k cycling
-	//NOTE: WM_NCACTIVATE for seconds, so the first front only gets logged.
 	bool first = (wlast_front == NULL);
 	wlast_front = front;
 	//NOTE: lifecycle log: which window the session now keeps active.
 	fprintf (stderr, "wintest: front window %llu; keeping it the desktop foreground\n",
 		 (unsigned long long) (intptr_t) front);
-	if (!first) {
-		//NOTE: a genuine front change (a message box opened, the app switched
-		//NOTE: windows): force it foreground from this thread, which is
-		//NOTE: attached to the agent desktop, sharing the app's input queue
-		//NOTE: for the call, then detach again.
-		DWORD atid = wintest_attach_foreground (front);
-		wintest_detach (atid);
-		//NOTE: grant focus once per front change: the app's thread may hold
-		//NOTE: none, so posted input and its own focus logic see a focus.
-		DWORD tid = 0;
-		GetWindowThreadProcessId (front, &tid);
-		GUITHREADINFO gi = { 0 };
+
+	//NOTE: GetWindowThreadProcessId returns the thread id; its out parameter is
+	//NOTE: the process id. Passing the latter to GetGUIThreadInfo fails with
+	//NOTE: ERROR_INVALID_PARAMETER and once hid all focus repair.
+	DWORD tid = GetWindowThreadProcessId (front, NULL);
+	GUITHREADINFO gi = { 0 };
+	gi.cbSize = sizeof gi;
+	bool known = tid && GetGUIThreadInfo (tid, &gi);
+	if (known && gi.hwndActive == front && wintest_focus_is_in (gi.hwndFocus, front))
+		return;
+	//NOTE: if the app thread's state cannot be read, keep the old assumption
+	//NOTE: that the desktop foregrounded the session's first window by itself.
+	if (!known && first)
+		return;
+	//NOTE: already active: only share the input queue to repair missing focus;
+	//NOTE: calling SetForegroundWindow there would cycle WM_NCACTIVATE.
+	DWORD atid = (known && gi.hwndActive == front)
+		? wintest_attach_input (front)
+		: wintest_attach_foreground (front);
+	//NOTE: SetFocus must run while attached: it targets the calling thread's
+	//NOTE: input queue, so calling it after wintest_detach had no effect. Grant
+	//NOTE: focus only when the app thread reports none inside the front window.
+	if (tid) {
 		gi.cbSize = sizeof gi;
-		if (GetGUIThreadInfo (tid, &gi) && gi.hwndFocus == NULL)
-			SetFocus (gi.hwndActive ? gi.hwndActive : front);
+		if (GetGUIThreadInfo (tid, &gi)
+		    && (gi.hwndActive != front || !wintest_focus_is_in (gi.hwndFocus, front)))
+			SetFocus (front);
 	}
+	wintest_detach (atid);
 }
 
 

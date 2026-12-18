@@ -174,6 +174,11 @@ extern ssize_t wintest_list_windows (struct wintest_window* out, size_t cap);
 //	window operations (winops.c)
 //
 
+// Attach our input state to the window's input thread without changing
+// foreground. Returns the attached thread id, or 0 when nothing was attached
+// (pass the result to wintest_detach).
+extern DWORD wintest_attach_input (HWND hwnd);
+
 // Attach our input state to the window's input thread and make it foreground on
 // the agent desktop. Returns the attached thread id, or 0 when nothing was
 // attached (pass the result to wintest_detach).

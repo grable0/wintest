@@ -45,15 +45,25 @@ wintest_window_restore (HWND hwnd)
 }
 
 
+// Attach our input state to the window's input thread without changing
+// foreground. Returns the attached thread id, or 0 when nothing was attached
+// (pass the result to wintest_detach).
+DWORD
+wintest_attach_input (HWND hwnd)
+{
+	DWORD tid = GetWindowThreadProcessId (hwnd, NULL);
+	if (!tid || tid == GetCurrentThreadId ()) return 0;
+	return AttachThreadInput (GetCurrentThreadId (), tid, TRUE) ? tid : 0;
+}
+
+
 // Attach our input state to the window's input thread and make it foreground on
 // the agent desktop. Returns the attached thread id, or 0 when nothing was
 // attached (pass the result to wintest_detach).
 DWORD
 wintest_attach_foreground (HWND hwnd)
 {
-	DWORD tid = GetWindowThreadProcessId (hwnd, NULL);
-	if (tid == GetCurrentThreadId ()) return 0;
-	AttachThreadInput (GetCurrentThreadId (), tid, TRUE);
+	DWORD tid = wintest_attach_input (hwnd);
 	SetForegroundWindow (hwnd);
 	return tid;
 }

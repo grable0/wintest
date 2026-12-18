@@ -43,14 +43,18 @@ keyboard and screen are never touched.
   is shown they are all returned, unless a tool call names a specific `hwnd`.
   The topmost window in z-order is marked `[front]` — a z-order marker, not
   an activation state; input does not need a window to be `[front]`.
-  Activation is real, not simulated: a desktop foregrounds a window the moment
-  its app shows it (the app receives `WM_ACTIVATE`/`WM_SETFOCUS` on its own),
-  and wintest keeps the invariant by tracking the front and forcing activation
-  only when the front genuinely changes. The desktop's foreground/focus state
-  cannot be read back from the agent thread (`GetForegroundWindow` returns
-  NULL there, `GetGUIThreadInfo` fails), so wintest never re-asserts
-  activation blindly: `SetForegroundWindow` on a window that already *is* the
-  desktop's foreground makes win32k cycle `WM_NCACTIVATE` for seconds.
+  Activation is real, not simulated: a desktop usually foregrounds a window the
+  moment its app shows it (the app receives `WM_ACTIVATE`/`WM_SETFOCUS` on its
+  own), and wintest keeps the invariant by tracking the front. The desktop-wide
+  foreground cannot be read from the agent thread (`GetForegroundWindow`
+  returns NULL), but each app thread's active and focused windows can with
+  `GetGUIThreadInfo` on the thread id. When the app shows its first window with
+  `SW_SHOWNOACTIVATE`, or opens a new front without foregrounding it, wintest
+  attaches to the app thread and forces activation; when only focus is missing
+  it shares the input queue and calls `SetFocus` without touching foreground.
+  It never calls `SetForegroundWindow` on a window its thread already reports
+  active and focused: `SetForegroundWindow` there makes win32k cycle
+  `WM_NCACTIVATE` for seconds.
 - **Capture** grabs the window's DWM extended frame bounds into a 32-bpp
   top-down DIB via `PrintWindow(PW_RENDERFULLCONTENT)` (falling back to
   `BitBlt` from `GetWindowDC` when the app paints nothing), downscales with a
@@ -67,11 +71,11 @@ keyboard and screen are never touched.
   hijack the user's screen, which wintest must never do. Consequence: apps
   that read raw input (DirectInput, `GetAsyncKeyState`, games) or system-wide
   hotkeys are not driven; standard controls (edits, combos, buttons, lists,
-  dialogs) work. Keyboard messages go to the app's focused control when it
-  reports one; on a desktop where nothing was ever activated it reports none,
-  and the keys then go to the control the agent last clicked or dragged in
-  that window — so *click a control, then press keys* works as it does on a
-  visible desktop. A drag belongs to the child that took the press for its
+  dialogs) work. Keyboard messages go to the app's focused child control when
+  it reports one; when only the top-level window holds focus (or none does),
+  the keys go to the control the agent last clicked or dragged in that window
+  — so *click a control, then press keys* works as it does on a visible
+  desktop. A drag belongs to the child that took the press for its
   whole path (capture semantics, like `SetCapture`): every move and the
   release land on that child, even when the path crosses other controls or
   leaves the window.
@@ -237,14 +241,15 @@ last-app-exit stop hook).
 
 - Message-based input (see above): no raw-input apps, no global hotkeys, no
   system dialogs.
-- The agent desktop's foreground/focus state cannot be read back from the
-  agent thread, so activation is enforced on front changes rather than
-  continuously verified. `bring_to_front` switches which window the desktop
-  keeps active; a z-order reorder from outside the owning thread does not
-  commit on a private desktop (`BringWindowToTop` and `SetWindowPos(HWND_TOP)`
-  both return success yet the order is unchanged), so nothing in the product
-  depends on that reorder — input is addressed by hwnd, capture is
-  `PrintWindow`.
+- The desktop-wide foreground window cannot be read back from the agent thread
+  (`GetForegroundWindow` returns NULL there); per-thread active/focus state is
+  checked with `GetGUIThreadInfo` when the tracked front changes, not every
+  tick while it stays the same. `bring_to_front` switches which window the
+  desktop keeps active; a z-order reorder from outside the owning thread does
+  not commit on a private desktop (`BringWindowToTop` and
+  `SetWindowPos(HWND_TOP)` both return success yet the order is unchanged), so
+  nothing in the product depends on that reorder — input is addressed by hwnd,
+  capture is `PrintWindow`.
 - Some apps misbehave on a non-input desktop. Store stubs (the modern
   `notepad.exe`) never show a window there; `C:/Windows/System32/charmap.exe`
   is a reliable target but starts slowly — give it a generous `wait_ms`.
