@@ -1,10 +1,14 @@
-// wintest window operations: geometry, show state, foreground, close/kill and
-// wait-for-window. All run as jobs on the agent thread (callers go through
-// wintest_agent_run in tools.c); coordinates are real pixels here — the tool
-// layer converts from scaled space.
+// wintest window operations: geometry, show state, foreground, close/kill,
+// wait-for-window, and the inspection reads (describe_window, list_processes)
+// and raw send_message. All run as jobs on the agent thread (callers go
+// through wintest_agent_run in tools.c); coordinates are real pixels here —
+// the tool layer converts from scaled space.
 
 #include "wintest.h"
 
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 
@@ -182,5 +186,265 @@ wintest_wait_for_window (DWORD pid, const char* title_contains, const char* cls,
 		Sleep (100);
 		wintest_pump ();
 	} while (GetTickCount64 () < deadline);
+	return -1;
+}
+
+
+//
+//	inspection: describe_window
+//
+
+// Bounded append, same contract as text.c's (a second copy so the inspection
+// reads do not have to reach into the text TU's statics).
+static size_t
+wintest_apf (char* out, size_t cap, size_t n, const char* fmt, ...)
+{
+	if (n >= cap - 1) return n;
+	va_list ap;
+	va_start (ap, fmt);
+	int k = vsnprintf (out + n, cap - n, fmt, ap);
+	va_end (ap);
+	if (k < 0) return n;
+	return n + (size_t) k < cap - 1 ? n + (size_t) k : cap - 1;
+}
+
+// One rect line, dual geometry like fmt_window: scaled-space first, real
+// pixels in parentheses below scale 1.0.
+static size_t
+wintest_apf_rect (char* out, size_t cap, size_t n, const char* label, const RECT* r)
+{
+	int w = (int) (r->right - r->left);
+	int h = (int) (r->bottom - r->top);
+	if (wintest_scale >= 1.0)
+		return wintest_apf (out, cap, n, "%s=%d,%d %dx%d\n", label, (int) r->left,
+				    (int) r->top, w, h);
+	return wintest_apf (out, cap, n, "%s=%d,%d %dx%d (real %d,%d %dx%d)\n", label,
+			    wintest_scaled_coord (r->left), wintest_scaled_coord (r->top),
+			    wintest_scaled_coord (w), wintest_scaled_coord (h),
+			    (int) r->left, (int) r->top, w, h);
+}
+
+// One window's class/title as "class \"title\"", bounded, into buf.
+static void
+wintest_id_of (HWND hwnd, char* buf, size_t cap)
+{
+	char cls[256] = { 0 };
+	char title[512] = { 0 };
+	GetClassNameA (hwnd, cls, (int) sizeof cls);
+	GetWindowTextA (hwnd, title, (int) sizeof title);
+	snprintf (buf, cap, "%s \"%s\"", cls, title);
+}
+
+
+// z-order index: 1 = topmost, counting every top-level window of this desktop
+// above it (the GW_HWNDPREV chain walks the z-order, invisible and tool
+// windows included — they occupy slots a real user would see around).
+static int
+wintest_z_index (HWND hwnd)
+{
+	int idx = 1;
+	HWND w;
+	for (int k = 0; k < 512 && (w = GetWindow (hwnd, GW_HWNDPREV)) != NULL; k++)
+		idx++;
+	return idx;
+}
+
+
+int
+wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
+{
+	if (!out || cap < 2) return -1;
+	size_t n = 0;
+
+	DWORD pid = 0;
+	DWORD tid = GetWindowThreadProcessId (hwnd, &pid);
+	char title[512] = { 0 };
+	char cls[256] = { 0 };
+	GetWindowTextA (hwnd, title, (int) sizeof title);
+	GetClassNameA (hwnd, cls, (int) sizeof cls);
+
+	n = wintest_apf (out, cap, n, "hwnd=%llu pid=%u tid=%u\n",
+			 (unsigned long long) (intptr_t) hwnd, (unsigned) pid, (unsigned) tid);
+	n = wintest_apf (out, cap, n, "title=\"%s\" class=%s\n", title, cls);
+
+	LONG style = GetWindowLongA (hwnd, GWL_STYLE);
+	LONG exstyle = GetWindowLongA (hwnd, GWL_EXSTYLE);
+	n = wintest_apf (out, cap, n, "style=0x%08lx exstyle=0x%08lx\n",
+			 (unsigned long) style, (unsigned long) exstyle);
+
+	HWND owner = GetWindow (hwnd, GW_OWNER);
+	HWND parent = GetParent (hwnd);
+	char oname[768] = { 0 };
+	char pname[768] = { 0 };
+	if (owner) wintest_id_of (owner, oname, sizeof oname);
+	if (parent) wintest_id_of (parent, pname, sizeof pname);
+	n = wintest_apf (out, cap, n, "owner=%s parent=%s\n",
+			 owner ? oname : "-", parent ? pname : "-");
+
+	// Frame rect: the exact bounds capture grabs; the client rect follows it.
+	RECT frame;
+	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame))
+		GetWindowRect (hwnd, &frame);
+	n = wintest_apf_rect (out, cap, n, "frame", &frame);
+	RECT client = { 0 };
+	GetClientRect (hwnd, &client);
+	POINT org = { 0, 0 };
+	MapWindowPoints (hwnd, NULL, &org, 1);
+	client.left = org.x;
+	client.top = org.y;
+	client.right += org.x;
+	client.bottom += org.y;
+	n = wintest_apf_rect (out, cap, n, "client", &client);
+
+	n = wintest_apf (out, cap, n, "z-index=%d (1 = topmost of the desktop's top-level windows)\n",
+			 wintest_z_index (hwnd));
+
+	BOOL cloaked = FALSE;
+	if (FAILED (DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)))
+		cloaked = FALSE;
+	n = wintest_apf (out, cap, n,
+			 "visible=%d minimized=%d zoomed=%d cloaked=%d\n",
+			 (int) IsWindowVisible (hwnd), (int) IsIconic (hwnd),
+			 (int) IsZoomed (hwnd), (int) cloaked);
+
+	// Thread responsiveness: a WM_NULL that a hung UI thread never answers.
+	DWORD_PTR nul = 0;
+	DWORD_PTR sr = SendMessageTimeoutW (hwnd, WM_NULL, 0, 0,
+					    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &nul);
+	if (sr)
+		n = wintest_apf (out, cap, n, "thread: responsive (WM_NULL answered)\n");
+	else
+		n = wintest_apf (out, cap, n,
+				 "thread: NO ANSWER to WM_NULL within 500 ms (hung or blocked)\n");
+
+	// Focus chain: the thread's own active/focused windows, and the capture.
+	GUITHREADINFO gi = { 0 };
+	gi.cbSize = sizeof gi;
+	if (tid && GetGUIThreadInfo (tid, &gi)) {
+		char fbuf[768] = { 0 };
+		char abuf[768] = { 0 };
+		if (gi.hwndFocus) wintest_id_of (gi.hwndFocus, fbuf, sizeof fbuf);
+		if (gi.hwndActive) wintest_id_of (gi.hwndActive, abuf, sizeof abuf);
+		n = wintest_apf (out, cap, n, "focus hwnd=%llu %s\n",
+				 gi.hwndFocus ? (unsigned long long) (intptr_t) gi.hwndFocus : 0ull,
+				 gi.hwndFocus ? fbuf : "(none)");
+		n = wintest_apf (out, cap, n, "active hwnd=%llu %s\n",
+				 gi.hwndActive ? (unsigned long long) (intptr_t) gi.hwndActive : 0ull,
+				 gi.hwndActive ? abuf : "(none)");
+	} else {
+		n = wintest_apf (out, cap, n, "focus: thread state unreadable\n");
+	}
+	HWND grab = GetCapture ();
+	if (grab) {
+		char cbuf[768] = { 0 };
+		wintest_id_of (grab, cbuf, sizeof cbuf);
+		n = wintest_apf (out, cap, n, "capture hwnd=%llu %s\n",
+				 (unsigned long long) (intptr_t) grab, cbuf);
+	} else {
+		n = wintest_apf (out, cap, n, "capture: none\n");
+	}
+
+	if (len_out) *len_out = n;
+	return 0;
+}
+
+
+//
+//	inspection: list_processes
+//
+
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+	#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+
+// The image base name of pid into buf, or "" when it cannot be read (exited,
+// access denied, or a protected process).
+static void
+wintest_proc_name (DWORD pid, char* buf, size_t cap)
+{
+	buf[0] = '\0';
+	HANDLE h = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (!h) return;
+	wchar_t path[MAX_PATH] = { 0 };
+	DWORD len = (DWORD) (sizeof path / sizeof *path);
+	if (QueryFullProcessImageNameW (h, 0, path, &len)) {
+		const wchar_t* base = wcsrchr (path, L'\\');
+		base = base ? base + 1 : path;
+		WideCharToMultiByte (CP_UTF8, 0, base, -1, buf, (int) cap - 1, NULL, NULL);
+	}
+	CloseHandle (h);
+}
+
+
+ssize_t
+wintest_list_processes (struct wintest_procinfo* out, size_t cap)
+{
+	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+	ssize_t nw = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
+	if (nw < 0) return -1;
+	size_t n = 0;
+	for (ssize_t i = 0; i < nw; i++) {
+		size_t k;
+		for (k = 0; k < n; k++)
+			if (out[k].pid == wins[i].pid) break;
+		if (k == n) {
+			if (n >= cap) return -1;
+			memset (&out[n], 0, sizeof out[n]);
+			out[n].pid = wins[i].pid;
+			n++;
+		}
+		out[k].nwindows++;
+		if (wins[i].front) out[k].front = true;
+	}
+	for (size_t k = 0; k < n; k++)
+		wintest_proc_name (out[k].pid, out[k].name, sizeof out[k].name);
+	return (ssize_t) n;
+}
+
+
+//
+//	manipulation: send_message
+//
+
+int
+wintest_send_message (HWND hwnd, UINT msg, ULONGLONG wp, ULONGLONG lp, const char* text,
+		      int timeout_ms, ULONGLONG* ret_out, bool* timed_out)
+{
+	wchar_t* wtext = NULL;
+	if (text && *text) {
+		//NOTE: -1 makes MultiByteToWideChar include the terminator, so the
+		//NOTE: buffer a WM_SETTEXT-style consumer reads is properly ended.
+		int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, NULL, 0);
+		if (wn <= 0) return -1;
+		wtext = malloc ((size_t) wn * sizeof (wchar_t));
+		if (!wtext) return -1;
+		if (MultiByteToWideChar (CP_UTF8, 0, text, -1, wtext, wn) <= 0) {
+			free (wtext);
+			return -1;
+		}
+	}
+	if (timeout_ms < 0) timeout_ms = 0;
+	if (timeout_ms > 30000) timeout_ms = 30000;
+
+	//NOTE: SMTO_BLOCK waits the full timeout instead of returning immediately,
+	//NOTE: so "timed out" means the thread really did not answer in time.
+	DWORD_PTR res = 0;
+	DWORD_PTR sr = SendMessageTimeoutW (hwnd, msg, (WPARAM) wp,
+					    wtext ? (DWORD_PTR) wtext : (DWORD_PTR) (intptr_t) lp,
+					    SMTO_ABORTIFHUNG | SMTO_BLOCK, (UINT) timeout_ms, &res);
+	free (wtext);
+
+	if (ret_out) *ret_out = (ULONGLONG) (uintptr_t) res;
+	if (timed_out) *timed_out = false;
+	if (sr) return 0;	//NOTE: the message went out; res is the app's own result.
+	DWORD err = GetLastError ();
+	//NOTE: a timeout is a result, not a failure: the call completed with an
+	//NOTE: answer that never came. Only a send that never went out fails.
+	if (err == ERROR_TIMEOUT) {
+		if (timed_out) *timed_out = true;
+		return 0;
+	}
+	fprintf (stderr, "wintest: SendMessageTimeout (msg 0x%04x) failed (err %lu)\n",
+		 msg, (unsigned long) err);
 	return -1;
 }

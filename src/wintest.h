@@ -159,6 +159,14 @@ extern int wintest_launch (const char* path, const char* const* args, size_t nar
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
 				 const char* cwd, int wait_ms, DWORD* pid_out);
 
+// One process with windows on the agent desktop (see wintest_list_processes).
+struct wintest_procinfo {
+	DWORD pid;
+	char name[260];		// image base name, or "" when it could not be read
+	size_t nwindows;
+	bool front;			// the process owns the desktop's front window
+};
+
 // Build the UTF-16 command line for CreateProcessW: forward slashes in path
 // become backslashes (CreateProcess rejects '/'), then each arg is quoted as
 // needed. Returns a malloc'd null-terminated string, or NULL on failure.
@@ -199,6 +207,31 @@ extern int wintest_kill_pid (DWORD pid);
 extern int wintest_wait_for_window (DWORD pid, const char* title_contains, const char* cls,
 				    int timeout_ms, struct wintest_window* out);
 
+//
+//	inspection (winops.c) — all agent-thread
+//
+
+// One text block about a window: identity (hwnd, pid, thread, class, title),
+// GWL_STYLE/GWL_EXSTYLE, owner/parent, z-order index among the desktop's
+// top-level windows, frame/client/DWM-bounds geometry (scaled + real), state
+// flags (visible, minimized, cloaked, zoomed), thread responsiveness and the
+// thread's focus chain (GetGUIThreadInfo) plus the capture window.
+// Formatted like wintest_get_text; 0 success, negative failure.
+extern int wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out);
+
+// Distinct pids across the reported window set (wintest_list_windows), into
+// out (at most cap): pid, image base name ("" when unreadable), window count,
+// front marker. Returns the count; -1 when the set itself overflows cap.
+extern ssize_t wintest_list_processes (struct wintest_procinfo* out, size_t cap);
+
+// SendMessageTimeoutW with SMTO_ABORTIFHUNG on the agent thread. When text
+// (UTF-8) is given, lparam becomes a UTF-16 buffer of that string (WM_SETTEXT
+// style); otherwise lparam travels as-is. 0 = the send completed (check
+// *timed_out and *ret_out for the outcome), negative = it never went out.
+extern int wintest_send_message (HWND hwnd, UINT msg, ULONGLONG wp, ULONGLONG lp,
+				 const char* text, int timeout_ms, ULONGLONG* ret_out,
+				 bool* timed_out);
+
 
 //
 //	input synthesis (input.c) — coordinates are screenshot-pixel-space image points
@@ -220,6 +253,13 @@ extern int wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t 
 // Key name to virtual-key code; *unicode gets true for letters/digits typed
 // via WM_CHAR. 0 when the name is unknown. For tests.
 extern WORD wintest_key_lookup (const char* name, bool* unicode);
+
+// Which window an image point lands on, through the same mapping input uses
+// (frame rect, session scale): the child under the point (with the point in
+// that child's client space), or the top-level window itself when no child
+// covers it. *frame_out gets the DWM frame rect the mapping went through.
+// NULL when the point cannot be mapped (no frame bounds).
+extern HWND wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out);
 
 
 //
@@ -371,6 +411,23 @@ extern void wintest_rec_result_free (struct wintest_rec_result* r);
 // Window title plus child-control texts (WM_GETTEXT) plus a UIA peek, formatted
 // as a text block into out; 0 success, negative failure.
 extern int wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out);
+
+// UI Automation tree under hwnd: per element, indent by depth, control type,
+// Name, Value when present and the supported patterns (the ones this build
+// knows how to name). max_depth caps the recursion, max_elems the elements
+// walked; both are reported when they truncate. 0 success, negative failure.
+extern int wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, char* out, size_t cap,
+			     size_t* len_out);
+
+// Apply one UI Automation pattern action to hwnd's element (or the first
+// descendant with UIA Name == name, when name is given): invoke, toggle,
+// set_value (ValuePattern, falling back to RangeValuePattern), select,
+// expand, collapse, focus. value is raw JSON text: the ValuePattern takes it
+// as a string, the RangeValuePattern parses it as a double. The text block
+// names the element acted on and the HRESULT; unsupported patterns say so.
+// 0 success, negative failure.
+extern int wintest_uia_action (HWND hwnd, const char* pattern, const char* name,
+			       const char* value, char* out, size_t cap, size_t* len_out);
 
 
 //

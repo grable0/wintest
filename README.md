@@ -133,6 +133,13 @@ The agent works entirely in **screenshot-pixel space**:
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
 | `get_text` | `hwnd*` |
+| `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain) |
+| `list_processes` | — (the distinct pids with windows on the agent desktop) |
+| `hit_test` | `hwnd*`, `x*`, `y*` (image point; which control a click there would hit) |
+| `get_pixel` | `hwnd*`, `x*`, `y*` (image point; R/G/B/#RRGGBB from a real capture) |
+| `send_message` | `hwnd*`, `msg*` (decimal), `wparam`, `lparam`, `text` (UTF-8 → UTF-16 lparam buffer), `timeout_ms` (default 2000, max 30000) |
+| `uia_tree` | `hwnd*`, `max_depth` (default 6, max 12), `max_elements` (default 256, max 1024) |
+| `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus), `name` (target a descendant by UIA Name), `value` (for set_value) |
 | `autocapture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
 | `autocapture_stop` | — (final screenshot + all frames + manifest) |
 | `shutdown` | — |
@@ -142,6 +149,57 @@ Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
 `backspace`/`bs`, `delete`/`del`, `insert`/`ins`, `home`, `end`,
 `pgup`/`pageup`, `pgdn`/`pagedown`, `up`, `down`, `left`, `right`, `f1`..`f24`,
 or a single letter/digit (sent as `WM_CHAR`, immune to keyboard layout).
+
+## Inspecting and driving an app
+
+Beyond screenshots and synthesized input, the server can *read* an app's state
+and *act on its controls directly* — for debugging (where is the focus? which
+control took my click? what color is that pixel? which pid is which exe?) and
+for driving without coordinates:
+
+- **`describe_window`** — one text block per window: identity (hwnd, pid,
+  thread, class, title), `GWL_STYLE`/`GWL_EXSTYLE`, owner and parent, z-order
+  index (1 = topmost), frame/client geometry (scaled + real), state flags
+  (visible, minimized, cloaked via DWM, zoomed), whether the UI thread answers
+  (`WM_NULL` with a 500 ms timeout), and the thread's focus chain
+  (`GetGUIThreadInfo`: focused and active windows) plus the capture window.
+- **`list_processes`** — the distinct pids across the reported window set with
+  their image base names and window counts: which pid is which exe. A process
+  whose window is not up yet is not listed.
+- **`hit_test`** — an image point through the same mapping a click uses: the
+  child control under it (hwnd, class, title, control id, client rect in real
+  and image space) or the top-level window itself. The question behind the
+  earlier "input went nowhere" bugs: which control actually took the click.
+- **`get_pixel`** — the R/G/B and `#RRGGBB` at an image point, read from a
+  real `PrintWindow` capture: assert colors (hue probes, themes) without
+  decoding a PNG.
+- **`uia_tree`** — the UI Automation tree under a window: per element,
+  control type, Name, Value and supported patterns, a coordinate-free control
+  map that also sees controls `WM_GETTEXT` cannot. The pattern list says what
+  `uia_action` can do to each element.
+- **`send_message`** — `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG | SMTO_BLOCK`)
+  straight into the app, reporting the app's return value and whether the send
+  timed out; `text` makes lparam a UTF-16 buffer of a string (WM_SETTEXT
+  style). Queries (BM_GETCHECK, TBM_GETPOS, WM_GETTEXTLENGTH) and commands
+  (WM_COMMAND, BM_CLICK) both work this way. Child controls count as targets
+  too — `hit_test` reports their hwnds.
+- **`uia_action`** — Invoke/Toggle/SelectionItem/ExpandCollapse/Value/
+  RangeValue patterns and `SetFocus`, on the window's element or the first
+  descendant with a given UIA Name: press buttons, tick boxes, set slider
+  values without coordinates. Robust to scaling and layout. When several
+  elements share a Name (a label paired with its edit), the first one the
+  pattern can act on wins. A `set_value` number is in the control's *announced*
+  range: legacy (comctl v5) controls often announce 0..100 whatever their real
+  range, and the provider scales onto it — a value outside the announced range
+  is refused with E_INVALIDARG rather than clamped.
+
+**Trust notes.** `send_message` and `uia_action` are manipulation tools at the
+same trust level as `kill`: a wrong message or action goes straight into the
+target and can crash or confuse it. Nothing here touches the user's desktop,
+input devices or clipboard — deliberately so: there are no message hooks
+(cross-process hooks need DLL injection), no clipboard access (it is
+session-global and the user's), and no raw input. Like every mutating tool,
+`send_message` and `uia_action` are recorded by a running autocapture.
 
 ## Auto-capture
 

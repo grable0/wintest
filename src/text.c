@@ -160,6 +160,427 @@ wintest_uia_peek (HWND hwnd, char* out, size_t cap, size_t* n)
 }
 
 
+//
+//	UIA tree and actions
+//
+
+#define countof(a) (sizeof(a) / sizeof *(a))
+
+struct wintest_idname {
+	long id;
+	const char* name;
+};
+
+// Control type ids to readable names (the UIA names, lowercased).
+static const struct wintest_idname wintest_ctypes[] = {
+	{ UIA_ButtonControlTypeId,	"button" },
+	{ UIA_CalendarControlTypeId,	"calendar" },
+	{ UIA_CheckBoxControlTypeId,	"check_box" },
+	{ UIA_ComboBoxControlTypeId,	"combo_box" },
+	{ UIA_EditControlTypeId,	"edit" },
+	{ UIA_HyperlinkControlTypeId,	"hyperlink" },
+	{ UIA_ImageControlTypeId,	"image" },
+	{ UIA_ListItemControlTypeId,	"list_item" },
+	{ UIA_ListControlTypeId,	"list" },
+	{ UIA_MenuControlTypeId,	"menu" },
+	{ UIA_MenuBarControlTypeId,	"menu_bar" },
+	{ UIA_MenuItemControlTypeId,	"menu_item" },
+	{ UIA_ProgressBarControlTypeId,	"progress_bar" },
+	{ UIA_RadioButtonControlTypeId,	"radio_button" },
+	{ UIA_ScrollBarControlTypeId,	"scroll_bar" },
+	{ UIA_SliderControlTypeId,	"slider" },
+	{ UIA_SpinnerControlTypeId,	"spinner" },
+	{ UIA_StatusBarControlTypeId,	"status_bar" },
+	{ UIA_TabControlTypeId,		"tab" },
+	{ UIA_TabItemControlTypeId,	"tab_item" },
+	{ UIA_TextControlTypeId,	"text" },
+	{ UIA_ToolBarControlTypeId,	"tool_bar" },
+	{ UIA_ToolTipControlTypeId,	"tool_tip" },
+	{ UIA_TreeControlTypeId,	"tree" },
+	{ UIA_TreeItemControlTypeId,	"tree_item" },
+	{ UIA_CustomControlTypeId,	"custom" },
+	{ UIA_GroupControlTypeId,	"group" },
+	{ UIA_ThumbControlTypeId,	"thumb" },
+	{ UIA_DataGridControlTypeId,	"data_grid" },
+	{ UIA_DataItemControlTypeId,	"data_item" },
+	{ UIA_DocumentControlTypeId,	"document" },
+	{ UIA_SplitButtonControlTypeId,	"split_button" },
+	{ UIA_WindowControlTypeId,	"window" },
+	{ UIA_PaneControlTypeId,	"pane" },
+	{ UIA_HeaderControlTypeId,	"header" },
+	{ UIA_HeaderItemControlTypeId,	"header_item" },
+	{ UIA_TableControlTypeId,	"table" },
+	{ UIA_TitleBarControlTypeId,	"title_bar" },
+	{ UIA_SeparatorControlTypeId,	"separator" },
+	{ UIA_SemanticZoomControlTypeId, "semantic_zoom" },
+};
+
+static const char*
+wintest_ctype_name (long id)
+{
+	for (size_t i = 0; i < countof (wintest_ctypes); i++)
+		if (wintest_ctypes[i].id == id) return wintest_ctypes[i].name;
+	return NULL;
+}
+
+// The patterns uia_tree reports: the ones uia_action can drive, plus a few
+// neighbours worth seeing. Probed by asking the element for each pattern
+// interface; a failure means the element does not support it.
+static const struct wintest_idname wintest_patterns[] = {
+	{ UIA_InvokePatternId,		 "invoke" },
+	{ UIA_TogglePatternId,		 "toggle" },
+	{ UIA_ValuePatternId,		 "value" },
+	{ UIA_RangeValuePatternId,	 "range_value" },
+	{ UIA_SelectionItemPatternId,	 "select" },
+	{ UIA_ExpandCollapsePatternId,	 "expand_collapse" },
+	{ UIA_SelectionPatternId,	 "selection" },
+	{ UIA_ScrollPatternId,		 "scroll" },
+	{ UIA_ScrollItemPatternId,	 "scroll_item" },
+	{ UIA_TextPatternId,		 "text" },
+	{ UIA_WindowPatternId,		 "window" },
+	{ UIA_LegacyIAccessiblePatternId, "legacy_accessible" },
+};
+
+
+struct wintest_tree_ctx {
+	IUIAutomation* uia;
+	char* out;
+	size_t cap;
+	size_t n;
+	size_t max_elems;
+	size_t walked;
+	int max_depth;
+	bool depth_cut;			// children skipped at the depth limit
+	bool elem_cut;			// the element cap stopped the walk
+};
+
+static void
+wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx* c)
+{
+	if (c->walked >= c->max_elems) {
+		c->elem_cut = true;
+		return;
+	}
+	c->walked++;
+
+	for (int i = 0; i < depth; i++)
+		c->n = wintest_append (c->out, c->cap, c->n, "  ");
+
+	int ctype = 0;
+	IUIAutomationElement_get_CurrentControlType (el, &ctype);
+	const char* tname = wintest_ctype_name (ctype);
+	char tbuf[32];
+	if (!tname) {
+		snprintf (tbuf, sizeof tbuf, "type#%d", ctype);
+		tname = tbuf;
+	}
+
+	char* name = wintest_uia_string (el, UIA_NamePropertyId);
+	char* value = wintest_uia_string (el, UIA_ValueValuePropertyId);
+	c->n = wintest_append (c->out, c->cap, c->n, "%s name=\"%s\"", tname, name ? name : "");
+	free (name);
+	if (value) {
+		c->n = wintest_append (c->out, c->cap, c->n, " value=\"%s\"", value);
+		free (value);
+	}
+
+	char pats[512] = { 0 };
+	size_t off = 0;
+	for (size_t i = 0; i < countof (wintest_patterns); i++) {
+		IUnknown* unk = NULL;
+		HRESULT hr = IUIAutomationElement_GetCurrentPattern (el, wintest_patterns[i].id,
+								     (IUnknown**) &unk);
+		if (SUCCEEDED (hr) && unk) {
+			int k = snprintf (pats + off, sizeof pats - off, "%s%s",
+					  off ? "," : "", wintest_patterns[i].name);
+			if (k < 0 || (size_t) k >= sizeof pats - off) break;
+			off += (size_t) k;
+			unk->lpVtbl->Release (unk);
+		}
+	}
+	if (pats[0])
+		c->n = wintest_append (c->out, c->cap, c->n, " patterns=[%s]", pats);
+	c->n = wintest_append (c->out, c->cap, c->n, "\n");
+
+	// Children, capped by depth and by the element budget.
+	IUIAutomationCondition* cond = NULL;
+	IUIAutomationElementArray* kids = NULL;
+	if (SUCCEEDED (IUIAutomation_CreateTrueCondition (c->uia, &cond)) && cond &&
+	    SUCCEEDED (IUIAutomationElement_FindAll (el, TreeScope_Children, cond, &kids))) {
+		int nk = 0;
+		IUIAutomationElementArray_get_Length (kids, &nk);
+		if (depth + 1 > c->max_depth) {
+			if (nk > 0) c->depth_cut = true;
+		} else {
+			for (int i = 0; i < nk; i++) {
+				IUIAutomationElement* k = NULL;
+				if (FAILED (IUIAutomationElementArray_GetElement (kids, i, &k)) || !k)
+					continue;
+				wintest_tree_walk (k, depth + 1, c);
+				IUIAutomationElement_Release (k);
+			}
+		}
+		IUIAutomationElementArray_Release (kids);
+	}
+	if (cond) IUIAutomationCondition_Release (cond);
+}
+
+
+int
+wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, char* out, size_t cap,
+		  size_t* len_out)
+{
+	if (!out || cap < 2) return -1;
+	if (max_depth < 1) max_depth = 1;
+	if (max_depth > 12) max_depth = 12;
+	if (!max_elems || max_elems > 4096) max_elems = 256;
+
+	size_t n = 0;
+	wintest_com_init ();
+	if (!wintest_uia) {
+		n = wintest_append (out, cap, n, "(UIA unavailable)\n");
+		if (len_out) *len_out = n;
+		return -1;
+	}
+	IUIAutomationElement* el = NULL;
+	if (FAILED (IUIAutomation_ElementFromHandle (wintest_uia, hwnd, &el)) || !el) {
+		n = wintest_append (out, cap, n, "(UIA: no element for this window)\n");
+		if (len_out) *len_out = n;
+		return -1;
+	}
+
+	struct wintest_tree_ctx c = { wintest_uia, out, cap, n, max_elems, 0, max_depth,
+				      false, false };
+	wintest_tree_walk (el, 0, &c);
+	n = c.n;
+	if (c.elem_cut)
+		n = wintest_append (out, cap, n, "... stopped at the %zu element cap\n",
+				    c.max_elems);
+	else if (c.depth_cut)
+		n = wintest_append (out, cap, n, "... stopped at depth %d\n", max_depth);
+	IUIAutomationElement_Release (el);
+
+	if (len_out) *len_out = n;
+	return 0;
+}
+
+
+// UTF-8 to a BSTR, or NULL.
+static BSTR
+wintest_bstr (const char* s)
+{
+	if (!s) return NULL;
+	int wn = MultiByteToWideChar (CP_UTF8, 0, s, -1, NULL, 0);
+	if (wn <= 0) return NULL;
+	wchar_t* w = malloc ((size_t) wn * sizeof (wchar_t));
+	if (!w) return NULL;
+	if (MultiByteToWideChar (CP_UTF8, 0, s, -1, w, wn) <= 0) {
+		free (w);
+		return NULL;
+	}
+	BSTR b = SysAllocStringLen (w, (UINT) wn - 1);
+	free (w);
+	return b;
+}
+
+
+//NOTE: does this element answer GetCurrentPattern for the named action? Apps
+//NOTE: pair a label with its control under one UIA Name (charmap: a text and
+//NOTE: an edit both named "Search for :"), so a name-based action picks the
+//NOTE: first same-named hit the pattern can actually act on.
+static bool
+wintest_elem_has_pattern (IUIAutomationElement* el, const char* pattern)
+{
+	int ids[2];
+	size_t n = 0;
+	if (!strcmp (pattern, "invoke"))		ids[n++] = UIA_InvokePatternId;
+	else if (!strcmp (pattern, "toggle"))	ids[n++] = UIA_TogglePatternId;
+	else if (!strcmp (pattern, "select"))	ids[n++] = UIA_SelectionItemPatternId;
+	else if (!strcmp (pattern, "expand") || !strcmp (pattern, "collapse"))
+					ids[n++] = UIA_ExpandCollapsePatternId;
+	else if (!strcmp (pattern, "set_value")) {
+		ids[n++] = UIA_ValuePatternId;
+		ids[n++] = UIA_RangeValuePatternId;
+	} else {
+		return true;	//NOTE: focus needs no pattern.
+	}
+	bool ok = false;
+	for (size_t i = 0; i < n && !ok; i++) {
+		IUnknown* unk = NULL;
+		HRESULT hr = IUIAutomationElement_GetCurrentPattern (el, ids[i],
+								     (IUnknown**) &unk);
+		if (SUCCEEDED (hr) && unk) ok = true;
+		if (unk) unk->lpVtbl->Release (unk);
+	}
+	return ok;
+}
+
+
+int
+wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char* value,
+		    char* out, size_t cap, size_t* len_out)
+{
+	if (!out || cap < 2 || !pattern || !*pattern) return -1;
+	size_t n = 0;
+	wintest_com_init ();
+	if (!wintest_uia) {
+		n = wintest_append (out, cap, n, "(UIA unavailable)\n");
+		if (len_out) *len_out = n;
+		return -1;
+	}
+	IUIAutomationElement* el = NULL;
+	if (FAILED (IUIAutomation_ElementFromHandle (wintest_uia, hwnd, &el)) || !el) {
+		n = wintest_append (out, cap, n, "(UIA: no element for this window)\n");
+		if (len_out) *len_out = n;
+		return -1;
+	}
+
+	// A name targets a descendant carrying that UIA Name (tree order);
+	// among same-named hits, the first one supporting the pattern wins.
+	if (name && *name) {
+		IUIAutomationCondition* cond = NULL;
+		IUIAutomationElementArray* hits = NULL;
+		VARIANT cv;
+		VariantInit (&cv);
+		cv.vt = VT_BSTR;
+		cv.bstrVal = wintest_bstr (name);
+		if (cv.bstrVal
+		    && SUCCEEDED (IUIAutomation_CreatePropertyCondition (wintest_uia,
+		    					UIA_NamePropertyId, cv, &cond))
+		    && cond
+		    && SUCCEEDED (IUIAutomationElement_FindAll (el, TreeScope_Subtree, cond,
+								&hits))) {
+			int nh = 0;
+			IUIAutomationElementArray_get_Length (hits, &nh);
+			if (nh == 0) {
+				n = wintest_append (out, cap, n,
+						    "no element named \"%s\" under this window\n",
+						    name);
+				IUIAutomationElementArray_Release (hits);
+				IUIAutomationCondition_Release (cond);
+				VariantClear (&cv);
+				IUIAutomationElement_Release (el);
+				if (len_out) *len_out = n;
+				return -1;
+			}
+			IUIAutomationElement* pick = NULL;
+			for (int i = 0; i < nh && !pick; i++) {
+				IUIAutomationElement* hit = NULL;
+				if (FAILED (IUIAutomationElementArray_GetElement (hits, i, &hit))
+				    || !hit) continue;
+				if (wintest_elem_has_pattern (hit, pattern)) pick = hit;
+				else IUIAutomationElement_Release (hit);
+			}
+			if (!pick) {	//NOTE: nothing supports it; act on the first
+				if (SUCCEEDED (IUIAutomationElementArray_GetElement (hits, 0, &pick))
+				    && pick) { /* keep */ }
+				else pick = NULL;
+			}
+			if (pick) {
+				IUIAutomationElement_Release (el);
+				el = pick;
+			}
+			IUIAutomationElementArray_Release (hits);
+		}
+		if (cond) IUIAutomationCondition_Release (cond);
+		VariantClear (&cv);
+	}
+
+	int ctype = 0;
+	IUIAutomationElement_get_CurrentControlType (el, &ctype);
+	const char* tname = wintest_ctype_name (ctype);
+	char tbuf[32];
+	if (!tname) {
+		snprintf (tbuf, sizeof tbuf, "type#%d", ctype);
+		tname = tbuf;
+	}
+	char* ename = wintest_uia_string (el, UIA_NamePropertyId);
+
+	HRESULT hr = E_NOTIMPL;
+	const char* how = "pattern not supported";
+
+	if (!strcmp (pattern, "invoke")) {
+		IUIAutomationInvokePattern* p = NULL;
+		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_InvokePatternId, (IUnknown**) &p);
+		if (SUCCEEDED (hr) && p) {
+			hr = IUIAutomationInvokePattern_Invoke (p);
+			how = "invoke";
+		}
+		if (p) IUIAutomationInvokePattern_Release (p);
+	} else if (!strcmp (pattern, "toggle")) {
+		IUIAutomationTogglePattern* p = NULL;
+		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_TogglePatternId, (IUnknown**) &p);
+		if (SUCCEEDED (hr) && p) {
+			hr = IUIAutomationTogglePattern_Toggle (p);
+			how = "toggle";
+		}
+		if (p) IUIAutomationTogglePattern_Release (p);
+	} else if (!strcmp (pattern, "select")) {
+		IUIAutomationSelectionItemPattern* p = NULL;
+		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_SelectionItemPatternId,
+							     (IUnknown**) &p);
+		if (SUCCEEDED (hr) && p) {
+			hr = IUIAutomationSelectionItemPattern_Select (p);
+			how = "select";
+		}
+		if (p) IUIAutomationSelectionItemPattern_Release (p);
+	} else if (!strcmp (pattern, "expand") || !strcmp (pattern, "collapse")) {
+		IUIAutomationExpandCollapsePattern* p = NULL;
+		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_ExpandCollapsePatternId,
+							     (IUnknown**) &p);
+		if (SUCCEEDED (hr) && p) {
+			hr = !strcmp (pattern, "expand") ? IUIAutomationExpandCollapsePattern_Expand (p)
+			     : IUIAutomationExpandCollapsePattern_Collapse (p);
+			how = pattern;
+		}
+		if (p) IUIAutomationExpandCollapsePattern_Release (p);
+	} else if (!strcmp (pattern, "set_value")) {
+		IUIAutomationValuePattern* vp = NULL;
+		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_ValuePatternId, (IUnknown**) &vp);
+		if (SUCCEEDED (hr) && vp) {
+			BSTR sv = wintest_bstr (value && *value ? value : "");
+			hr = IUIAutomationValuePattern_SetValue (vp, sv);
+			how = "value";
+			if (sv) SysFreeString (sv);
+			IUIAutomationValuePattern_Release (vp);
+		}
+		//NOTE: sliders and spinners take numbers, not strings: when there
+		//NOTE: is no string ValuePattern, fall back to RangeValuePattern.
+		if (!vp) {
+			IUIAutomationRangeValuePattern* rp = NULL;
+			hr = IUIAutomationElement_GetCurrentPattern (el, UIA_RangeValuePatternId,
+								      (IUnknown**) &rp);
+			if (SUCCEEDED (hr) && rp) {
+				//NOTE: w64devkit's prototype takes the double directly.
+				//NOTE: the value must be a complete number, so a stray
+				//NOTE: string cannot silently set the control to zero.
+				const char* vs = value ? value : "";
+				char* end = NULL;
+				double d = strtod (vs, &end);
+				if (!end || end == vs || *end) {
+					hr = E_INVALIDARG;
+					how = "value is not a number";
+				} else {
+					hr = IUIAutomationRangeValuePattern_SetValue (rp, d);
+					how = "range_value";
+				}
+				IUIAutomationRangeValuePattern_Release (rp);
+			}
+		}
+	} else if (!strcmp (pattern, "focus")) {
+		hr = IUIAutomationElement_SetFocus (el);
+		how = "set_focus";
+	}
+
+	n = wintest_append (out, cap, n, "uia_action %s on \"%s\" (%s): %s, hr=0x%08lx\n",
+			    pattern, ename ? ename : "", tname, how, (unsigned long) hr);
+	free (ename);
+	IUIAutomationElement_Release (el);
+	if (len_out) *len_out = n;
+	return SUCCEEDED (hr) ? 0 : -1;
+}
+
+
 int
 wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out)
 {

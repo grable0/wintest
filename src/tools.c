@@ -281,7 +281,14 @@ static int
 wintest_validated_run (void* a)
 {
 	struct wintest_validated_job* j = (struct wintest_validated_job*) a;
-	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
+	//NOTE: a child control counts too (hit_test reports child hwnds, and
+	//NOTE: TBM_GETPOS/BM_CLICK name them): validate through the window's root,
+	//NOTE: which for a top-level or owned popup is the window itself. Anything
+	//NOTE: whose root is not on the agent desktop stays rejected.
+	HWND root = GetAncestor (j->hwnd, GA_ROOT);
+	if (!IsWindow (j->hwnd) || !IsWindow (root) ||
+	    (!wintest_window_on_desktop (root) && !wintest_window_on_desktop (j->hwnd)))
+		return -100;
 	return j->fn (j->hwnd, j->arg);
 }
 
@@ -998,6 +1005,434 @@ get_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 }
 
 
+//
+//	inspection and manipulation
+//
+
+struct wintest_desc_job {
+	HWND hwnd;
+	char* buf;
+	size_t cap;
+	size_t len;
+};
+
+
+static int
+wintest_desc_run (void* a)
+{
+	struct wintest_desc_job* j = (struct wintest_desc_job*) a;
+	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
+	return wintest_describe_window (j->hwnd, j->buf, j->cap, &j->len);
+}
+
+
+static void
+describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	struct wintest_desc_job j = { hwnd, NULL, 0, 0 };
+	j.buf = malloc (64 * 1024);
+	if (!j.buf) {
+		errf (ucbr, "out of memory");
+		return;
+	}
+	j.cap = 64 * 1024;
+	int rc = wintest_agent_run (wintest_desc_run, &j);
+	if (rc == -100)
+		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
+		      (unsigned long long) (intptr_t) hwnd);
+	else if (rc)
+		errf (ucbr, "describe_window failed");
+	else
+		textf (ucbr, "%s", j.buf);
+	free (j.buf);
+}
+
+
+struct wintest_procs_job {
+	char text[8192];
+};
+
+
+static int
+wintest_procs_run (void* a)
+{
+	struct wintest_procs_job* j = (struct wintest_procs_job*) a;
+	static struct wintest_procinfo procs[WINTEST_MAX_PROCS];
+	ssize_t n = wintest_list_processes (procs, WINTEST_MAX_PROCS);
+	if (n < 0) {
+		snprintf (j->text, sizeof j->text, "too many distinct pids (> %d)",
+			  WINTEST_MAX_PROCS);
+		return -1;
+	}
+	size_t off = (size_t) snprintf (j->text, sizeof j->text,
+					"%zd process(es) with windows on the agent desktop", n);
+	for (ssize_t i = 0; i < n; i++) {
+		int k = snprintf (j->text + off, sizeof j->text - off,
+				  "\npid=%u name=%s windows=%zu%s",
+				  (unsigned) procs[i].pid,
+				  procs[i].name[0] ? procs[i].name : "(unknown)",
+				  procs[i].nwindows, procs[i].front ? " [front]" : "");
+		if (k < 0 || (size_t) k >= sizeof j->text - off) break;
+		off += (size_t) k;
+	}
+	return 0;
+}
+
+
+static void
+list_processes_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	(void) tool;
+	struct wintest_procs_job j = { { 0 } };
+	wintest_agent_run (wintest_procs_run, &j);
+	textf (ucbr, "%s", j.text);
+}
+
+
+struct wintest_hit_job {
+	HWND hwnd;
+	int x;
+	int y;
+	char text[2048];
+};
+
+
+static int
+wintest_hit_run (void* a)
+{
+	struct wintest_hit_job* j = (struct wintest_hit_job*) a;
+	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
+	POINT client = { 0, 0 };
+	RECT frame = { 0 };
+	HWND child = wintest_hit_test (j->hwnd, j->x, j->y, &client, &frame);
+	if (!child) {
+		snprintf (j->text, sizeof j->text,
+			  "cannot map the image point (no frame bounds)");
+		return -1;
+	}
+	if (child == j->hwnd) {
+		snprintf (j->text, sizeof j->text,
+			  "image point (%d,%d) lands on the top-level window itself "
+			  "(client point %d,%d real px)",
+			  j->x, j->y, (int) client.x, (int) client.y);
+		return 0;
+	}
+	char cls[256] = { 0 };
+	char title[512] = { 0 };
+	GetClassNameA (child, cls, (int) sizeof cls);
+	GetWindowTextA (child, title, (int) sizeof title);
+	RECT cr = { 0 };
+	GetClientRect (child, &cr);
+	POINT org = { 0, 0 };
+	MapWindowPoints (child, NULL, &org, 1);
+	snprintf (j->text, sizeof j->text,
+		  "image point (%d,%d) lands on child hwnd=%llu class=%s title=\"%s\" id=%d\n"
+		  "client point %d,%d real px; client rect %dx%d real px, image %d,%d %dx%d",
+		  j->x, j->y, (unsigned long long) (intptr_t) child, cls, title,
+		  (int) GetDlgCtrlID (child), (int) client.x, (int) client.y,
+		  (int) (cr.right - cr.left), (int) (cr.bottom - cr.top),
+		  wintest_scaled_coord (org.x - frame.left),
+		  wintest_scaled_coord (org.y - frame.top),
+		  wintest_scaled_coord (cr.right - cr.left),
+		  wintest_scaled_coord (cr.bottom - cr.top));
+	return 0;
+}
+
+
+static void
+hit_test_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	int x = get_i32 (tool, ucbr, "x", 0);
+	int y = get_i32 (tool, ucbr, "y", 0);
+	if (x == INT32_MIN || y == INT32_MIN) return;
+	struct wintest_hit_job j = { hwnd, x, y, { 0 } };
+	int rc = wintest_agent_run (wintest_hit_run, &j);
+	if (rc == -100) {
+		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
+		      (unsigned long long) (intptr_t) hwnd);
+		return;
+	}
+	textf (ucbr, "%s", j.text);
+	if (rc) errf (ucbr, "(hit test failed)");
+}
+
+
+struct wintest_pixel_job {
+	HWND hwnd;
+	int x;
+	int y;
+	char text[512];
+};
+
+
+static int
+wintest_pixel_run (void* a)
+{
+	struct wintest_pixel_job* j = (struct wintest_pixel_job*) a;
+	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
+	struct wintest_bmp bmp = { 0 };
+	if (wintest_capture_window (j->hwnd, &bmp)) {
+		snprintf (j->text, sizeof j->text,
+			  "capture failed (window too large, or gone?)");
+		return -1;
+	}
+	//NOTE: the image point maps to the bmp through the session scale, clamped
+	//NOTE: to the bmp so an off-edge point still reports the edge pixel.
+	int px = wintest_real_coord (j->x);
+	int py = wintest_real_coord (j->y);
+	if (px < 0) px = 0;
+	if (py < 0) py = 0;
+	if (px >= (int) bmp.w) px = (int) bmp.w - 1;
+	if (py >= (int) bmp.h) py = (int) bmp.h - 1;
+	const uint8_t* p = bmp.px + ((size_t) py * bmp.w + (size_t) px) * 4;
+	snprintf (j->text, sizeof j->text,
+		  "pixel at image point (%d,%d): R=%u G=%u B=%u #%02X%02X%02X "
+		  "(bmp %zux%zu real, scale %g; sampled at bmp %d,%d)",
+		  j->x, j->y, p[2], p[1], p[0], p[2], p[1], p[0],
+		  bmp.w, bmp.h, wintest_scale, px, py);
+	free (bmp.px);
+	return 0;
+}
+
+
+static void
+get_pixel_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	int x = get_i32 (tool, ucbr, "x", 0);
+	int y = get_i32 (tool, ucbr, "y", 0);
+	if (x == INT32_MIN || y == INT32_MIN) return;
+	struct wintest_pixel_job j = { hwnd, x, y, { 0 } };
+	int rc = wintest_agent_run (wintest_pixel_run, &j);
+	if (rc == -100) {
+		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
+		      (unsigned long long) (intptr_t) hwnd);
+		return;
+	}
+	textf (ucbr, "%s", j.text);
+	if (rc) errf (ucbr, "(pixel read failed)");
+}
+
+
+struct wintest_send_job {
+	HWND hwnd;
+	ULONGLONG msg;
+	ULONGLONG wp;
+	ULONGLONG lp;
+	const char* text;
+	int timeout_ms;
+	ULONGLONG ret;
+	bool timed_out;
+};
+
+
+static int
+op_send (HWND h, void* p)
+{
+	struct wintest_send_job* j = (struct wintest_send_job*) p;
+	return wintest_send_message (h, (UINT) j->msg, j->wp, j->lp, j->text, j->timeout_ms,
+				     &j->ret, &j->timed_out);
+}
+
+
+// A JSON number property read back as raw text: msg/wparam/lparam travel the
+// hwnd way (64 bits, no i64 getter in mcpc).
+static bool
+get_json_u64 (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, ULONGLONG* out,
+	      ULONGLONG def)
+{
+	*out = def;
+	if (!mcpc_tool_has_tpropval (tool, name)) return true;
+	char buf[64];
+	size_t len = 0;
+	if (mcpc_tool_get_tpropval_json (tool, name, buf, sizeof buf, &len) != MCPC_EC_0) {
+		errf (ucbr, "'%s' is not a number", name);
+		return false;
+	}
+	char* end = NULL;
+	unsigned long long v = strtoull (buf, &end, 10);
+	if (!end || *end) {
+		errf (ucbr, "'%s' is not a number: %s", name, buf);
+		return false;
+	}
+	*out = v;
+	return true;
+}
+
+
+static void
+send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	struct wintest_send_job j = { hwnd, 0, 0, 0, NULL, 2000, 0, false };
+	if (!get_json_u64 (tool, ucbr, "msg", &j.msg, 0)) return;
+	if (!j.msg) {
+		errf (ucbr, "'msg' is required");
+		return;
+	}
+	if (!get_json_u64 (tool, ucbr, "wparam", &j.wp, 0)) return;
+	if (!get_json_u64 (tool, ucbr, "lparam", &j.lp, 0)) return;
+	char text[1024] = { 0 };
+	if (!get_str (tool, ucbr, "text", text, sizeof text, false)) return;
+	j.text = text[0] ? text : NULL;
+	int timeout_ms = get_i32 (tool, ucbr, "timeout_ms", 2000);
+	if (timeout_ms == INT32_MIN) return;
+	j.timeout_ms = timeout_ms;
+	char detail[64];
+	snprintf (detail, sizeof detail, "msg=0x%llx", j.msg);
+	if (!run_validated (hwnd, ucbr, "send_message", op_send, &j, detail)) return;
+	textf (ucbr, "send_message 0x%llx: return=0x%llx (%lld)%s%s",
+		j.msg, j.ret, (long long) j.ret,
+		j.timed_out ? "; TIMED OUT (the target thread did not answer in time)" : "",
+		j.text ? "; lparam was a UTF-16 buffer of the text" : "");
+}
+
+
+struct wintest_utree_job {
+	HWND hwnd;
+	int depth;
+	size_t elems;
+	char* buf;
+	size_t cap;
+	size_t len;
+};
+
+
+static int
+wintest_utree_run (void* a)
+{
+	struct wintest_utree_job* j = (struct wintest_utree_job*) a;
+	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
+	return wintest_uia_tree (j->hwnd, j->depth, j->elems, j->buf, j->cap, &j->len);
+}
+
+
+static void
+uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	int depth = get_i32 (tool, ucbr, "max_depth", 6);
+	if (depth == INT32_MIN) return;
+	int elems = get_i32 (tool, ucbr, "max_elements", 256);
+	if (elems == INT32_MIN) return;
+	if (elems < 1) elems = 1;
+	if (elems > 1024) elems = 1024;
+	struct wintest_utree_job j = { hwnd, depth, (size_t) elems, NULL, 0, 0 };
+	j.buf = malloc (512 * 1024);
+	if (!j.buf) {
+		errf (ucbr, "out of memory");
+		return;
+	}
+	j.cap = 512 * 1024;
+	int rc = wintest_agent_run (wintest_utree_run, &j);
+	if (rc == -100) {
+		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
+		      (unsigned long long) (intptr_t) hwnd);
+	} else if (rc) {
+		errf (ucbr, "uia_tree failed");
+	} else {
+		textf (ucbr, "%s", j.buf);
+	}
+	free (j.buf);
+}
+
+
+struct wintest_uact_job {
+	HWND hwnd;
+	const char* pattern;
+	const char* name;
+	const char* value;
+	char* buf;
+	size_t cap;
+	size_t len;
+};
+
+
+static int
+op_uact (HWND h, void* p)
+{
+	struct wintest_uact_job* j = (struct wintest_uact_job*) p;
+	return wintest_uia_action (h, j->pattern, j->name, j->value, j->buf, j->cap, &j->len);
+}
+
+
+static void
+uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	HWND hwnd = get_hwnd (tool, ucbr);
+	if (!hwnd) return;
+	char pattern[64] = { 0 };
+	if (!get_str (tool, ucbr, "pattern", pattern, sizeof pattern, true)) return;
+	char name[512] = { 0 };
+	if (!get_str (tool, ucbr, "name", name, sizeof name, false)) return;
+	struct wintest_uact_job j = { hwnd, pattern, name[0] ? name : NULL, NULL, NULL, 0, 0 };
+	if (mcpc_tool_has_tpropval (tool, "value")) {
+		//NOTE: raw JSON text. A JSON string is unescaped (quotes stripped,
+		//NOTE: \" \\ \/ \b \f \n \r \t decoded, \uXXXX passed through) so
+		//NOTE: ValuePattern receives the string, not its JSON spelling;
+		//NOTE: a JSON number arrives as its digits and RangeValuePattern
+		//NOTE: parses it as a double.
+		j.value = malloc (1024);
+		if (!j.value) {
+			errf (ucbr, "out of memory");
+			return;
+		}
+		size_t len = 0;
+		if (mcpc_tool_get_tpropval_json (tool, "value", (char*) j.value, 1024, &len)
+		    != MCPC_EC_0) {
+			errf (ucbr, "'value' is not a readable JSON value");
+			free ((char*) j.value);
+			return;
+		}
+		char* raw = (char*) j.value;
+		if (raw[0] == '"') {
+			size_t o = 0;
+			for (size_t i = 1; raw[i] && raw[i] != '"'; i++) {
+				if (raw[i] == '\\' && raw[i + 1]) {
+					i++;
+					char c;
+					switch (raw[i]) {
+					case 'n': c = '\n'; break;
+					case 'r': c = '\r'; break;
+					case 't': c = '\t'; break;
+					case 'b': c = '\b'; break;
+					case 'f': c = '\f'; break;
+					default:  c = raw[i]; break;
+					}
+					if (o + 1 < 1024) raw[o++] = c;
+				} else if (o + 1 < 1024) {
+					raw[o++] = raw[i];
+				}
+			}
+			raw[o] = '\0';
+		}
+	}
+	j.buf = malloc (4096);
+	if (!j.buf) {
+		free ((char*) j.value);
+		errf (ucbr, "out of memory");
+		return;
+	}
+	j.cap = 4096;
+	char detail[128];
+	snprintf (detail, sizeof detail, "pattern=%s%s%s", pattern,
+		  j.name ? " name=" : "", j.name ? j.name : "");
+	run_validated (hwnd, ucbr, "uia_action", op_uact, &j, detail);
+	//NOTE: the explanatory line (what happened, the HRESULT) goes out even
+	//NOTE: when the action itself failed — run_validated already errored.
+	if (j.len) textf (ucbr, "%s", j.buf);
+	free (j.buf);
+	free ((char*) j.value);
+}
+
+
 struct wintest_kill_job { DWORD pid; };
 
 static int
@@ -1324,6 +1759,34 @@ static const struct wintest_tprop rec_start_props[] = {
 	       "Frame cap (default 120, max 500); at the cap events keep recording but frames stop."),
 };
 
+static const struct wintest_tprop point_props[] = {
+	HWND_PROP,
+	P_I ("x", "Scaled-space x of the image point (0 = left edge of the window's screenshot)."),
+	P_I ("y", "Scaled-space y of the image point (0 = top edge of the window's screenshot)."),
+};
+
+static const struct wintest_tprop send_props[] = {
+	HWND_PROP,
+	P_J ("msg", "Window message id in decimal (e.g. 12 = WM_SETTEXT, 273 = WM_SYSCOMMAND)."),
+	P_JO ("wparam", "wparam in decimal (default 0)."),
+	P_JO ("lparam", "lparam in decimal (default 0; ignored when text is given)."),
+	P_SO ("text", "UTF-8 text: lparam becomes a malloc'd UTF-16 buffer of that string for the send (WM_SETTEXT style)."),
+	P_IO ("timeout_ms", "Milliseconds to wait for the target thread (default 2000, max 30000)."),
+};
+
+static const struct wintest_tprop utree_props[] = {
+	HWND_PROP,
+	P_IO ("max_depth", "How deep to walk the tree (default 6, max 12)."),
+	P_IO ("max_elements", "Element budget (default 256, max 1024); truncation is reported."),
+};
+
+static const struct wintest_tprop uact_props[] = {
+	HWND_PROP,
+	P_S ("pattern", "invoke, toggle, set_value, select, expand, collapse or focus."),
+	P_SO ("name", "Act on the first descendant with this UI Automation Name instead of the window itself."),
+	P_JO ("value", "For set_value: the new value; a string for ValuePattern, a number for RangeValuePattern (sliders)."),
+};
+
 struct wintest_toolent {
 	const char* name;
 	const char* desc;
@@ -1396,6 +1859,45 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "Read the window title, its child controls' texts (WM_GETTEXT) and a UI Automation "
 	  "name/value peek.",
 	  get_text_call, hwnd_props),
+	T ("describe_window",
+	  "One text block about a window for debugging: identity (hwnd, pid, thread, class, "
+	  "title), GWL_STYLE/GWL_EXSTYLE, owner/parent, z-order index, frame/client geometry "
+	  "(scaled + real), state flags (visible, minimized, cloaked, zoomed), thread "
+	  "responsiveness and the thread's focus chain plus the capture window.",
+	  describe_window_call, hwnd_props),
+	T ("list_processes",
+	  "The distinct processes with windows on the agent desktop: pid, image base name, "
+	  "window count, [front] marker. Scope: processes that have a reported window; a "
+	  "process whose window is not up yet is not listed.",
+	  list_processes_call, none_props),
+	T ("hit_test",
+	  "Which window an image point lands on, through the same mapping a click uses: the "
+	  "child control under the point (hwnd, class, title, control id, client rect) or the "
+	  "top-level window itself. Debug value: which control actually took the click.",
+	  hit_test_call, point_props),
+	T ("get_pixel",
+	  "The colour at an image point of the window, read from a real capture: R, G, B and "
+	  "#RRGGBB, plus the bmp size and scale. Assert colours without decoding a PNG.",
+	  get_pixel_call, point_props),
+	T ("send_message",
+	  "Send a window message with SendMessageTimeout (SMTO_ABORTIFHUNG) and report the "
+	  "app's return value and whether the send timed out. Trust note: the message goes "
+	  "straight into the app and a wrong one can crash it — same level as kill. Optional "
+	  "text makes lparam a UTF-16 buffer of that string (WM_SETTEXT style).",
+	  send_message_call, send_props),
+	T ("uia_tree",
+	  "UI Automation tree under the window: per element, indent by depth, control type, "
+	  "Name, Value when present and supported patterns — a coordinate-free control map, "
+	  "including controls WM_GETTEXT cannot see. The pattern list says what uia_action "
+	  "can do to each element.",
+	  uia_tree_call, utree_props),
+	T ("uia_action",
+	  "Apply a UI Automation pattern action to the window's element, or to the first "
+	  "descendant with the given Name: invoke, toggle, set_value (ValuePattern, falling "
+	  "back to RangeValuePattern for numeric controls), select, expand, collapse, focus. "
+	  "Does to the app what a user's click or keypress would, without coordinates. Same "
+	  "trust note as send_message: a wrong action can upset the app.",
+	  uia_action_call, uact_props),
 	T ("autocapture_start",
 	  "Start an auto-capture recording: an initial frame is taken immediately, then frames "
 	  "arrive from the time trigger (every_ms) and/or action triggers (before/after every "
@@ -1446,7 +1948,9 @@ wintest_tools_register (struct mcpc_server* sv_)
 	mcpc_server_set_instructions (sv,
 		"wintest drives Windows applications on a private desktop away from the user's "
 		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
-		"giving its size, the window's real size and the scale factor.");
+		"giving its size, the window's real size and the scale factor. Inspect with "
+		"describe_window, hit_test, get_pixel, uia_tree and list_processes; drive "
+		"controls directly with send_message and uia_action.");
 
 	for (size_t i = 0; i < countof (wintest_tooltable); i++)
 		if (!add_tool (sv, &wintest_tooltable[i])) return -1;

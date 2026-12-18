@@ -313,6 +313,21 @@ wintest_child_at (HWND hwnd, POINT screen, POINT* client)
 	return child;
 }
 
+// Exported for the hit_test tool: the same mapping a click would go through,
+// so the report says where a click at this image point would actually land.
+HWND
+wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out)
+{
+	RECT frame;
+	if (!wintest_frame_rect (hwnd, &frame)) return NULL;
+	if (frame_out) *frame_out = frame;
+	POINT screen = { frame.left + wintest_real_coord (x), frame.top + wintest_real_coord (y) };
+	POINT client;
+	HWND r = wintest_child_at (hwnd, screen, &client);
+	if (client_out) *client_out = client;
+	return r;
+}
+
 //NOTE: where the wheel message lands; the agent desktop has no cursor of its
 //NOTE: own, so remember the last point the agent touched in this window.
 static POINT wintest_last_client = { 0, 0 };
