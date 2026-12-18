@@ -108,6 +108,7 @@ main (int argc, char** argv)
 		fprintf (stderr, "wintest: cannot start the agent desktop session\n");
 		return 1;
 	}
+	wintest_rec_init ();
 	//NOTE: lifecycle log: own pid and desktop, so logs and crash reports can
 	//NOTE: be tied to the session they belong to.
 	fprintf (stderr, "wintest: server pid=%lu on desktop '%ls'\n",
@@ -141,6 +142,9 @@ main (int argc, char** argv)
 	mcpc_server_close (sv);
 	fprintf (stderr, "wintest: server closed; cleaning the desktop\n");
 	wintest_desktop_cleanup ();
+	//NOTE: a running recording dies with the session; its frames are lost
+	//NOTE: (no one can receive them) — the README says to stop it first.
+	wintest_rec_free ();
 	fprintf (stderr, "wintest: desktop cleaned; exiting\n");
 	if (rc != MCPC_EC_0)
 		fprintf (stderr, "wintest: server error %d\n", (int) rc);

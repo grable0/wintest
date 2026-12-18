@@ -386,11 +386,12 @@ usage (void) __attribute__ ((noreturn));
 static void
 usage (void)
 {
-	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR]\n"
+	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR] [-d DESKTOP]\n"
 		"  -e, --exe PATH    wintest server binary (default ./wintest.exe)\n"
 		"  -s, --scale F     session scale factor (default 0.5)\n"
 		"  -a, --app PATH    app to launch (default charmap)\n"
-		"  -o, --out DIR     also write every capture frame to DIR/frameNN.png\n");
+		"  -o, --out DIR     also write every capture frame to DIR/frameNN.png\n"
+		"  -d, --desktop N   agent desktop name (default the server's own)\n");
 	exit (0);
 }
 
@@ -402,22 +403,27 @@ main (int argc, char** argv)
 	const char* scale = "0.5";
 	const char* app = "C:/Windows/System32/charmap.exe";
 	const char* outdir = NULL;
+	//NOTE: a desktop name for the server it spawns: another live server (e.g.
+	//NOTE: the one an MCP client holds) may already own the default desktop.
+	const char* desktop = NULL;
 
 	static struct option longopts[] = {
-		{ "exe",   required_argument, NULL, 'e' },
-		{ "scale", required_argument, NULL, 's' },
-		{ "app",   required_argument, NULL, 'a' },
-		{ "out",   required_argument, NULL, 'o' },
-		{ "help",  no_argument,       NULL, 'h' },
+		{ "exe",     required_argument, NULL, 'e' },
+		{ "scale",   required_argument, NULL, 's' },
+		{ "app",     required_argument, NULL, 'a' },
+		{ "out",     required_argument, NULL, 'o' },
+		{ "desktop", required_argument, NULL, 'd' },
+		{ "help",    no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
 	int c;
-	while ((c = getopt_long (argc, argv, "e:s:a:o:h", longopts, NULL)) != -1) {
+	while ((c = getopt_long (argc, argv, "e:s:a:o:d:h", longopts, NULL)) != -1) {
 		switch (c) {
 		case 'e': exe = optarg; break;
 		case 's': scale = optarg; break;
 		case 'a': app = optarg; break;
 		case 'o': outdir = optarg; break;
+		case 'd': desktop = optarg; break;
 		case 'h': usage ();
 		default:
 			fprintf (stderr, "smoke: bad option\n");
@@ -451,7 +457,9 @@ main (int argc, char** argv)
 
 	//NOTE: CreateProcessW wants UTF-16; build the command line narrow and
 	//NOTE: convert, as desktop.c does for the launched apps.
-	char* cmdline = xfmt ("\"%s\" --scale=%s", exe, scale);
+	char* cmdline = desktop
+		? xfmt ("\"%s\" --scale=%s --desktop=%s", exe, scale, desktop)
+		: xfmt ("\"%s\" --scale=%s", exe, scale);
 	wchar_t wcmd[1024];
 	if (!MultiByteToWideChar (CP_UTF8, 0, cmdline, -1, wcmd,
 				  (int) (sizeof wcmd / sizeof *wcmd)))

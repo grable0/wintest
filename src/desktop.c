@@ -95,6 +95,8 @@ wintest_agent_main (void* arg)
 		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
 			if (wintest_watch ())
 				break;
+			//NOTE: the recorder's time trigger rides this tick.
+			wintest_rec_tick ();
 			wintest_keep_focus ();
 			continue;
 		}

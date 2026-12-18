@@ -287,11 +287,21 @@ wintest_validated_run (void* a)
 
 
 // Run fn(hwnd) on the agent thread after hwnd validation; reports errors.
+// When a recording is running, an event plus configured before/after frames
+// wrap the job (detail: a human one-liner, or NULL).
 static bool
-run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, void*), void* arg)
+run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, void*), void* arg,
+	       const char* detail)
 {
 	struct wintest_validated_job j = { hwnd, fn, arg };
+	ULONGLONG seq = wintest_rec_event (what, detail, hwnd);
+	if (seq)
+		wintest_rec_shot (REC_ACTION, seq, true);
 	int rc = wintest_agent_run (wintest_validated_run, &j);
+	if (seq) {
+		wintest_rec_set_rc (seq, rc);
+		wintest_rec_shot (REC_ACTION, seq, false);
+	}
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) hwnd);
@@ -325,7 +335,9 @@ move_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_op o = { wintest_real_coord (x), wintest_real_coord (y) };
-	if (run_validated (hwnd, ucbr, "move_window", op_move, &o)) {
+	char detail[128];
+	snprintf (detail, sizeof detail, "x=%d y=%d", o.a, o.b);
+	if (run_validated (hwnd, ucbr, "move_window", op_move, &o, detail)) {
 		textf (ucbr, "moved to real %d,%d (scaled %d,%d)", o.a, o.b, x, y);
 	}
 }
@@ -344,7 +356,9 @@ resize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	struct wintest_op o = { wintest_real_coord (w), wintest_real_coord (h) };
-	if (run_validated (hwnd, ucbr, "resize_window", op_resize, &o)) {
+	char detail[128];
+	snprintf (detail, sizeof detail, "w=%d h=%d", o.a, o.b);
+	if (run_validated (hwnd, ucbr, "resize_window", op_resize, &o, detail)) {
 		textf (ucbr, "resized to real %dx%d (scaled %dx%d)", o.a, o.b, w, h);
 	}
 }
@@ -355,7 +369,7 @@ minimize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "minimize_window", op_minimize, NULL))
+	if (run_validated (hwnd, ucbr, "minimize_window", op_minimize, NULL, NULL))
 		textf (ucbr, "minimized");
 }
 
@@ -365,7 +379,7 @@ maximize_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "maximize_window", op_maximize, NULL))
+	if (run_validated (hwnd, ucbr, "maximize_window", op_maximize, NULL, NULL))
 		textf (ucbr, "maximized");
 }
 
@@ -375,7 +389,7 @@ restore_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "restore_window", op_restore, NULL))
+	if (run_validated (hwnd, ucbr, "restore_window", op_restore, NULL, NULL))
 		textf (ucbr, "restored");
 }
 
@@ -385,7 +399,7 @@ bring_to_front_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	if (run_validated (hwnd, ucbr, "bring_to_front", op_front, NULL))
+	if (run_validated (hwnd, ucbr, "bring_to_front", op_front, NULL, NULL))
 		textf (ucbr, "brought to front on the agent desktop");
 }
 
@@ -400,7 +414,9 @@ close_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (timeout_ms < 0) timeout_ms = 0;
 	if (timeout_ms > 30000) timeout_ms = 30000;
 	struct wintest_op o = { timeout_ms, 0 };
-	if (run_validated (hwnd, ucbr, "close_window", op_close, &o))
+	char detail[64];
+	snprintf (detail, sizeof detail, "timeout_ms=%d", timeout_ms);
+	if (run_validated (hwnd, ucbr, "close_window", op_close, &o, detail))
 		textf (ucbr, "closed");
 }
 
@@ -484,7 +500,20 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		}
 		j.cwd = cwd;
 	}
+	//NOTE: recorder hook: launch is a state-changing tool.
+	ULONGLONG seq = 0;
+	if (wintest_rec_active ()) {
+		char detail[512];
+		snprintf (detail, sizeof detail, "path=%.384s", path);
+		seq = wintest_rec_event ("launch", detail, NULL);
+		if (seq)
+			wintest_rec_shot (REC_ACTION, seq, true);
+	}
 	int rc = wintest_agent_run (wintest_launch_run, &j);
+	if (seq) {
+		wintest_rec_set_rc (seq, rc);
+		wintest_rec_shot (REC_ACTION, seq, false);
+	}
 	textf (ucbr, "%s", j.text);
 	for (size_t i = 0; i < j.args.n; i++) free (j.args.v[i]);
 	free (j.args.v);
@@ -628,10 +657,68 @@ wintest_input_run (void* a)
 }
 
 
+// One-line recorder detail for an input job.
+static void
+rec_input_detail (const struct wintest_input_job* j, char* buf, size_t cap)
+{
+	switch (j->kind) {
+		case MOVE:
+			snprintf (buf, cap, "x=%d y=%d", j->x, j->y);
+			break;
+		case CLICK:
+			//NOTE: an omitted 'button' arrives as "" (get_str's optional
+			//NOTE: default); the manifest should say what was clicked.
+			snprintf (buf, cap, "x=%d y=%d button=%s clicks=%d",
+				  j->x, j->y, j->button && *j->button ? j->button : "left",
+				  j->clicks);
+			break;
+		case DRAG:
+			snprintf (buf, cap, "x1=%d y1=%d x2=%d y2=%d button=%s duration_ms=%d",
+				  j->x, j->y, j->x2, j->y2,
+				  j->button && *j->button ? j->button : "left", j->duration_ms);
+			break;
+		case SCROLL:
+			snprintf (buf, cap, "delta=%d", j->delta);
+			break;
+		case TYPE:
+			//NOTE: capped excerpt: the manifest says what happened, not
+			//NOTE: a copy of the whole typed text.
+			snprintf (buf, cap, "text=%d chars: %.64s", (int) strlen (j->text), j->text);
+			break;
+		case KEYS: {
+			size_t off = (size_t) snprintf (buf, cap, "keys=[");
+			for (size_t i = 0; i < j->keys.n && off + 1 < cap; i++) {
+				int k = snprintf (buf + off, cap - off, "%s%s", i ? "," : "",
+						  j->keys.v[i]);
+				if (k < 0 || (size_t) k >= cap - off)
+					break;
+				off += (size_t) k;
+			}
+			snprintf (buf + off, cap - off, "]");
+			break;
+		}
+	}
+}
+
+
+// Run the input job on the agent thread; while a recording runs, an event
+// plus configured before/after frames wrap it.
 static bool
 run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 {
+	ULONGLONG seq = 0;
+	if (wintest_rec_active ()) {
+		char detail[512];
+		rec_input_detail (j, detail, sizeof detail);
+		seq = wintest_rec_event (what, detail, j->hwnd);
+		if (seq)
+			wintest_rec_shot (REC_ACTION, seq, true);
+	}
 	int rc = wintest_agent_run (wintest_input_run, j);
+	if (seq) {
+		wintest_rec_set_rc (seq, rc);
+		wintest_rec_shot (REC_ACTION, seq, false);
+	}
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) j->hwnd);
@@ -929,10 +1016,182 @@ kill_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	struct wintest_kill_job j = { (DWORD) pid };
-	if (wintest_agent_run (wintest_kill_run, &j))
+	//NOTE: recorder hook: kill ends the app; the after frame catches what is
+	//NOTE: left of the desktop (usually nothing).
+	ULONGLONG seq = 0;
+	if (wintest_rec_active ()) {
+		char detail[64];
+		snprintf (detail, sizeof detail, "pid=%d", (int) pid);
+		seq = wintest_rec_event ("kill", detail, NULL);
+		if (seq)
+			wintest_rec_shot (REC_ACTION, seq, true);
+	}
+	int krc = wintest_agent_run (wintest_kill_run, &j);
+	if (seq) {
+		wintest_rec_set_rc (seq, krc);
+		wintest_rec_shot (REC_ACTION, seq, false);
+	}
+	if (krc)
 		errf (ucbr, "kill failed: no such process or access denied");
 	else
 		textf (ucbr, "killed pid=%d", (int) pid);
+}
+
+
+//
+//	auto-capture
+//
+
+static void
+autocapture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int every_ms = get_i32 (tool, ucbr, "every_ms", 0);
+	int before = get_i32 (tool, ucbr, "before", 1);
+	int after = get_i32 (tool, ucbr, "after", 1);
+	int max_frames = get_i32 (tool, ucbr, "max_frames", WINTEST_REC_DEFAULT_FRAMES);
+	if (every_ms == INT32_MIN || before == INT32_MIN || after == INT32_MIN ||
+	    max_frames == INT32_MIN)
+		return;
+	if (every_ms < 0) every_ms = 0;
+	bool clamped = false;
+	if (every_ms && every_ms < WINTEST_REC_MIN_INTERVAL) {
+		//NOTE: the time trigger rides the agent thread's 200 ms idle tick.
+		every_ms = WINTEST_REC_MIN_INTERVAL;
+		clamped = true;
+	}
+	if (max_frames < 1) max_frames = 1;
+	if (max_frames > WINTEST_REC_MAX_FRAMES) max_frames = WINTEST_REC_MAX_FRAMES;
+	if (!every_ms && !before && !after) {
+		errf (ucbr, "configure at least one trigger: every_ms > 0, or before/after");
+		return;
+	}
+	if (wintest_rec_begin (every_ms, before != 0, after != 0, max_frames)) {
+		errf (ucbr, "autocapture is already running; stop it first");
+		return;
+	}
+	//NOTE: the initial capture, through the same grab path (front window,
+	//NOTE: dedup set fresh so it always lands).
+	wintest_rec_shot (REC_INIT, 0, true);
+	textf (ucbr, "autocapture started: every_ms=%d, before=%d, after=%d, max_frames=%d; "
+	       "initial frame captured%s",
+	       every_ms, before != 0, after != 0, max_frames,
+	       clamped ? " (every_ms clamped to the 200 ms tick)" : "");
+}
+
+
+// The trigger's manifest name: "action#2 before" for action frames, the rest
+// are single words.
+static const char*
+rec_trigger_desc (const struct wintest_rec_frame* f)
+{
+	static char tmp[64];
+	switch (f->trigger) {
+		case REC_INIT:	return "init";
+		case REC_TIME:	return "time";
+		case REC_STOP:	return "stop";
+		case REC_ACTION:
+			snprintf (tmp, sizeof tmp, "action#%llu %s",
+				  (unsigned long long) f->action_seq, f->before ? "before" : "after");
+			return tmp;
+	}
+	return "?";
+}
+
+
+static void
+autocapture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	(void) tool;
+	if (!wintest_rec_active ()) {
+		errf (ucbr, "autocapture is not running");
+		return;
+	}
+	//NOTE: the final screenshot: the front window at the moment of stopping,
+	//NOTE: through the same dedup path as every other frame.
+	wintest_rec_shot (REC_STOP, 0, false);
+	struct wintest_rec_result res;
+	if (wintest_rec_stop (&res)) {
+		errf (ucbr, "autocapture is not running");
+		return;
+	}
+
+	for (size_t i = 0; i < res.nframes; i++) {
+		const struct wintest_rec_frame* f = &res.frames[i];
+		textf (ucbr,
+			"frame %zu/%zu: t=+%llu ms, %s, hwnd=%llu title=\"%s\", real %dx%d, "
+			"image %dx%d, %zu bytes, scale %g%s",
+			i + 1, res.nframes, (unsigned long long) (f->t - res.t0),
+			rec_trigger_desc (f),
+			(unsigned long long) (intptr_t) f->hwnd, f->title,
+			f->real_w, f->real_h, f->img_w, f->img_h, f->len, f->scale,
+			f->scaled_down ? ", auto-halved" : "");
+		mcpc_ucbr_toolcall_add_image (ucbr, f->png, f->len, "image/png");
+	}
+
+	for (size_t i = 0; i < res.nevents; i++) {
+		const struct wintest_rec_event* e = &res.events[i];
+		char corr[128] = "-";
+		size_t off = 0;
+		bool any = false;
+		for (size_t k = 0; k < res.nframes; k++) {
+			const struct wintest_rec_frame* f = &res.frames[k];
+			if (f->trigger != REC_ACTION || f->action_seq != e->seq) continue;
+			int n = snprintf (corr + off, sizeof corr - off, "%s%zu(%s)",
+					  any ? " " : "", k + 1, f->before ? "before" : "after");
+			if (n < 0 || (size_t) n >= sizeof corr - off) break;
+			off += (size_t) n;
+			any = true;
+		}
+		if (e->detail[0])
+			textf (ucbr, "event %llu: t=+%llu ms, %s, hwnd=%llu, %s, rc=%d, frames %s",
+				(unsigned long long) e->seq, (unsigned long long) (e->t - res.t0),
+				e->tool,
+				e->hwnd ? (unsigned long long) (intptr_t) e->hwnd : 0ull, e->detail,
+				e->rc, corr);
+		else
+			textf (ucbr, "event %llu: t=+%llu ms, %s, hwnd=%llu, rc=%d, frames %s",
+				(unsigned long long) e->seq, (unsigned long long) (e->t - res.t0),
+				e->tool,
+				e->hwnd ? (unsigned long long) (intptr_t) e->hwnd : 0ull, e->rc, corr);
+	}
+
+	for (size_t i = 0; i < res.nnotes; i++) {
+		const struct wintest_rec_note* n = &res.notes[i];
+		const char* trig = n->trigger == REC_TIME ? "time"
+				 : n->trigger == REC_STOP ? "final" : "action";
+		if (n->trigger == REC_ACTION) {
+			char buf[128];
+			snprintf (buf, sizeof buf, "action#%llu %s",
+				  (unsigned long long) n->action_seq, n->before ? "before" : "after");
+			trig = buf;	//NOTE: static storage would alias across notes;
+			textf (ucbr, "t=+%llu ms, %s capture: no change since frame %zu "
+			       "(identical image)",
+			       (unsigned long long) (n->t - res.t0), buf, n->dup_of + 1);
+			continue;
+		}
+		textf (ucbr, "t=+%llu ms, %s capture: no change since frame %zu (identical image)",
+			(unsigned long long) (n->t - res.t0), trig, n->dup_of + 1);
+	}
+
+	textf (ucbr, "autocapture stopped: %zu frames (%zu duplicate captures suppressed), "
+	       "%zu events, %.1f MiB of images",
+	       res.nframes, res.duplicates, res.nevents, (double) res.total_bytes / (1024.0 * 1024.0));
+	if (res.capped)
+		textf (ucbr, "frame cap reached: later triggers recorded events only");
+	if (res.hard_capped)
+		textf (ucbr, "payload hard cap reached (%u MiB): frames stopped being added",
+			(unsigned) (WINTEST_REC_HARD_BYTES >> 20));
+	if (res.skipped)
+		textf (ucbr, "%zu capture(s) skipped (window gone mid-flight)", res.skipped);
+	//NOTE: a suppressed final capture means the current state IS the kept
+	//NOTE: frame; say so instead of delivering a duplicate image.
+	for (size_t i = 0; i < res.nnotes; i++)
+		if (res.notes[i].trigger == REC_STOP) {
+			textf (ucbr, "the final state equals frame %zu; no extra image delivered",
+			       res.notes[i].dup_of + 1);
+			break;
+		}
+	wintest_rec_result_free (&res);
 }
 
 
@@ -1055,6 +1314,16 @@ static const struct wintest_tprop wait_props[] = {
 	P_IO ("timeout_ms", "Milliseconds to poll (default 10000, max 120000)."),
 };
 
+static const struct wintest_tprop rec_start_props[] = {
+	P_IO ("every_ms",
+	       "Time trigger: one frame every this many ms, driven by the agent thread's 200 ms "
+	       "idle tick (values below 200 are clamped); 0 (default) disables it."),
+	P_IO ("before", "Capture before every state-changing tool call (default 1)."),
+	P_IO ("after", "Capture after every state-changing tool call (default 1)."),
+	P_IO ("max_frames",
+	       "Frame cap (default 120, max 500); at the cap events keep recording but frames stop."),
+};
+
 struct wintest_toolent {
 	const char* name;
 	const char* desc;
@@ -1122,6 +1391,20 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "Read the window title, its child controls' texts (WM_GETTEXT) and a UI Automation "
 	  "name/value peek.",
 	  get_text_call, hwnd_props),
+	T ("autocapture_start",
+	  "Start an auto-capture recording: an initial frame is taken immediately, then frames "
+	  "arrive from the time trigger (every_ms) and/or action triggers (before/after every "
+	  "state-changing tool call). The front window is the target, identical frames are "
+	  "suppressed (noted in the manifest), and autocapture_stop delivers every unique frame "
+	  "plus a manifest of what happened.",
+	  autocapture_start_call, rec_start_props),
+	T ("autocapture_stop",
+	  "Stop the auto-capture recording: takes one final screenshot of the front window "
+	  "(through the same duplicate check), then returns all kept frames as PNG images and a "
+	  "manifest: per frame (time, trigger, window, sizes, scale), per action event (tool, "
+	  "details, rc, correlated frames) and per suppressed duplicate (\"no change since "
+	  "frame N\").",
+	  autocapture_stop_call, none_props),
 	T ("shutdown",
 	  "Close every app launched on the agent desktop, destroy the desktop and stop the "
 	  "server.",

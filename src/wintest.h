@@ -234,6 +234,126 @@ extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, si
 
 
 //
+//	auto-capture recorder (rec.c)
+//
+//	An independent recording session: started with autocapture_start, frames
+//	arrive from a time trigger (the agent thread's 200 ms idle tick) and/or
+//	action triggers (before/after every state-changing tool call), target the
+//	front window of the scoped set, and every frame is deduplicated by a
+//	hash of its real pixels — only unique frames are kept, identical ones
+//	become "no change" notes. Frames live on the agent thread; the server
+//	thread reads them at stop under one critical section.
+//
+
+#ifndef WINTEST_REC_DEFAULT_FRAMES
+	#define WINTEST_REC_DEFAULT_FRAMES	120
+#endif
+
+#ifndef WINTEST_REC_MAX_FRAMES
+	#define WINTEST_REC_MAX_FRAMES		500
+#endif
+
+#ifndef WINTEST_REC_MIN_INTERVAL
+	#define WINTEST_REC_MIN_INTERVAL	200		// the tick is 200 ms
+#endif
+
+#ifndef WINTEST_REC_SOFT_BYTES
+	#define WINTEST_REC_SOFT_BYTES		(8u << 20)	// auto-halving starts here
+#endif
+
+#ifndef WINTEST_REC_HARD_BYTES
+	#define WINTEST_REC_HARD_BYTES		(16u << 20)	// stop adding frames here
+#endif
+
+enum wintest_rec_trigger {
+	REC_INIT,			// the initial frame of a started session
+	REC_TIME,			// time trigger tick
+	REC_ACTION,			// before/after a state-changing tool call
+	REC_STOP			// the final frame taken at stop
+};
+
+struct wintest_rec_frame {
+	uint8_t* png;			// owned; transfers to the caller at stop
+	size_t len;
+	ULONGLONG t;			// GetTickCount64 at capture
+	HWND hwnd;
+	char title[512];		//NOTE: as wide as a window title, no truncation
+	int real_w;
+	int real_h;
+	int img_w;			// delivered image size (real pixels after scaling)
+	int img_h;
+	double scale;
+	bool scaled_down;
+	enum wintest_rec_trigger trigger;
+	ULONGLONG action_seq;		// 0 for INIT/TIME/STOP
+	bool before;			// ACTION only
+};
+
+struct wintest_rec_event {
+	ULONGLONG seq;
+	ULONGLONG t;
+	char tool[32];
+	char detail[512];
+	HWND hwnd;
+	int rc;			// filled after the job ran (-1 = n/a)
+};
+
+struct wintest_rec_note {		// a suppressed duplicate capture
+	ULONGLONG t;
+	enum wintest_rec_trigger trigger;
+	ULONGLONG action_seq;
+	bool before;
+	size_t dup_of;		// index of the identical kept frame
+};
+
+struct wintest_rec_result {		// ownership transfers to the caller at stop
+	struct wintest_rec_frame* frames;
+	size_t nframes;
+	struct wintest_rec_event* events;
+	size_t nevents;
+	struct wintest_rec_note* notes;
+	size_t nnotes;
+	size_t total_bytes;
+	double final_scale;
+	bool capped;		// the frame cap was reached
+	bool hard_capped;		// the hard byte cap stopped adding frames
+	size_t skipped;		// captures that failed (window gone mid-flight)
+	size_t duplicates;		// suppressed duplicate captures
+	ULONGLONG t0;
+};
+
+// CS + teardown; call once at startup and once on the exit path.
+extern void wintest_rec_init (void);
+extern void wintest_rec_free (void);
+
+// True while a recording session is running.
+extern bool wintest_rec_active (void);
+
+// Start a recording: every_ms (0 = off), cap_before/cap_after for action
+// triggers, max_frames. 0 success, -1 already recording, negative on OOM.
+extern int wintest_rec_begin (int every_ms, bool cap_before, bool cap_after, int max_frames);
+
+// Server side: post an agent-thread job that captures the front window (for
+// INIT seq 0, action frames tagged with seq/before, and the final STOP shot).
+extern void wintest_rec_shot (enum wintest_rec_trigger trig, ULONGLONG seq, bool before);
+
+// Agent thread idle tick: the time trigger. No-op when not recording.
+extern void wintest_rec_tick (void);
+
+// Server side: append an event, return its seq (0 when not recording).
+extern ULONGLONG wintest_rec_event (const char* tool, const char* detail, HWND hwnd);
+
+// Server side: fill in an event's job rc.
+extern void wintest_rec_set_rc (ULONGLONG seq, int rc);
+
+// Server side: deactivate, hand array ownership to out (caller frees via
+// wintest_rec_result_free). 0 success, -1 not recording.
+extern int wintest_rec_stop (struct wintest_rec_result* out);
+
+extern void wintest_rec_result_free (struct wintest_rec_result* r);
+
+
+//
 //	text extraction (text.c)
 //
 

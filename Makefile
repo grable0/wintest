@@ -36,7 +36,7 @@ BIN := wintest
 endif
 
 SRC := src/main.c src/desktop.c src/winops.c src/input.c src/scale.c \
-	src/capture.c src/text.c src/tools.c
+	src/capture.c src/text.c src/rec.c src/tools.c
 
 #NOTE: the mcpc translation units we link statically — the full set minus the
 #NOTE: networking ones (net/http/httpd), excluded by MCPC_NO_NET anyway.
@@ -81,8 +81,9 @@ tst/%-test: obj/tst/%.o $(TEST_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 	./$@
 
+#NOTE: its own desktop name: an MCP client's live server may hold 'wintest'.
 smoke: $(SMOKE_BIN) $(BIN)
-	./$(SMOKE_BIN) -e ./$(BIN)
+	./$(SMOKE_BIN) -e ./$(BIN) -d smoke$$RANDOM
 
 $(SMOKE_BIN): $(SMOKE_SRC)
 	@mkdir -p smoke

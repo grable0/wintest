@@ -112,6 +112,8 @@ The agent works entirely in **screenshot-pixel space**:
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
 | `get_text` | `hwnd*` |
+| `autocapture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
+| `autocapture_stop` | — (final screenshot + all frames + manifest) |
 | `shutdown` | — |
 
 Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
@@ -119,6 +121,38 @@ Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
 `backspace`/`bs`, `delete`/`del`, `insert`/`ins`, `home`, `end`,
 `pgup`/`pageup`, `pgdn`/`pagedown`, `up`, `down`, `left`, `right`, `f1`..`f24`,
 or a single letter/digit (sent as `WM_CHAR`, immune to keyboard layout).
+
+## Auto-capture
+
+Unlike the fixed `capture` slideshow, `autocapture_start` begins an independent
+recording session and `autocapture_stop` ends it with everything at once:
+
+- **Initial capture** at start, then frames until stopped, from:
+  - a **time trigger** — one frame every `every_ms` (driven by the agent
+    thread's 200 ms idle tick; values below 200 are clamped, 0 disables); and/or
+  - **action triggers** — frames **before and/or after** every state-changing
+    tool call (input tools, window ops, `launch`, `kill`; read-only tools like
+    `list_windows` never trigger).
+- **Target**: the **front window** — whichever app window is frontmost of the
+  scoped set at each trigger, so message boxes and dialogs are followed as
+  they appear (each frame records its own hwnd and title).
+- **Final screenshot at stop**: the front window at the moment of stopping goes
+  through the same path as every other frame.
+- **Duplicate suppression**: every capture is hashed (64-bit FNV-1a over its
+  real, pre-scale pixels). An identical image is **not** kept — the manifest
+  notes instead when it happened and which frame it matches ("no change since
+  frame N"), so only unique frames are delivered.
+- **Payload policy**: the scale auto-halves (floor 0.125) past 8 MiB, frames
+  stop at the `max_frames` cap (events keep recording) or a 16 MiB hard cap;
+  the manifest says which happened.
+- **Manifest** at stop, alongside the PNG image blocks: per frame
+  (`frame 3/24: t=+1234 ms, action#2 after, hwnd=… title="Character Map", real
+  491x437, image 246x219, 19636 bytes, scale 0.5`), per action event
+  (`event 2: t=+1200 ms, mouse_click, hwnd=…, x=100 y=200 …, rc=0, frames
+  3(before) 4(after)`), per suppressed duplicate, and a totals line.
+- **Lifecycle caveat**: a running recording dies with the session — its frames
+  are lost when the app exits or the server stops. Call `autocapture_stop`
+  before the app exits.
 
 ## Build
 
@@ -208,7 +242,7 @@ ending (stdin EOF, `shutdown`, or the app-exit stop hook).
   thread, desktop lifecycle, launch, enumeration), `winops.c` (window ops),
   `input.c` (message-based input synthesis), `scale.c` (coordinate scaling),
   `capture.c` (PrintWindow capture + PNG), `text.c` (text extraction),
-  `tools.c` (the MCP tool layer).
+  `rec.c` (the auto-capture recorder), `tools.c` (the MCP tool layer).
 - `mcpc/` — vendored MCP protocol library.
 - `smoke/` — the end-to-end smoke driver.
 - `tst/` — unit tests.
