@@ -250,6 +250,7 @@ struct wintest_tree_ctx {
 	size_t max_elems;
 	size_t walked;
 	int max_depth;
+	bool bounds;			// append each element's screen rect
 	bool depth_cut;			// children skipped at the depth limit
 	bool elem_cut;			// the element cap stopped the walk
 };
@@ -282,6 +283,16 @@ wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx*
 	if (value) {
 		c->n = wintest_append (c->out, c->cap, c->n, " value=\"%s\"", value);
 		free (value);
+	}
+	if (c->bounds) {
+		//NOTE: the element's live screen rect (real pixels): a slider
+		//NOTE: thumb or a combo arrow becomes an aimable target.
+		RECT rc;
+		if (SUCCEEDED (IUIAutomationElement_get_CurrentBoundingRectangle (el, &rc)))
+			c->n = wintest_append (c->out, c->cap, c->n, " rect=%ld,%ld %ldx%ld",
+					       (long) rc.left, (long) rc.top,
+					       (long) (rc.right - rc.left),
+					       (long) (rc.bottom - rc.top));
 	}
 
 	char pats[512] = { 0 };
@@ -327,8 +338,8 @@ wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx*
 
 
 int
-wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, char* out, size_t cap,
-		  size_t* len_out)
+wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, bool bounds, char* out,
+		  size_t cap, size_t* len_out)
 {
 	if (!out || cap < 2) return -1;
 	if (max_depth < 1) max_depth = 1;
@@ -350,7 +361,7 @@ wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, char* out, size_t 
 	}
 
 	struct wintest_tree_ctx c = { wintest_uia, out, cap, n, max_elems, 0, max_depth,
-				      false, false };
+				      bounds, false, false };
 	wintest_tree_walk (el, 0, &c);
 	n = c.n;
 	if (c.elem_cut)

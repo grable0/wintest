@@ -414,10 +414,12 @@ extern int wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out);
 
 // UI Automation tree under hwnd: per element, indent by depth, control type,
 // Name, Value when present and the supported patterns (the ones this build
-// knows how to name). max_depth caps the recursion, max_elems the elements
-// walked; both are reported when they truncate. 0 success, negative failure.
-extern int wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, char* out, size_t cap,
-			     size_t* len_out);
+// knows how to name). With bounds, each element's current screen bounding
+// rect too (real pixels), for aiming at sub-control parts like a slider
+// thumb. max_depth caps the recursion, max_elems the elements walked; both
+// are reported when they truncate. 0 success, negative failure.
+extern int wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, bool bounds,
+			     char* out, size_t cap, size_t* len_out);
 
 // Apply one UI Automation pattern action to hwnd's element (or the first
 // descendant with UIA Name == name, when name is given): invoke, toggle,

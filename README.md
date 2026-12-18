@@ -138,7 +138,7 @@ The agent works entirely in **screenshot-pixel space**:
 | `hit_test` | `hwnd*`, `x*`, `y*` (image point; which control a click there would hit) |
 | `get_pixel` | `hwnd*`, `x*`, `y*` (image point; R/G/B/#RRGGBB from a real capture) |
 | `send_message` | `hwnd*`, `msg*` (decimal), `wparam`, `lparam`, `text` (UTF-8 → UTF-16 lparam buffer), `timeout_ms` (default 2000, max 30000) |
-| `uia_tree` | `hwnd*`, `max_depth` (default 6, max 12), `max_elements` (default 256, max 1024) |
+| `uia_tree` | `hwnd*`, `max_depth` (default 6, max 12), `max_elements` (default 256, max 1024), `bounds` (1: each element's screen rect) |
 | `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus), `name` (target a descendant by UIA Name), `value` (for set_value) |
 | `autocapture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
 | `autocapture_stop` | — (final screenshot + all frames + manifest) |
@@ -176,7 +176,10 @@ for driving without coordinates:
 - **`uia_tree`** — the UI Automation tree under a window: per element,
   control type, Name, Value and supported patterns, a coordinate-free control
   map that also sees controls `WM_GETTEXT` cannot. The pattern list says what
-  `uia_action` can do to each element.
+  `uia_action` can do to each element. With `bounds: 1`, every element also
+  gets its live screen rect — a slider thumb, a combo's arrow, a scrollbar
+  button become aimable targets for clicks and drags (`hit_test` reports the
+  whole control; the rect reports the part).
 - **`send_message`** — `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG | SMTO_BLOCK`)
   straight into the app, reporting the app's return value and whether the send
   timed out; `text` makes lparam a UTF-16 buffer of a string (WM_SETTEXT

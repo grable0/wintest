@@ -1298,6 +1298,7 @@ struct wintest_utree_job {
 	HWND hwnd;
 	int depth;
 	size_t elems;
+	bool bounds;
 	char* buf;
 	size_t cap;
 	size_t len;
@@ -1308,8 +1309,14 @@ static int
 wintest_utree_run (void* a)
 {
 	struct wintest_utree_job* j = (struct wintest_utree_job*) a;
-	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
-	return wintest_uia_tree (j->hwnd, j->depth, j->elems, j->buf, j->cap, &j->len);
+	//NOTE: a child control counts too (hit_test reports child hwnds): the
+	//NOTE: tree of a child is that control's subtree.
+	HWND root = GetAncestor (j->hwnd, GA_ROOT);
+	if (!IsWindow (j->hwnd) || !IsWindow (root) ||
+	    (!wintest_window_on_desktop (root) && !wintest_window_on_desktop (j->hwnd)))
+		return -100;
+	return wintest_uia_tree (j->hwnd, j->depth, j->elems, j->bounds, j->buf, j->cap,
+				 &j->len);
 }
 
 
@@ -1324,7 +1331,9 @@ uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (elems == INT32_MIN) return;
 	if (elems < 1) elems = 1;
 	if (elems > 1024) elems = 1024;
-	struct wintest_utree_job j = { hwnd, depth, (size_t) elems, NULL, 0, 0 };
+	int bounds = get_i32 (tool, ucbr, "bounds", 0);
+	if (bounds == INT32_MIN) return;
+	struct wintest_utree_job j = { hwnd, depth, (size_t) elems, bounds != 0, NULL, 0, 0 };
 	j.buf = malloc (512 * 1024);
 	if (!j.buf) {
 		errf (ucbr, "out of memory");
@@ -1778,6 +1787,7 @@ static const struct wintest_tprop utree_props[] = {
 	HWND_PROP,
 	P_IO ("max_depth", "How deep to walk the tree (default 6, max 12)."),
 	P_IO ("max_elements", "Element budget (default 256, max 1024); truncation is reported."),
+	P_IO ("bounds", "Append each element's current screen bounding rect (real pixels) — for aiming at sub-control parts like a slider thumb (default 0, off)."),
 };
 
 static const struct wintest_tprop uact_props[] = {
@@ -1889,7 +1899,8 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "UI Automation tree under the window: per element, indent by depth, control type, "
 	  "Name, Value when present and supported patterns — a coordinate-free control map, "
 	  "including controls WM_GETTEXT cannot see. The pattern list says what uia_action "
-	  "can do to each element.",
+	  "can do to each element; bounds=1 adds each element's screen rect, for aiming "
+	  "clicks at sub-control parts like a slider thumb.",
 	  uia_tree_call, utree_props),
 	T ("uia_action",
 	  "Apply a UI Automation pattern action to the window's element, or to the first "
