@@ -99,6 +99,15 @@ static int
 wintest_post (HWND target, UINT msg, WPARAM w, LPARAM l, const char* what)
 {
 	if (!PostMessage (target, msg, w, l)) {
+		//NOTE: input can destroy its own target: Enter on a dialog's default
+		//NOTE: button, a click on Close. The messages already delivered had
+		//NOTE: their effect, so a vanished target is success, not failure —
+		//NOTE: reporting failure would make callers retry and double-fire.
+		//NOTE: The job validated the window before its first post; only a
+		//NOTE: vanishing race reaches here with nothing delivered, and for
+		//NOTE: that sliver a false "delivered" beats a false "failed".
+		if (!IsWindow (target))
+			return 0;
 		fprintf (stderr, "wintest: PostMessage(%s, 0x%04x) failed (err %lu)\n",
 			 what, msg, (unsigned long) GetLastError ());
 		return -1;
@@ -132,9 +141,55 @@ wintest_image_to_screen (HWND hwnd, int x, int y, POINT* out)
 
 
 // The window keyboard messages should go to: the focused control in the
-// target's thread when there is one, else the first editable-looking child,
-// else the window itself. On a desktop where nothing was ever activated no
-// control may hold focus, hence the editable-child fallback.
+// target's thread when there is one, else the child the agent last operated
+// on in this window, else the first editable-looking child, else the window
+// itself. On a desktop where nothing was ever activated no control may hold
+// focus; the agent's own clicks then say which control it meant.
+struct wintest_focusent {
+	HWND top;
+	HWND child;
+};
+
+#define WINTEST_FOCUS_SLOTS 16
+static struct wintest_focusent wintest_focus_table[WINTEST_FOCUS_SLOTS];
+static size_t wintest_focus_n;
+
+static void
+wintest_note_interaction (HWND top, HWND child)
+{
+	//NOTE: only children of the operated window are meaningful key targets.
+	if (!child || child == top || !IsWindow (child)) return;
+	for (size_t i = 0; i < wintest_focus_n; i++) {
+		if (wintest_focus_table[i].top == top) {
+			wintest_focus_table[i].child = child;
+			return;
+		}
+	}
+	if (wintest_focus_n < WINTEST_FOCUS_SLOTS) {
+		wintest_focus_table[wintest_focus_n].top = top;
+		wintest_focus_table[wintest_focus_n].child = child;
+		wintest_focus_n++;
+	}
+}
+
+static HWND
+wintest_focus_lookup (HWND top)
+{
+	for (size_t i = 0; i < wintest_focus_n; i++)
+		if (wintest_focus_table[i].top == top)
+			return wintest_focus_table[i].child;
+	return NULL;
+}
+
+static bool
+wintest_is_descendant (HWND child, HWND top)
+{
+	HWND p;
+	while ((p = GetParent (child)) != NULL)
+		if (p == top) return true;
+	return false;
+}
+
 static BOOL CALLBACK
 wintest_find_edit_cb (HWND h, LPARAM arg)
 {
@@ -161,6 +216,12 @@ wintest_key_target (HWND hwnd)
 	if (tid && GetGUIThreadInfo (tid, &gi)
 	    && gi.hwndFocus && gi.hwndFocus != hwnd && IsWindow (gi.hwndFocus))
 		return gi.hwndFocus;
+
+	//NOTE: no focused child reported: the child the agent last operated on,
+	//NOTE: if it is still a descendant of this window (handles get reused).
+	HWND last = wintest_focus_lookup (hwnd);
+	if (last && IsWindow (last) && wintest_is_descendant (last, hwnd))
+		return last;
 
 	HWND edit = NULL;
 	EnumChildWindows (hwnd, wintest_find_edit_cb, (LPARAM) &edit);
@@ -291,6 +352,9 @@ wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks)
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
 	wintest_note_point (hwnd, client);
+	//NOTE: a click says which control the agent meant: remember it so the
+	//NOTE: keys that follow go there even when the app reports no focus.
+	wintest_note_interaction (hwnd, t);
 	LPARAM lp = MAKELPARAM (client.x, client.y);
 
 	for (int i = 0; i < clicks; i++) {
@@ -332,8 +396,12 @@ wintest_drag_act (void* arg)
 		return rc;
 	Sleep (30);
 
-	// Interpolated moves so apps see a real drag path; each move lands on
-	// whatever child covers that point, as a captured real drag would.
+	//NOTE: capture semantics: once pressed, the gesture belongs to the child
+	//NOTE: that took the press, exactly like SetCapture in a real drag. Every
+	//NOTE: move and the release go to that child, in its client space, even
+	//NOTE: when the path passes over other children or leaves the window: a
+	//NOTE: control that grabbed the thumb then always sees the release, at
+	//NOTE: the release point.
 	int steps = a->duration_ms / 16;
 	if (steps < 4) steps = 4;
 	if (steps > 64) steps = 64;
@@ -341,21 +409,20 @@ wintest_drag_act (void* arg)
 		POINT screen;
 		screen.x = a->from_screen.x + (a->to_screen.x - a->from_screen.x) * i / steps;
 		screen.y = a->from_screen.y + (a->to_screen.y - a->from_screen.y) * i / steps;
-		POINT client;
-		HWND t = wintest_child_at (a->hwnd, screen, &client);
-		rc = wintest_post (t, WM_MOUSEMOVE, a->m->mk,
-				   MAKELPARAM (client.x, client.y), "WM_MOUSEMOVE");
+		ScreenToClient (src, &screen);
+		rc = wintest_post (src, WM_MOUSEMOVE, a->m->mk,
+				   MAKELPARAM (screen.x, screen.y), "WM_MOUSEMOVE");
 		Sleep (16);
 	}
 	if (rc) return rc;
 	Sleep (30);
 
-	POINT end_client;
-	HWND dst = wintest_child_at (a->hwnd, a->to_screen, &end_client);
-	LPARAM elp = MAKELPARAM (end_client.x, end_client.y);
-	rc = wintest_post (dst, a->m->up_msg, 0, elp, "mouse up");
+	POINT end = a->to_screen;
+	ScreenToClient (src, &end);
+	rc = wintest_post (src, a->m->up_msg, 0,
+			   MAKELPARAM (end.x, end.y), "mouse up");
 	if (a->m->mk == MK_RBUTTON && !rc)
-		rc = wintest_post (dst, WM_CONTEXTMENU, 0,
+		rc = wintest_post (src, WM_CONTEXTMENU, 0,
 				   MAKELPARAM (a->to_screen.x, a->to_screen.y),
 				   "WM_CONTEXTMENU");
 	return rc;
@@ -374,8 +441,11 @@ wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2, const char* butto
 	if (!wintest_image_to_screen (hwnd, x2, y2, &a.to_screen)) return -1;
 
 	POINT from_client;
-	wintest_child_at (hwnd, a.from_screen, &from_client);
+	HWND src = wintest_child_at (hwnd, a.from_screen, &from_client);
 	wintest_note_point (hwnd, from_client);
+	//NOTE: the press point's child is what the agent grabbed: remember it for
+	//NOTE: the keys that may follow (see wintest_note_interaction).
+	wintest_note_interaction (hwnd, src);
 	return wintest_drag_act (&a);
 }
 

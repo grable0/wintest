@@ -14,25 +14,32 @@ keyboard and screen are never touched.
   that thread through a single-slot job queue; tool callbacks on the server
   thread post one job and block for the result.
 - `launch` starts the app with `STARTUPINFO.lpDesktop` set to that desktop, so
-  its windows exist only there — invisible to the user. A name already owned by
-  a process in another security context (elevated vs normal) cannot be opened
-  (`ERROR_ACCESS_DENIED`); `--desktop=` picks another one.
-- **The session and its apps live and die together.** While an app launched by
-  this server is running, the session is valid; the agent thread watches the
-  launched process handles while idle, and when one exits or crashes the
+  its windows exist only there — invisible to the user. The default desktop
+  name is unique per server process (`wintest-<pid>`): two servers must never
+  share one desktop — they would fight over its foreground and could destroy
+  each other's windows. `--desktop=NAME` reuses that name on purpose (test
+  drivers rely on it); a name already owned by a process in another security
+  context (elevated vs normal) cannot be opened (`ERROR_ACCESS_DENIED`).
+- **The session ends with its last app.** While apps launched by this server
+  are running, the session is valid; the agent thread watches the launched
+  process handles while idle, and when the last one exits or crashes the
   desktop is cleaned up and the server stops — so an agent never drives a
-  session whose app is gone. The reverse holds too: every launched child is
+  session whose apps are all gone. One app exiting on its own does not tear
+  down its siblings: a multi-app session survives a single exit, and the exit
+  is logged with its code. The reverse holds too: every launched child is
   assigned to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if
-  this server dies (crash, kill, EOF) the kernel kills its apps with it.
-  Consequence for clients: after an app exits, the next MCP call sees the
-  server gone; call `launch` again to start a new session.
+  this server dies (crash, kill, EOF) the kernel kills its apps with it —
+  including any that looked healthy a moment ago. Consequence for clients:
+  after the last app exits, the next MCP call sees the server gone; call
+  `launch` again to start a new session.
 - **The window set is the apps', and something is always active.**
   `list_windows` (and the window list `launch` returns) is scoped to the
   processes this server launched plus any windows they own — message boxes,
   owned dialogs, even windows another process hosts through the owner chain;
   anything else on the agent desktop is disregarded. When more than one window
   is shown they are all returned, unless a tool call names a specific `hwnd`.
-  The frontmost window — the desktop's active one — is marked `[front]`.
+  The topmost window in z-order is marked `[front]` — a z-order marker, not
+  an activation state; input does not need a window to be `[front]`.
   Activation is real, not simulated: a desktop foregrounds a window the moment
   its app shows it (the app receives `WM_ACTIVATE`/`WM_SETFOCUS` on its own),
   and wintest keeps the invariant by tracking the front and forcing activation
@@ -57,7 +64,14 @@ keyboard and screen are never touched.
   hijack the user's screen, which wintest must never do. Consequence: apps
   that read raw input (DirectInput, `GetAsyncKeyState`, games) or system-wide
   hotkeys are not driven; standard controls (edits, combos, buttons, lists,
-  dialogs) work.
+  dialogs) work. Keyboard messages go to the app's focused control when it
+  reports one; on a desktop where nothing was ever activated it reports none,
+  and the keys then go to the control the agent last clicked or dragged in
+  that window — so *click a control, then press keys* works as it does on a
+  visible desktop. A drag belongs to the child that took the press for its
+  whole path (capture semantics, like `SetCapture`): every move and the
+  release land on that child, even when the path crosses other controls or
+  leaves the window.
 - **Text extraction** reads the window title, child-control texts
   (`EnumChildWindows` + `WM_GETTEXT`) and a UI Automation name/value peek.
 - `shutdown` closes every launched app (WM_CLOSE, then terminate survivors),
@@ -107,7 +121,7 @@ The agent works entirely in **screenshot-pixel space**:
 | `minimize_window` | `hwnd*` |
 | `maximize_window` | `hwnd*` |
 | `restore_window` | `hwnd*` |
-| `bring_to_front` | `hwnd*` (best effort: z-order to the top plus an attach-based `SetForegroundWindow`) |
+| `bring_to_front` | `hwnd*` (switches the desktop's active window; a z-order reorder may not commit) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
@@ -139,9 +153,11 @@ recording session and `autocapture_stop` ends it with everything at once:
 - **Final screenshot at stop**: the front window at the moment of stopping goes
   through the same path as every other frame.
 - **Duplicate suppression**: every capture is hashed (64-bit FNV-1a over its
-  real, pre-scale pixels). An identical image is **not** kept — the manifest
-  notes instead when it happened and which frame it matches ("no change since
-  frame N"), so only unique frames are delivered.
+  real, pre-scale pixels). An identical image **of the same window** is **not**
+  kept — the manifest notes instead when it happened and which frame it matches
+  ("no change since frame N"), so only unique frames are delivered. Identical
+  pixels in a *different* window (two instances of one app, a dialog beside its
+  parent) are kept: they are a different fact, not "no change".
 - **Payload policy**: the scale auto-halves (floor 0.125) past 8 MiB, frames
   stop at the `max_frames` cap (events keep recording) or a 16 MiB hard cap;
   the manifest says which happened.
@@ -151,8 +167,8 @@ recording session and `autocapture_stop` ends it with everything at once:
   (`event 2: t=+1200 ms, mouse_click, hwnd=…, x=100 y=200 …, rc=0, frames
   3(before) 4(after)`), per suppressed duplicate, and a totals line.
 - **Lifecycle caveat**: a running recording dies with the session — its frames
-  are lost when the app exits or the server stops. Call `autocapture_stop`
-  before the app exits.
+  are lost when the last launched app exits or the server stops. Call
+  `autocapture_stop` before that.
 
 ## Build
 
@@ -188,14 +204,16 @@ The server speaks MCP over stdio; point an MCP client at it, e.g.
 }
 ```
 
-One wintest process owns one agent desktop (named `wintest` by default,
-`--desktop=NAME` to change); run one server per desktop you want isolated.
-A desktop name already owned by a process in another security context cannot
-be opened, so two servers at different integrity levels need different names.
+One wintest process owns one agent desktop, named `wintest-<pid>` by default
+(`--desktop=NAME` to reuse a name on purpose); run one server per desktop you
+want isolated. A desktop name already owned by a process in another security
+context cannot be opened, so two servers at different integrity levels need
+different names.
 
 The server logs its lifecycle to stderr: the pid and desktop at startup, the
-front window it is keeping active, the app-exit watch firing, and the loop
-ending (stdin EOF, `shutdown`, or the app-exit stop hook).
+front window it is keeping active, every launched app exiting or crashing
+(with its exit code), and the loop ending (stdin EOF, `shutdown`, or the
+last-app-exit stop hook).
 
 ## Testing
 
@@ -217,11 +235,18 @@ ending (stdin EOF, `shutdown`, or the app-exit stop hook).
   system dialogs.
 - The agent desktop's foreground/focus state cannot be read back from the
   agent thread, so activation is enforced on front changes rather than
-  continuously verified, and `bring_to_front` stays best effort.
-- Launching a binary written moments ago can transiently fail with
-  `CreateProcess error 2` on machines with aggressive real-time scanning (seen
-  on this development machine); the error names the command line, and a retry
-  usually succeeds.
+  continuously verified. `bring_to_front` switches which window the desktop
+  keeps active; a z-order reorder from outside the owning thread does not
+  commit on a private desktop (`BringWindowToTop` and `SetWindowPos(HWND_TOP)`
+  both return success yet the order is unchanged), so nothing in the product
+  depends on that reorder — input is addressed by hwnd, capture is
+  `PrintWindow`.
+- Launching can intermittently fail with `CreateProcess error 2` for certain
+  (exe, server-process) combinations while other exes launch in the same
+  minute, and a bare `CreateProcessW` probe launches the same exes fine —
+  environmental on this development machine, not the product's launch path
+  (which `make test` and `make smoke` cover). Retry, or launch the exe from
+  another location.
 - Some apps misbehave on a non-input desktop. Store stubs (the modern
   `notepad.exe`) never show a window there; `C:/Windows/System32/charmap.exe`
   is a reliable target but starts slowly — give it a generous `wait_ms`.

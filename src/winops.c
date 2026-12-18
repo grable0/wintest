@@ -74,6 +74,13 @@ wintest_window_bring_to_front (HWND hwnd)
 	//NOTE: per-desktop), but it cannot be read back from this thread, so this
 	//NOTE: is best-effort: reorder to the top of the agent desktop's z-order
 	//NOTE: and try the foreground attach anyway.
+	//NOTE: verified 2026-12-17 (probe17): on the private desktop the z-order
+	//NOTE: reorder does not commit when the caller is not the window's owning
+	//NOTE: thread - BringWindowToTop and SetWindowPos(HWND_TOP) both return
+	//NOTE: success and the z-order chain is unchanged - so in practice this
+	//NOTE: only switches which window the desktop keeps active. Nothing in
+	//NOTE: the product may depend on the reorder: input is addressed by hwnd
+	//NOTE: and capture is PrintWindow, both independent of z-order.
 	DWORD tid = wintest_attach_foreground (hwnd);
 	BringWindowToTop (hwnd);
 	wintest_detach (tid);

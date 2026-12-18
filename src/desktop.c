@@ -54,22 +54,39 @@ wintest_pump (void)
 }
 
 
-// Watch the launched apps: the session must never outlive them. Returns true
-// when one exited or crashed, after tearing the session down. Runs on the
-// agent thread, which is attached to the desktop, so the cleanup enumeration
-// below is safe here.
+// Watch the launched apps: the session ends when the last one exits or
+// crashes — a single exit must not tear down its siblings, so a multi-app
+// session survives one app going away. Returns true when the session was
+// torn down. Runs on the agent thread, which is attached to the desktop.
 static bool
 wintest_watch (void)
 {
-	for (size_t i = 0; i < wintest_nprocs; i++) {
-		if (WaitForSingleObject (wintest_phnd[i], 0) != WAIT_OBJECT_0)
+	for (size_t i = 0; i < wintest_nprocs;) {
+		if (WaitForSingleObject (wintest_phnd[i], 0) != WAIT_OBJECT_0) {
+			i++;
 			continue;
-		fprintf (stderr, "wintest: launched app pid=%lu exited or crashed; closing the session\n",
-			 (unsigned long) wintest_procs[i]);
-		wintest_desktop_cleanup ();
-		if (wintest_session_exit)
-			wintest_session_exit ();
-		return true;
+		}
+		//NOTE: the exit code separates a normal exit (0, e.g. WM_DESTROY ->
+		//NOTE: PostQuitMessage) from a crash (0xC0000005 & friends) without
+		//NOTE: needing a WER entry, which this box may not write.
+		DWORD code = 0;
+		GetExitCodeProcess (wintest_phnd[i], &code);
+		fprintf (stderr, "wintest: launched app pid=%lu exited or crashed "
+			 "(exit code 0x%08lx)\n",
+			 (unsigned long) wintest_procs[i], (unsigned long) code);
+		CloseHandle (wintest_phnd[i]);
+		//NOTE: drop it from the tracked set and keep watching the rest.
+		for (size_t j = i; j + 1 < wintest_nprocs; j++) {
+			wintest_procs[j] = wintest_procs[j + 1];
+			wintest_phnd[j] = wintest_phnd[j + 1];
+		}
+		wintest_nprocs--;
+		if (wintest_nprocs == 0) {
+			wintest_desktop_cleanup ();
+			if (wintest_session_exit)
+				wintest_session_exit ();
+			return true;
+		}
 	}
 	return false;
 }
@@ -576,6 +593,22 @@ wintest_launch_job (void* arg)
 		Sleep (100);
 		wintest_pump ();
 	} while (GetTickCount64 () < deadline);
+
+	//NOTE: one last look before calling it a timeout: the window can land
+	//NOTE: while the loop sleeps or pumps other jobs, and reporting a timeout
+	//NOTE: for a window that is already up is the launch wait's one false alarm.
+	if (!exited) {
+		HWND late = wintest_find_pid_window (pi.dwProcessId);
+		if (late) {
+			if (wintest_nprocs < WINTEST_MAX_PROCS) {
+				wintest_procs[wintest_nprocs] = pi.dwProcessId;
+				wintest_phnd[wintest_nprocs] = pi.hProcess;
+				wintest_nprocs++;
+			} else
+				CloseHandle (pi.hProcess);
+			return 0;
+		}
+	}
 
 	//NOTE: no window yet is not necessarily a failure — the process may be a
 	//NOTE: slow launcher; the caller reports the pid either way, and a slow

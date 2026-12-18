@@ -27,9 +27,10 @@ usage (FILE* f)
 	       "                  FACTOR of real pixels, e.g. 0.5 turns a 2560x1440\n"
 	       "                  window into a 1280x720 image; input coordinates\n"
 	       "                  are in that same space. Default 1.0.\n"
-	       "  --desktop=NAME  the private desktop to run on. Default 'wintest'.\n"
-	       "                  A name already owned by another security context\n"
-	       "                  cannot be opened, so a second server picks another.\n"
+	       "  --desktop=NAME  the private desktop to run on. Default 'wintest-<pid>',\n"
+	       "                  unique per server process: two servers must never share\n"
+	       "                  a desktop — they would fight over its foreground and\n"
+	       "                  tear down each other's windows on cleanup.\n"
 	       "  -h, --help      this message\n",
 	       f);
 }
@@ -64,6 +65,7 @@ main (int argc, char** argv)
 		{ NULL, 0, NULL, 0 },
 	};
 	int c;
+	bool desktop_given = false;
 	while ((c = getopt_long (argc, argv, "-s:d:h", longopts, NULL)) != -1) {
 		switch (c) {
 			case 'd': {
@@ -75,6 +77,7 @@ main (int argc, char** argv)
 				MultiByteToWideChar (CP_UTF8, 0, optarg, -1, desktop_buf,
 					     (int) (sizeof desktop_buf / sizeof *desktop_buf));
 				wintest_desktop_name = desktop_buf;
+				desktop_given = true;
 				break;
 			}
 			case 's': {
@@ -95,6 +98,19 @@ main (int argc, char** argv)
 				usage (stderr);
 				return 2;
 		}
+	}
+
+	//NOTE: the default desktop is unique per server process: two servers on one
+	//NOTE: desktop would fight over its foreground and tear down each other's
+	//NOTE: windows on cleanup, so concurrent sessions must never share one.
+	//NOTE: An explicit --desktop=NAME still reuses that name on purpose (test
+	//NOTE: drivers rely on it); only the implicit default is made unique.
+	if (!desktop_given) {
+		static wchar_t default_desktop[32];
+		_snwprintf (default_desktop, sizeof default_desktop / sizeof *default_desktop - 1,
+			   L"wintest-%lu", (unsigned long) GetCurrentProcessId ());
+		default_desktop[sizeof default_desktop / sizeof *default_desktop - 1] = 0;
+		wintest_desktop_name = default_desktop;
 	}
 
 	//NOTE: MCP stdio is byte-exact JSON; no CRLF mapping, no 0x1a truncation.

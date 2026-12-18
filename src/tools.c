@@ -1342,8 +1342,9 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	T ("list_windows",
 	  "List the top-level windows of the launched apps on the agent desktop "
 	  "(hwnd, pid, title, class, rect). Message boxes and other windows the "
-	  "apps own are included; anything else is disregarded. The frontmost "
-	  "window — the desktop's active one — is marked [front].",
+	  "apps own are included; anything else is disregarded. The topmost "
+	  "window in z-order is marked [front]; that is a z-order marker, not "
+	  "an activation state, and input does not need a window to be [front].",
 	  list_windows_call, none_props),
 	T ("screenshot",
 	  "Capture the window as a PNG image (PrintWindow, works off-screen).",
@@ -1367,7 +1368,9 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  mouse_scroll_call, scroll_props),
 	T ("type_text", "Type a UTF-8 string into the window as keystrokes.", type_text_call, type_props),
 	T ("press_keys",
-	  "Press a key chord in order and release in reverse. Key names: ctrl, alt, shift, "
+	  "Press a key chord in order and release in reverse. Keys go to the focused "
+	  "control, or to the control last clicked on this window when the app "
+	  "reports no focus. Key names: ctrl, alt, shift, "
 	  "win, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, "
 	  "up, down, left, right, f1..f24, or single letters/digits.",
 	  press_keys_call, keys_props),
@@ -1377,8 +1380,10 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	T ("minimize_window", "Minimize the window.", minimize_window_call, hwnd_props),
 	T ("maximize_window", "Maximize the window.", maximize_window_call, hwnd_props),
 	T ("restore_window", "Restore the window from minimized/maximized.", restore_window_call, hwnd_props),
-	T ("bring_to_front", "Bring the window to the top of the agent desktop (best effort: a "
-	  "private desktop has no system foreground window).",
+	T ("bring_to_front", "Make the window the agent desktop's foreground (active) window "
+	  "and try to raise its z-order to the top. The raise may not commit on a "
+	  "private desktop; input and capture never depend on it, so treat this as "
+	  "switching which window the desktop keeps active.",
 	  bring_to_front_call, hwnd_props),
 	T ("close_window",
 	  "Ask the window to close (WM_CLOSE); terminates its process if it lingers.",

@@ -176,6 +176,10 @@ rec_grab (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 	}
 	for (size_t i = 0; i < rec.nhashes; i++) {
 		if (rec.hashes[i] != hash) continue;
+		//NOTE: dedup is per window: identical pixels in a different window
+		//NOTE: (two instances of one app, a dialog beside its parent) are a
+		//NOTE: different fact and must be kept, not suppressed as "no change".
+		if (rec.frames[i].hwnd != hwnd) continue;
 		struct wintest_rec_note note = { t, trig, seq, before, i };
 		if (!rec_grow ((void**) &rec.notes, &rec.ncap, rec.nnotes + 1, sizeof *rec.notes))
 			break;
