@@ -251,6 +251,23 @@ wintest_z_index (HWND hwnd)
 }
 
 
+// Does the window's UI thread answer a message?
+//
+//NOTE: UI Automation asks the app for its tree over COM, and an app that has
+//stopped pumping never answers: the call blocks for as long as the caller is
+//willing to wait, which is forever (measured 2026-12-23 — describe_window with
+//texts=1 on a window whose thread had stopped pumping never returned). Every
+//UIA entry point asks this first, so a hung app is refused instead of waited on.
+bool
+wintest_thread_answers (HWND hwnd)
+{
+	if (!hwnd || !IsWindow (hwnd)) return false;
+	DWORD_PTR res = 0;
+	return SendMessageTimeoutW (hwnd, WM_NULL, 0, 0,
+				    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res) != 0;
+}
+
+
 int
 wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 {

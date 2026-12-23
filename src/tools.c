@@ -61,6 +61,21 @@ agent_failure_text (char* text, size_t cap, int rc)
 }
 
 
+// -102 is wintest_agent_run's "the job outlived its deadline": the agent thread
+// was wedged inside a Win32 call into an app that stopped answering, and a
+// replacement took the queue over. True when rc was that, having said so.
+static bool
+wedge_failure (mcpc_ucbr_t* ucbr, const char* what, int rc)
+{
+	if (rc != -102) return false;
+	errf (ucbr, "%s did not finish in %u ms: the app it asked is not answering, so "
+		    "the call was abandoned and a replacement agent thread took over "
+		    "(whatever it had already done still stands)",
+	      what, (unsigned) WINTEST_JOB_DEADLINE_MS);
+	return true;
+}
+
+
 // One window line with dual geometry: the scaled-space rect the agent works
 // in, and the real-pixel rect, plus the session scale. The exe base name of
 // the owning process comes along ("" unreadable prints as (unknown)).
@@ -116,6 +131,17 @@ get_hwnd (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return NULL;
 	}
 	return (HWND) (intptr_t) v;
+}
+
+
+// Every tool that names a window comes through here, so this is where the idle
+// clock of that app starts again: an app the agent is working with is not
+// forgotten, and one it never touches is (see wintest_reap_idle).
+static HWND
+touch_hwnd (HWND hwnd)
+{
+	if (hwnd) wintest_touch_window (hwnd);
+	return hwnd;
 }
 
 
@@ -313,15 +339,35 @@ wintest_validated_run (void* a)
 // Run fn(hwnd) on the agent thread after hwnd validation; reports errors.
 // When a recording is running, an event plus configured before/after frames
 // wrap the job (detail: a human one-liner, or NULL).
-static bool
+//
+//NOTE: arg_size is the size of the caller's own block, copied for the same
+//NOTE: reason wintest_agent_run copies the job block: an op abandoned at the
+//NOTE: deadline may write into it after this call is over, and the frame it
+//NOTE: would write into then belongs to the next call.
+//
+//NOTE: returns 1 when the op ran and succeeded, 0 when it failed, and -1 when
+//NOTE: the call was abandoned at the deadline — then nothing the caller owns
+//NOTE: may be freed: the wedged job still points at it all.
+static int
 run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, void*), void* arg,
-	       const char* detail)
+	       size_t arg_size, const char* detail)
 {
+	void* home = arg;
+	void* copy = NULL;
+	if (home && arg_size) {
+		copy = malloc (arg_size);
+		if (!copy) {
+			errf (ucbr, "out of memory");
+			return 0;
+		}
+		memcpy (copy, home, arg_size);
+		arg = copy;
+	}
 	struct wintest_validated_job j = { hwnd, fn, arg };
 	ULONGLONG seq = wintest_rec_event (what, detail, hwnd);
 	if (seq)
 		wintest_rec_shot (REC_ACTION, seq, true);
-	int rc = wintest_agent_run (wintest_validated_run, &j);
+	int rc = wintest_agent_run (wintest_validated_run, &j, sizeof j);
 	if (seq) {
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
@@ -329,13 +375,32 @@ run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, 
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) hwnd);
-		return false;
+		free (copy);
+		return 0;
+	}
+	if (rc == -101) {
+		//NOTE: the app's UI thread stopped pumping. UI Automation would wait
+		//NOTE for an answer that is not coming, so it is refused; describe_window
+		//NOTE reports the thread state, and kill ends the app.
+		errf (ucbr, "%s: the app's UI thread is not answering, so UI Automation "
+			      "was refused rather than waited on (describe_window reports "
+			      "the thread state; kill ends the app)", what);
+		free (copy);
+		return 0;
+	}
+	if (rc == -102) {
+		//NOTE: abandoned at the deadline: the copy stays with the wedged job.
+		wedge_failure (ucbr, what, rc);
+		return -1;
 	}
 	if (rc) {
 		errf (ucbr, "%s failed (status %d)", what, rc);
-		return false;
+		free (copy);
+		return 0;
 	}
-	return true;
+	if (copy && home) memcpy (home, copy, arg_size);
+	free (copy);
+	return 1;
 }
 
 
@@ -347,13 +412,15 @@ static int op_minimize (HWND h, void* p)	{ (void) p; return wintest_window_minim
 static int op_maximize (HWND h, void* p)	{ (void) p; return wintest_window_maximize (h); }
 static int op_restore (HWND h, void* p)	{ (void) p; return wintest_window_restore (h); }
 static int op_front (HWND h, void* p)	{ (void) p; return wintest_window_bring_to_front (h); }
-static int op_close (HWND h, void* p)	{ struct wintest_op* o = p; return wintest_window_close (h, o->a); }
+//NOTE: the close is the agent's own doing, so the app's exit is not news — but
+//NOTE a crash on the way out is, and that is wintest_watch's call to make.
+static int op_close (HWND h, void* p)	{ struct wintest_op* o = p; wintest_expect_window (h); return wintest_window_close (h, o->a); }
 
 
 static void
 set_window_rect_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	bool has_x = mcpc_tool_has_tpropval (tool, "x");
 	bool has_y = mcpc_tool_has_tpropval (tool, "y");
@@ -391,7 +458,7 @@ set_window_rect_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		struct wintest_op o = { wintest_real_coord (x), wintest_real_coord (y) };
 		char detail[128];
 		snprintf (detail, sizeof detail, "x=%d y=%d", o.a, o.b);
-		if (!run_validated (hwnd, ucbr, "set_window_rect", op_move, &o, detail))
+		if (run_validated (hwnd, ucbr, "set_window_rect", op_move, &o, sizeof o, detail) <= 0)
 			return;
 		textf (ucbr, "moved to real %d,%d (scaled %d,%d)", o.a, o.b, x, y);
 	}
@@ -399,7 +466,7 @@ set_window_rect_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		struct wintest_op o = { wintest_real_coord (w), wintest_real_coord (h) };
 		char detail[128];
 		snprintf (detail, sizeof detail, "w=%d h=%d", o.a, o.b);
-		if (!run_validated (hwnd, ucbr, "set_window_rect", op_resize, &o, detail))
+		if (run_validated (hwnd, ucbr, "set_window_rect", op_resize, &o, sizeof o, detail) <= 0)
 			return;
 		textf (ucbr, "resized to real %dx%d (scaled %dx%d)", o.a, o.b, w, h);
 	}
@@ -409,7 +476,7 @@ set_window_rect_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 window_state_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	char action[32] = { 0 };
 	if (!get_str (tool, ucbr, "action", action, sizeof action, true)) return;
@@ -432,7 +499,7 @@ window_state_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		      action);
 		return;
 	}
-	if (run_validated (hwnd, ucbr, "window_state", op, NULL, action))
+	if (run_validated (hwnd, ucbr, "window_state", op, NULL, 0, action) == 1)
 		textf (ucbr, "%s", done);
 }
 
@@ -440,7 +507,7 @@ window_state_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 close_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int timeout_ms = get_i32 (tool, ucbr, "timeout_ms", 3000);
 	if (timeout_ms == INT32_MIN) return;
@@ -449,7 +516,7 @@ close_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	struct wintest_op o = { timeout_ms, 0 };
 	char detail[64];
 	snprintf (detail, sizeof detail, "timeout_ms=%d", timeout_ms);
-	if (run_validated (hwnd, ucbr, "close_window", op_close, &o, detail))
+	if (run_validated (hwnd, ucbr, "close_window", op_close, &o, sizeof o, detail) == 1)
 		textf (ucbr, "closed");
 }
 
@@ -584,10 +651,15 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		if (seq)
 			wintest_rec_shot (REC_ACTION, seq, true);
 	}
-	int rc = wintest_agent_run (wintest_launch_run, &j);
+	int rc = wintest_agent_run (wintest_launch_run, &j, sizeof j);
 	if (seq) {
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
+	}
+	if (wedge_failure (ucbr, "launch", rc)) {
+		//NOTE: abandoned at the deadline: the wedged job still points at the
+		//NOTE: argument strings, so they are leaked with it.
+		return;
 	}
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
@@ -630,7 +702,8 @@ list_windows_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	(void) tool;
 	struct wintest_list_job j = { { 0 } };
-	int rc = wintest_agent_run (wintest_list_run, &j);
+	int rc = wintest_agent_run (wintest_list_run, &j, sizeof j);
+	if (wedge_failure (ucbr, "list_windows", rc)) return;
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 }
@@ -673,6 +746,8 @@ wait_for_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			return;
 		}
 		j.pid = (DWORD) pid;
+		//NOTE: naming the pid is activity on that app: its idle clock starts again.
+		wintest_touch_pid (j.pid);
 	}
 	char title[512] = { 0 };
 	char cls[256] = { 0 };
@@ -689,7 +764,8 @@ wait_for_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "give at least one of pid, title_contains, class");
 		return;
 	}
-	int rc = wintest_agent_run (wintest_wait_run, &j);
+	int rc = wintest_agent_run (wintest_wait_run, &j, sizeof j);
+	if (wedge_failure (ucbr, "wait_for_window", rc)) return;
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(no match)");
@@ -804,11 +880,12 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		if (seq)
 			wintest_rec_shot (REC_ACTION, seq, true);
 	}
-	int rc = wintest_agent_run (wintest_input_run, j);
+	int rc = wintest_agent_run (wintest_input_run, j, sizeof *j);
 	if (seq) {
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
+	if (wedge_failure (ucbr, what, rc)) return false;
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) j->hwnd);
@@ -834,7 +911,7 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 static void
 mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
@@ -847,7 +924,7 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
@@ -865,7 +942,7 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int x1 = get_i32 (tool, ucbr, "x1", 0);
 	int y1 = get_i32 (tool, ucbr, "y1", 0);
@@ -885,7 +962,7 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int delta = get_i32 (tool, ucbr, "delta", 0);
 	if (delta == INT32_MIN) return;
@@ -902,7 +979,7 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	//NOTE: 64 KiB of typed text per call is far beyond any realistic input.
 	static char buf[65536];
@@ -915,7 +992,7 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 static void
 press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL, KEYS };
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
@@ -963,7 +1040,9 @@ wintest_shot_run (void* a)
 			if (target > now) Sleep ((DWORD) (target - now));
 		}
 		struct wintest_bmp bmp = { 0 };
-		if (wintest_capture_window (j->hwnd, &bmp)) return -1;
+		int crc = wintest_capture_window (j->hwnd, &bmp);
+		if (crc == -2) return -103;	//NOTE: the app stopped answering
+		if (crc) return -1;
 		if (!j->real_w) {
 			j->real_w = (int) bmp.w;
 			j->real_h = (int) bmp.h;
@@ -992,7 +1071,7 @@ wintest_shot_run (void* a)
 static void
 shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int fps_default)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int fps = fps_default ? fps_default : get_i32 (tool, ucbr, "fps", 5);
 	int frames = frames_default ? frames_default : get_i32 (tool, ucbr, "frames", 5);
@@ -1011,7 +1090,21 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 		errf (ucbr, "out of memory");
 		return;
 	}
-	int rc = wintest_agent_run (wintest_shot_run, &j);
+	int rc = wintest_agent_run (wintest_shot_run, &j, sizeof j);
+	if (rc == -103) {
+		//NOTE: not "too large, or gone": the window is fine, its thread is not.
+		errf (ucbr, "screenshot: the window's thread did not answer within %d ms, "
+			    "so the capture was abandoned (describe_window reports the "
+			    "thread state; kill ends the app)",
+		      (int) WINTEST_CAPTURE_DEADLINE_MS);
+		return;
+	}
+	if (rc == -102) {
+		//NOTE: abandoned at the deadline: the wedged capture still writes into
+		//NOTE: j.pngs, so the frame buffers are leaked with it.
+		wedge_failure (ucbr, "screenshot", rc);
+		return;
+	}
 	if (rc == -100) {
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
 		      (unsigned long long) (intptr_t) hwnd);
@@ -1076,7 +1169,7 @@ wintest_desc_run (void* a)
 static void
 describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int texts = get_i32 (tool, ucbr, "texts", 0);
 	if (texts == INT32_MIN) return;
@@ -1087,7 +1180,13 @@ describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	j.cap = 256 * 1024;
-	int rc = wintest_agent_run (wintest_desc_run, &j);
+	int rc = wintest_agent_run (wintest_desc_run, &j, sizeof j);
+	if (rc == -102) {
+		//NOTE: abandoned at the deadline: the wedged job still points at j.buf,
+		//NOTE: so it is leaked with the call rather than freed under it.
+		wedge_failure (ucbr, "describe_window", rc);
+		return;
+	}
 	if (rc == -100)
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
 		      (unsigned long long) (intptr_t) hwnd);
@@ -1165,13 +1264,13 @@ wintest_hit_run (void* a)
 static void
 hit_test_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_hit_job j = { hwnd, x, y, { 0 } };
-	int rc = wintest_agent_run (wintest_hit_run, &j);
+	int rc = wintest_agent_run (wintest_hit_run, &j, sizeof j);
 	if (rc == -100) {
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
 		      (unsigned long long) (intptr_t) hwnd);
@@ -1197,7 +1296,16 @@ wintest_pixel_run (void* a)
 	struct wintest_pixel_job* j = (struct wintest_pixel_job*) a;
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
 	struct wintest_bmp bmp = { 0 };
-	if (wintest_capture_window (j->hwnd, &bmp)) {
+	int crc = wintest_capture_window (j->hwnd, &bmp);
+	if (crc == -2) {
+		//NOTE: not "too large, or gone": the window is fine, its thread is not.
+		snprintf (j->text, sizeof j->text,
+			  "the window's thread did not answer within %d ms, so the capture "
+			  "was abandoned (describe_window reports the thread state; kill ends "
+			  "the app)", WINTEST_CAPTURE_DEADLINE_MS);
+		return -103;
+	}
+	if (crc) {
 		snprintf (j->text, sizeof j->text,
 			  "capture failed (window too large, or gone?)");
 		return -1;
@@ -1224,13 +1332,13 @@ wintest_pixel_run (void* a)
 static void
 get_pixel_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_pixel_job j = { hwnd, x, y, { 0 } };
-	int rc = wintest_agent_run (wintest_pixel_run, &j);
+	int rc = wintest_agent_run (wintest_pixel_run, &j, sizeof j);
 	if (rc == -100) {
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
 		      (unsigned long long) (intptr_t) hwnd);
@@ -1291,7 +1399,7 @@ get_json_u64 (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, ULON
 static void
 send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	struct wintest_send_job j = { hwnd, 0, 0, 0, NULL, 2000, 0, false };
 	if (!get_json_u64 (tool, ucbr, "msg", &j.msg, 0)) return;
@@ -1309,7 +1417,7 @@ send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	j.timeout_ms = timeout_ms;
 	char detail[64];
 	snprintf (detail, sizeof detail, "msg=0x%llx", j.msg);
-	if (!run_validated (hwnd, ucbr, "send_message", op_send, &j, detail)) return;
+	if (run_validated (hwnd, ucbr, "send_message", op_send, &j, sizeof j, detail) <= 0) return;
 	textf (ucbr, "send_message 0x%llx: return=0x%llx (%lld)%s%s",
 		j.msg, j.ret, (long long) j.ret,
 		j.timed_out ? "; TIMED OUT (the target thread did not answer in time)" : "",
@@ -1346,7 +1454,7 @@ wintest_utree_run (void* a)
 static void
 uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	int depth = get_i32 (tool, ucbr, "max_depth", 6);
 	if (depth == INT32_MIN) return;
@@ -1363,10 +1471,20 @@ uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	j.cap = 512 * 1024;
-	int rc = wintest_agent_run (wintest_utree_run, &j);
+	int rc = wintest_agent_run (wintest_utree_run, &j, sizeof j);
+	if (rc == -102) {
+		//NOTE: abandoned at the deadline: the wedged walk still writes into
+		//NOTE: j.buf, so it is leaked with the call rather than freed under it.
+		wedge_failure (ucbr, "uia_tree", rc);
+		return;
+	}
 	if (rc == -100) {
 		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
 		      (unsigned long long) (intptr_t) hwnd);
+	} else if (rc == -101) {
+		errf (ucbr, "uia_tree: the app's UI thread is not answering, so the tree "
+			    "was refused rather than waited on (describe_window reports the "
+			    "thread state; kill ends the app)");
 	} else if (rc) {
 		errf (ucbr, "uia_tree failed");
 	} else {
@@ -1398,7 +1516,7 @@ op_uact (HWND h, void* p)
 static void
 uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
-	HWND hwnd = get_hwnd (tool, ucbr);
+	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	char pattern[64] = { 0 };
 	if (!get_str (tool, ucbr, "pattern", pattern, sizeof pattern, true)) return;
@@ -1456,9 +1574,12 @@ uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	char detail[128];
 	snprintf (detail, sizeof detail, "pattern=%s%s%s", pattern,
 		  j.name ? " name=" : "", j.name ? j.name : "");
-	run_validated (hwnd, ucbr, "uia_action", op_uact, &j, detail);
+	int vrc = run_validated (hwnd, ucbr, "uia_action", op_uact, &j, sizeof j, detail);
 	//NOTE: the explanatory line (what happened, the HRESULT) goes out even
 	//NOTE: when the action itself failed — run_validated already errored.
+	//NOTE: an abandoned action owns j.buf and j.value still: the wedged job
+	//NOTE: points at both, so they are leaked with it rather than freed.
+	if (vrc == -1) return;
 	if (j.len) textf (ucbr, "%s", j.buf);
 	free (j.buf);
 	free ((char*) j.value);
@@ -1493,11 +1614,14 @@ kill_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		if (seq)
 			wintest_rec_shot (REC_ACTION, seq, true);
 	}
-	int krc = wintest_agent_run (wintest_kill_run, &j);
+	int krc = wintest_agent_run (wintest_kill_run, &j, sizeof j);
 	if (seq) {
 		wintest_rec_set_rc (seq, krc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
+	//NOTE: the agent asked for this one to end, so its exit is not news; a crash
+	//NOTE on the way out still is (wintest_watch decides).
+	if (!krc) wintest_expect_pid ((DWORD) pid);
 	if (krc)
 		errf (ucbr, "kill failed: no such process or access denied");
 	else
@@ -1536,6 +1660,9 @@ capture_start_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "capture is already running; stop it first");
 		return;
 	}
+	//NOTE: a recording is activity on the session even though it names no window:
+	//NOTE: no app is to be closed for idleness while one is running.
+	wintest_touch_all ();
 	//NOTE: the initial capture, through the same grab path (front window,
 	//NOTE: dedup set fresh so it always lands).
 	wintest_rec_shot (REC_INIT, 0, true);
@@ -2000,6 +2127,42 @@ static const struct wintest_toolent wintest_tooltable[] = {
 };
 
 
+//NOTE: the amalgamated mcpc/mcpc/tool.h does not declare this one (the source
+//NOTE tree's tool.h does, and the symbol is in the library). The dispatcher
+//NOTE needs the tool's name to find its handler again, and mcpc_tool_t is an
+//NOTE opaque anydata with no other public name.
+mcpc_errcode_t mcpc_tool_getref_name (const mcpc_tool_t* tool, const char8_t** ret,
+				      size_t* ret_len);
+
+
+// Every tool goes through here. What it is for: an app can end while the agent
+// is away — a crash, an exit of its own, a close for idleness — and MCP has no
+// server-initiated message a client is obliged to read, so the news waits and
+// goes out at the top of the next response instead. Nothing is queued most of
+// the time, and then this costs one check.
+static void
+wintest_tool_dispatch (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	char notes[1024];
+	wintest_take_notes (notes, sizeof notes);
+	if (notes[0]) textf (ucbr, "%s", notes);
+	const char8_t* tname = NULL;
+	size_t tnlen = 0;
+	char name[64] = { 0 };
+	if (mcpc_tool_getref_name (tool, &tname, &tnlen) == MCPC_EC_0 && tname &&
+	    tnlen < sizeof name) {
+		memcpy (name, tname, tnlen);
+		name[tnlen] = '\0';
+	}
+	for (size_t i = 0; i < countof (wintest_tooltable); i++) {
+		if (strcmp (wintest_tooltable[i].name, name)) continue;
+		wintest_tooltable[i].cb (tool, ucbr);
+		return;
+	}
+	errf (ucbr, "internal: no handler for tool \"%s\"", name);
+}
+
+
 static bool
 add_tool (mcpc_server_t* sv, const struct wintest_toolent* e)
 {
@@ -2013,7 +2176,7 @@ add_tool (mcpc_server_t* sv, const struct wintest_toolent* e)
 		mcpc_toolprop_set_required (p, e->props[i].required);
 		mcpc_tool_add_toolprop (t, p);
 	}
-	mcpc_tool_set_call_cb (t, e->cb);
+	mcpc_tool_set_call_cb (t, wintest_tool_dispatch);
 	return mcpc_server_add_tool (sv, t) == MCPC_EC_0;
 }
 
@@ -2031,7 +2194,11 @@ wintest_tools_register (struct mcpc_server* sv_)
 		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
 		"giving its size, the window's real size and the scale factor. Inspect with "
 		"list_windows, describe_window, hit_test, get_pixel and uia_tree; drive "
-		"controls directly with send_message and uia_action.");
+		"controls directly with send_message and uia_action. "
+		"An app the agent has not touched for 5 minutes is closed by wintest (and "
+		"terminated if it does not go away); whatever happened to the apps since the last "
+		"call — a crash, an exit of its own, an idle close — is reported in a leading "
+		"'note:' line of the next response.");
 
 	for (size_t i = 0; i < countof (wintest_tooltable); i++)
 		if (!add_tool (sv, &wintest_tooltable[i])) return -1;

@@ -121,6 +121,39 @@ keyboard and screen are never touched.
   keyboard layout.
 - **Text extraction** reads the window title, child-control texts
   (`EnumChildWindows` + `WM_GETTEXT`) and a UI Automation name/value peek.
+- **A hung app cannot take the server down.** The agent thread *is* the server:
+  every tool call runs on it, so one call that never returns stops every later
+  one. Measured 2026-12-23 against a window whose thread stopped pumping
+  (`smoke/hangwin`): `PrintWindow` never came back, so a screenshot never came
+  back, and `describe_window texts=1` went with it through the UI Automation
+  client, which waits the same way. Four bounds now:
+  - the **grab** runs on a thread of its own and is abandoned after
+    `WINTEST_CAPTURE_DEADLINE_MS` (3 s); `screenshot` and `get_pixel` then say
+    the window's thread did not answer, which is a different thing from a
+    window that is too large or gone;
+  - **UI Automation** is only reached when `WM_NULL` was just answered, so
+    `describe_window` skips its peek and `uia_tree`/`uia_action` are refused
+    with an explanation instead of hanging;
+  - a **job** that outlives `WINTEST_JOB_DEADLINE_MS` (30 s) — `SetWindowPos`
+    and `ShowWindow` can block too — has its agent thread retired and a
+    replacement started, so the next call works; the abandoned call is leaked
+    along with the thread that still points at it, which Win32 gives no way to
+    stop;
+  - an **idle app** is closed (see below).
+- **Apps the agent forgets are closed.** Each launch tree keeps its own clock:
+  the last moment the agent named one of its windows or processes. After
+  `WINTEST_IDLE_MS` (5 minutes) of silence wintest posts `WM_CLOSE` to its
+  windows — the way a user closes a window, so the app can save and can refuse —
+  and terminates it if it is still running `WINTEST_IDLE_GRACE_MS` (3 s) later.
+  Naming a window, naming its pid, or starting a recording starts the clock
+  again.
+- **An app that ends for a reason the agent did not ask for is reported.** A
+  crash, an exit of its own, or an idle close goes into a small queue and comes
+  out at the top of the next tool call (`note: huewin.exe (pid 15904) ended
+  with exit code 0x00000001 — nothing asked it to end`), and on stderr. MCP has
+  no server-initiated message a client is obliged to read, so news that waits is
+  news the agent never hears. A `close_window` or `kill` that ends cleanly says
+  nothing; one that ends badly always does.
 - `shutdown` closes every launched app (WM_CLOSE, then terminate survivors),
   destroys the desktop and exits 0. A stdin EOF also ends the server cleanly.
 
@@ -150,6 +183,11 @@ The agent works entirely in **screenshot-pixel space**:
 
 `hwnd` values are JSON numbers, exactly as `list_windows` reports them.
 `*` marks required properties.
+
+Every response starts with the news, when there is any: an app that ended for a
+reason the agent did not ask for (a crash, an exit of its own, an idle close)
+is reported in a leading `note:` line of the next call's answer, and nothing is
+queued most of the time.
 
 | Tool | Properties |
 | --- | --- |
@@ -418,6 +456,19 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   controls and the frame, and read the log — one line per message, so a click
   that lands on the wrong control, in the wrong space, or at a rhythm no hand
   has is visible at a glance.
+- `make hangwin` — builds `smoke/hangwin/hangwin.exe`, the **window that never
+  answers**: it shows a window and then stops pumping, so nothing it is sent
+  ever comes back. It is what the four bounds above are checked against:
+
+  ```powershell
+  smoke\hangwin\hangwin.exe
+  ```
+
+  Launch it, then `screenshot` (fails in 3 s, saying the thread did not answer),
+  `describe_window texts=1` (skips the UIA peek), `uia_tree` (refused),
+  `set_window_rect` (blocks for 30 s, the agent thread is retired and replaced —
+  the *next* call still works), and leave it alone for `WINTEST_IDLE_MS` (closed,
+  then terminated). Its source lists each of those at the top.
 
 ## Limitations
 
@@ -462,6 +513,6 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
 - `mcpc/` — vendored MCP protocol library.
 - `smoke/` — the end-to-end smoke driver, and the manual-verification targets:
   `anim` (a moving window), `huewin` (a slider that paints the window), `pad`
-  (the SDL2 gamepad game), `gfx/` (the renderers), and `msglog/` (the
-  message-conformance probe).
+  (the SDL2 gamepad game), `gfx/` (the renderers), `msglog/` (the
+  message-conformance probe) and `hangwin/` (the window that never answers).
 - `tst/` — unit tests.

@@ -188,6 +188,15 @@ MSGLOG_BIN := $(MSGLOG_DIR)/msglog.exe
 msglog:
 	$(MAKE) -C $(MSGLOG_DIR)
 
+#NOTE: the window that never answers: a target whose thread stops pumping, so
+#NOTE the bounded capture, the UIA refusal, the job deadline and the idle reaper
+#NOTE can all be checked against something that will not cooperate.
+HANGWIN_DIR := smoke/hangwin
+HANGWIN_BIN := $(HANGWIN_DIR)/hangwin.exe
+
+hangwin:
+	$(MAKE) -C $(HANGWIN_DIR)
+
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -205,7 +214,7 @@ release:
 	$(MAKE) OPT="-O2 -s" $(BIN)
 
 clean:
-	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) smoke/gfx/clip.mp4
+	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) smoke/gfx/clip.mp4
 
 help:
 	@echo "wintest targets:"
@@ -214,6 +223,7 @@ help:
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
 	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
+	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
@@ -223,4 +233,4 @@ help:
 
 -include $(DEP)
 
-.PHONY: all test smoke anim pad gfx vpad msglog release clean help
+.PHONY: all test smoke anim pad gfx vpad msglog hangwin release clean help

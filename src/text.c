@@ -346,6 +346,10 @@ wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, bool bounds, char*
 	if (max_depth > 12) max_depth = 12;
 	if (!max_elems || max_elems > 4096) max_elems = 256;
 
+	//NOTE: refuse rather than block on an app that has stopped pumping: the
+	//NOTE: tree walk asks the app for every element, one COM round trip each.
+	if (!wintest_thread_answers (hwnd)) return -101;
+
 	size_t n = 0;
 	wintest_com_init ();
 	if (!wintest_uia) {
@@ -432,6 +436,9 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		    char* out, size_t cap, size_t* len_out)
 {
 	if (!out || cap < 2 || !pattern || !*pattern) return -1;
+	//NOTE: as for the tree: an action is a COM round trip into the app, and an
+	//NOTE: app that has stopped pumping never answers it.
+	if (!wintest_thread_answers (hwnd)) return -101;
 	size_t n = 0;
 	wintest_com_init ();
 	if (!wintest_uia) {
@@ -608,7 +615,14 @@ wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	EnumChildWindows (hwnd, wintest_child_cb, (LPARAM) &ctx);
 	n = ctx.n;
 
-	wintest_uia_peek (hwnd, out, cap, &n);
+	//NOTE: UI Automation waits for an answer the app may never give; see
+	//NOTE: wintest_thread_answers. A hung app gets the skip, not the block.
+	if (wintest_thread_answers (hwnd))
+		wintest_uia_peek (hwnd, out, cap, &n);
+	else
+		n = wintest_append (out, cap, n,
+				     "  (UIA skipped: the app's UI thread is not answering;"
+				     " UI Automation would block)\n");
 
 	if (len_out) *len_out = n;
 	return 0;

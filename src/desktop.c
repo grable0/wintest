@@ -4,6 +4,7 @@
 #include "wintest.h"
 
 #include <tlhelp32.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,20 @@ static wchar_t wintest_lp_desktop[160];
 // the kill-on-close job below does the reverse (a dead server kills its apps).
 static DWORD wintest_procs[WINTEST_MAX_PROCS];
 static HANDLE wintest_phnd[WINTEST_MAX_PROCS];
+//NOTE: the exe's base name, taken while the process is still open: once it is
+//NOTE gone, naming what died is guesswork, and "the app crashed" without the
+//NOTE app's name is no use to anybody.
+static char wintest_exes[WINTEST_MAX_PROCS][80];
+//NOTE: what the agent's relation to this process's exit is, and so whether the
+//NOTE exit is news (see wintest_watch): nothing asked for it, the agent asked
+//NOTE for it (close_window, kill), or wintest closed it itself for idleness.
+//NOTE WINTEST_EXP_DEAD marks the ones wintest terminated, which the reaper has
+//NOTE already reported.
+#define WINTEST_EXP_NONE	0
+#define WINTEST_EXP_ASKED	1	//NOTE: the agent asked for this one to end
+#define WINTEST_EXP_OURS	2	//NOTE: wintest closed it for idleness
+#define WINTEST_EXP_DEAD	4	//NOTE: wintest terminated it; already reported
+static unsigned char wintest_exit_state[WINTEST_MAX_PROCS];
 static size_t wintest_nprocs;
 static HANDLE wintest_job;		// KILL_ON_JOB_CLOSE, created at init
 //NOTE: the window wintest_keep_focus last made active, at file scope so a
@@ -53,6 +68,14 @@ static HWND wfront_last;
 struct wintest_launch_tree {
 	HANDLE job;
 	DWORD root;			// the pid the launch created
+	//NOTE: the tree's own clock. `touched` is the last moment the agent did
+	//NOTE: something to it (named one of its windows or processes, see
+	//NOTE: wintest_touch_pid); five silent minutes and wintest_reap_idle closes
+	//NOTE: it. `reaped`/`closing` are the two phases of that close: WM_CLOSE
+	//NOTE: posted and waiting, then TerminateProcess for what did not go.
+	ULONGLONG touched;
+	bool reaped;
+	ULONGLONG closing;
 };
 
 static struct wintest_launch_tree wlaunch[WINTEST_MAX_TREE];
@@ -60,6 +83,18 @@ static size_t wlaunch_n;
 static DWORD wtree[WINTEST_MAX_TREE];
 static size_t wtree_n;
 static bool wtree_truncated;		// a refresh hit the cap since the last log
+
+// An app the agent has not touched for this long is closed by wintest, the way
+// a user would close it, and terminated if it does not go away: a stale instance
+// left running after a session's work is done is the thing this prevents.
+#ifndef WINTEST_IDLE_MS
+	#define WINTEST_IDLE_MS		(5 * 60 * 1000)
+#endif
+
+// How long a closed app gets to end on its own before it is terminated.
+#ifndef WINTEST_IDLE_GRACE_MS
+	#define WINTEST_IDLE_GRACE_MS	3000
+#endif
 
 
 //
@@ -113,6 +148,23 @@ wintest_pid_watched (DWORD pid)
 }
 
 
+// The image name of the process behind hnd, base name only, UTF-8. Out is empty
+// when the name cannot be read.
+static void
+wintest_proc_name_h (HANDLE hnd, char* out, size_t cap)
+{
+	out[0] = '\0';
+	if (!out || cap < 2) return;
+	wchar_t full[520] = { 0 };
+	DWORD len = (DWORD) (sizeof full / sizeof full[0] - 1);
+	if (!QueryFullProcessImageNameW (hnd, 0, full, &len) || !len) return;
+	const wchar_t* base = wcsrchr (full, L'\\');
+	base = base ? base + 1 : full;
+	int n = WideCharToMultiByte (CP_UTF8, 0, base, -1, out, (int) cap - 1, NULL, NULL);
+	if (n <= 0 || (size_t) n >= cap) out[0] = '\0';
+}
+
+
 // Add (pid, handle) to the watch table unless it is already there. The handle
 // belongs to the table: whoever adds it must not close it.
 static void
@@ -130,6 +182,12 @@ wintest_tree_add_watched (DWORD pid, HANDLE hnd)
 	}
 	wintest_procs[wintest_nprocs] = pid;
 	wintest_phnd[wintest_nprocs] = hnd;
+	wintest_exit_state[wintest_nprocs] = WINTEST_EXP_NONE;
+	wintest_proc_name_h (hnd, wintest_exes[wintest_nprocs],
+			     sizeof wintest_exes[wintest_nprocs]);
+	if (!wintest_exes[wintest_nprocs][0])
+		snprintf (wintest_exes[wintest_nprocs],
+			  sizeof wintest_exes[wintest_nprocs], "pid=%lu", (unsigned long) pid);
 	wintest_nprocs++;
 }
 
@@ -162,7 +220,7 @@ wintest_tree_adopt (bool watch_roots)
 				wtree[total++] = pid;
 				continue;
 			}
-			HANDLE hnd = OpenProcess (SYNCHRONIZE, FALSE, pid);
+			HANDLE hnd = OpenProcess (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 			//NOTE: a job keeps the member list of exited processes too, so
 			//NOTE: liveness is the handle's state, not the list.
 			if (!hnd || WaitForSingleObject (hnd, 0) == WAIT_OBJECT_0) {
@@ -209,6 +267,190 @@ wintest_tree_refresh (bool watch_roots)
 
 
 //
+//	what happened to the apps
+//
+//NOTE: an app can end while the agent is doing something else: a crash, an exit
+//NOTE: of its own, or a close this server posted for idleness. MCP has no
+//NOTE: server-initiated message a client is obliged to read here, so the news
+//NOTE: waits in a small queue and goes out at the top of the next tool call
+//NOTE: (wintest_take_notes), where the agent cannot miss it. It also goes to
+//NOTE: stderr, which is where a human watching the server reads it.
+//
+//NOTE: written by the agent thread (the watch and the reaper), read by the
+//NOTE: server thread between jobs — hence its own critical section, not the job
+//NOTE: queue's.
+#define WINTEST_NOTES 16
+static char wnotes[WINTEST_NOTES][192];
+static size_t wnote_head;		// the oldest queued note
+static size_t wnote_n;
+static CRITICAL_SECTION wnote_cs;
+static bool wnote_cs_ready;
+
+static void
+wintest_note (const char* fmt, ...)
+{
+	char buf[192];
+	va_list ap;
+	va_start (ap, fmt);
+	vsnprintf (buf, sizeof buf, fmt, ap);
+	va_end (ap);
+	if (!wnote_cs_ready) {
+		InitializeCriticalSection (&wnote_cs);
+		wnote_cs_ready = true;
+	}
+	EnterCriticalSection (&wnote_cs);
+	if (wnote_n == WINTEST_NOTES) {
+		//NOTE: full: the oldest news is the least actionable, so it goes.
+		wnote_head = (wnote_head + 1) % WINTEST_NOTES;
+		wnote_n--;
+	}
+	size_t i = (wnote_head + wnote_n) % WINTEST_NOTES;
+	snprintf (wnotes[i], sizeof wnotes[i], "%s", buf);
+	wnote_n++;
+	LeaveCriticalSection (&wnote_cs);
+	fprintf (stderr, "wintest: %s\n", buf);
+}
+
+
+// Take the queued news into out (one line each, "note: " on the first) and
+// clear the queue. Empty when nothing happened.
+void
+wintest_take_notes (char* out, size_t cap)
+{
+	if (!out || cap < 2) return;
+	out[0] = '\0';
+	if (!wnote_cs_ready) return;
+	EnterCriticalSection (&wnote_cs);
+	size_t n = 0;
+	while (wnote_n) {
+		char line[256];
+		int k = snprintf (line, sizeof line, "%s%s\n", n ? "" : "note: ",
+				  wnotes[wnote_head]);
+		if (k < 0) break;
+		if ((size_t) k >= sizeof line) k = (int) sizeof line - 1;
+		if (n + (size_t) k + 1 >= cap) break;
+		memcpy (out + n, line, (size_t) k + 1);
+		n += (size_t) k;
+		wnote_head = (wnote_head + 1) % WINTEST_NOTES;
+		wnote_n--;
+	}
+	LeaveCriticalSection (&wnote_cs);
+}
+
+
+// The agent did something to this window's (or pid's) app: its idle clock
+// starts again. Called for every tool that names a window, and for the ones
+// that name a pid; the apps the agent never touches are the ones the reaper
+// takes away.
+void
+wintest_touch_pid (DWORD pid);
+
+void
+wintest_touch_window (HWND hwnd)
+{
+	DWORD pid = 0;
+	if (!hwnd) return;
+	GetWindowThreadProcessId (hwnd, &pid);
+	wintest_touch_pid (pid);
+}
+
+
+void
+wintest_touch_pid (DWORD pid)
+{
+	if (!pid) return;
+	ULONGLONG now = GetTickCount64 ();
+	DWORD pids[WINTEST_MAX_TREE];
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		bool hit = pid == wlaunch[i].root;
+		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
+		for (size_t j = 0; j < n && !hit; j++)
+			if (pids[j] == pid) hit = true;
+		if (hit) wlaunch[i].touched = now;
+	}
+}
+
+
+// Every launch tree: for activity that belongs to the session rather than to one
+// app (a recording running), which must keep the lot alive.
+void
+wintest_touch_all (void)
+{
+	ULONGLONG now = GetTickCount64 ();
+	for (size_t i = 0; i < wlaunch_n; i++) wlaunch[i].touched = now;
+}
+
+
+// The launch tree that holds pid (by root or by job membership), or NULL.
+static HANDLE
+wintest_launch_of (DWORD pid)
+{
+	DWORD pids[WINTEST_MAX_TREE];
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		if (wlaunch[i].root == pid) return wlaunch[i].job;
+		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
+		for (size_t j = 0; j < n; j++)
+			if (pids[j] == pid) return wlaunch[i].job;
+	}
+	return NULL;
+}
+
+
+// The agent asked this app to end (a close, a kill, an idle close): its exit is
+// then not news, unless it crashed on the way out.
+void
+wintest_expect_window (HWND hwnd)
+{
+	DWORD pid = 0;
+	if (!hwnd) return;
+	GetWindowThreadProcessId (hwnd, &pid);
+	wintest_expect_pid (pid);
+}
+
+
+static void
+wintest_mark_pid (DWORD pid, unsigned flags);
+
+static void
+wintest_mark_tree (DWORD pid, unsigned flags);
+
+
+void
+wintest_expect_pid (DWORD pid)
+{
+	if (!pid) return;
+	wintest_mark_tree (pid, WINTEST_EXP_ASKED);
+}
+
+
+// Mark pid, and everything in the launch tree that holds it, with flags saying
+// how its exit came to be expected (see WINTEST_EXP_*).
+static void
+wintest_mark_pid (DWORD pid, unsigned flags)
+{
+	for (size_t i = 0; i < wintest_nprocs; i++)
+		if (wintest_procs[i] == pid) wintest_exit_state[i] |= flags;
+}
+
+
+static void
+wintest_mark_tree (DWORD pid, unsigned flags)
+{
+	wintest_mark_pid (pid, flags);
+	DWORD pids[WINTEST_MAX_TREE];
+	HANDLE job = wintest_launch_of (pid);
+	size_t n = job ? wintest_job_pids (job, pids, WINTEST_MAX_TREE) : 0;
+	for (size_t i = 0; i < wintest_nprocs; i++) {
+		for (size_t j = 0; j < n; j++)
+			if (pids[j] == wintest_procs[i]) {
+				wintest_exit_state[i] |= flags;
+				break;
+			}
+	}
+}
+
+
+//
 //	agent thread and job queue
 //
 
@@ -226,6 +468,18 @@ static char wagent_dead_msg[256];	// why the agent thread died; "" while healthy
 static CRITICAL_SECTION wjob_cs;
 static HANDLE wjob_work;		// server -> agent: a job was posted
 static HANDLE wjob_done;		// agent -> server: the job finished
+
+//NOTE: A job that never finishes must not take the server with it. The agent
+//NOTE: thread *is* the server — every tool call runs on it — and a Win32 call
+//NOTE: into an app that has stopped pumping can block forever (PrintWindow,
+//NOTE: UI Automation; measured 2026-12-23 with a window whose thread had stopped
+//NOTE: pumping: the screenshot never returned and every later call queued
+//NOTE: behind it). So a job gets a deadline. A wedged thread cannot be killed —
+//NOTE: Win32 has no such thing — so it is left alone, marked retired, and a
+//NOTE: replacement agent thread takes the queue over. The retired thread drops
+//NOTE: its result when it does come back: generations keep the slot honest.
+static unsigned wagent_gen;		//NOTE: the live agent thread's generation
+static unsigned wagent_replacements;	//NOTE: how many threads were wedged and replaced
 
 
 void
@@ -258,14 +512,37 @@ wintest_watch (void)
 		//NOTE: needing a WER entry, which this box may not write.
 		DWORD code = 0;
 		GetExitCodeProcess (wintest_phnd[i], &code);
+		unsigned st = wintest_exit_state[i];
 		fprintf (stderr, "wintest: launched app pid=%lu exited or crashed "
 			 "(exit code 0x%08lx)\n",
 			 (unsigned long) wintest_procs[i], (unsigned long) code);
+		//NOTE: tell the agent what happened, unless it is an exit somebody
+		//NOTE asked for that ended cleanly — or one wintest itself terminated,
+		//NOTE which the reaper has already reported. A crash is always news: an
+		//NOTE app that does not survive the close it was given has something to
+		//NOTE say about it.
+		char exe[260];
+		snprintf (exe, sizeof exe, "%s", wintest_exes[i]);
+		const char* exn = exe[0] ? exe : "(unknown)";
+		if (st & WINTEST_EXP_DEAD) {
+			//NOTE: nothing to add.
+		} else if (code) {
+			wintest_note ("%s (pid %lu) ended with exit code 0x%08lx — %s",
+				      exn, (unsigned long) wintest_procs[i],
+				      (unsigned long) code,
+				      st ? "it did not survive the close it was given"
+					 : "nothing asked it to end");
+		} else if (!st) {
+			wintest_note ("%s (pid %lu) exited by itself (exit code 0); nothing "
+				      "asked it to end",
+				      exn, (unsigned long) wintest_procs[i]);
+		}
 		CloseHandle (wintest_phnd[i]);
 		//NOTE: drop it from the tracked set and keep watching the rest.
 		for (size_t j = i; j + 1 < wintest_nprocs; j++) {
 			wintest_procs[j] = wintest_procs[j + 1];
 			wintest_phnd[j] = wintest_phnd[j + 1];
+			wintest_exit_state[j] = wintest_exit_state[j + 1];
 		}
 		wintest_nprocs--;
 		if (wintest_nprocs == 0) {
@@ -295,6 +572,108 @@ wintest_watch (void)
 			continue;
 		}
 		i++;
+	}
+}
+
+
+// Close an app the agent has forgotten about.
+//
+//NOTE: each launch tree keeps its own clock: the last moment the agent named one
+//NOTE: of its windows or processes. Five silent minutes and the tree is closed
+//NOTE: with WM_CLOSE — the way a user closes a window, so the app gets to save
+//NOTE: and to refuse — and terminated if it is still running after the grace
+//NOTE: period, because the stale instance is the thing being cleaned up. Runs on
+//NOTE: the agent thread between jobs: EnumWindows there sees the agent desktop,
+//NOTE: and nothing else can be mid-job while it runs.
+struct wintest_close_ctx {
+	const DWORD* pids;
+	size_t n;
+};
+
+
+static BOOL CALLBACK
+wintest_close_cb (HWND h, LPARAM lp)
+{
+	struct wintest_close_ctx* c = (struct wintest_close_ctx*) lp;
+	DWORD pid = 0;
+	GetWindowThreadProcessId (h, &pid);
+	for (size_t i = 0; i < c->n; i++)
+		if (c->pids[i] == pid) {
+			PostMessageW (h, WM_CLOSE, 0, 0);
+			break;
+		}
+	return TRUE;
+}
+
+
+static void
+wintest_reap_idle (void)
+{
+	ULONGLONG now = GetTickCount64 ();
+	DWORD pids[WINTEST_MAX_TREE];
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		struct wintest_launch_tree* t = &wlaunch[i];
+		if (!t->job) continue;
+		//NOTE: only the live members are worth acting on; a job keeps the pids
+		//NOTE: of processes that left long ago.
+		size_t n = wintest_job_pids (t->job, pids, WINTEST_MAX_TREE);
+		size_t live = 0;
+		for (size_t j = 0; j < n; j++) {
+			HANDLE h = OpenProcess (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[j]);
+			if (!h) continue;
+			bool alive = WaitForSingleObject (h, 0) != WAIT_OBJECT_0;
+			CloseHandle (h);
+			if (alive) pids[live++] = pids[j];
+		}
+		if (!live) {
+			//NOTE: nothing left of it: forget the launch and its job.
+			CloseHandle (t->job);
+			for (size_t j = i; j + 1 < wlaunch_n; j++) wlaunch[j] = wlaunch[j + 1];
+			wlaunch_n--;
+			i--;
+			continue;
+		}
+		char exe[260] = { 0 };
+		wintest_proc_name (t->root, exe, sizeof exe);
+		const char* exn = exe[0] ? exe : "(unknown)";
+
+		if (t->reaped) {
+			//NOTE: already closed once: terminate what is still running.
+			if (now < t->closing) continue;
+			for (size_t j = 0; j < live; j++) {
+				HANDLE h = OpenProcess (PROCESS_TERMINATE, FALSE, pids[j]);
+				if (!h) continue;
+				TerminateProcess (h, 1);
+				CloseHandle (h);
+				wintest_mark_pid (pids[j], WINTEST_EXP_DEAD);
+			}
+			wintest_note ("%s (pid %lu) did not close in %d ms after being closed "
+				     "for idleness; terminated",
+				     exn, (unsigned long) t->root, WINTEST_IDLE_GRACE_MS);
+			t->reaped = false;
+			t->closing = 0;
+			t->touched = now;
+			continue;
+		}
+		if (now - t->touched < WINTEST_IDLE_MS) continue;
+
+		struct wintest_close_ctx c = { pids, live };
+		EnumWindows (wintest_close_cb, (LPARAM) &c);
+		for (size_t j = 0; j < live; j++)
+			wintest_mark_pid (pids[j], WINTEST_EXP_ASKED | WINTEST_EXP_OURS);
+		//NOTE: spelled in the unit that reads: "5 minutes", or "30 s" for a short
+		//NOTE period (a test build runs the reaper on a few seconds).
+		char span[32];
+		if (WINTEST_IDLE_MS >= 60000)
+			snprintf (span, sizeof span, "%u minutes",
+				  (unsigned) (WINTEST_IDLE_MS / 60000));
+		else
+			snprintf (span, sizeof span, "%u s", (unsigned) (WINTEST_IDLE_MS / 1000));
+		wintest_note ("%s (pid %lu) was closed by wintest after %s with no activity "
+			      "from the agent",
+			      exn, (unsigned long) t->root, span);
+		t->reaped = true;
+		t->closing = now + WINTEST_IDLE_GRACE_MS;
 	}
 }
 
@@ -332,11 +711,12 @@ wintest_session_reset (void)
 
 
 static void wintest_keep_focus (void);
+static int wintest_agent_spawn (void);
 
 static DWORD WINAPI
 wintest_agent_main (void* arg)
 {
-	(void) arg;
+	unsigned gen = (unsigned) (uintptr_t) arg;
 	if (!SetThreadDesktop (wintest_desktop)) {
 		//NOTE: keep the reason for the tool layer: without it every later
 		//NOTE: call fails with an empty message and no cause (the job never
@@ -353,10 +733,17 @@ wintest_agent_main (void* arg)
 		return 1;
 	}
 	for (;;) {
+		//NOTE: a retired thread stops here. When its deadline ran out it was
+		//NOTE: given a replacement; serving the queue as well would put two
+		//NOTE: threads on one job slot. Checked before the wait so the idle
+		//NOTE: tick does not keep it alive either.
+		if (gen != wagent_gen) break;
 		//NOTE: bounded, not INFINITE: idle time watches the launched apps so
 		//NOTE: their exit ends the session state (see wintest_watch).
 		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
 			wintest_watch ();
+			//NOTE: close what the agent has forgotten (see wintest_reap_idle).
+			wintest_reap_idle ();
 			//NOTE: late spawns join the session's tree here (an app that
 			//NOTE: starts a helper minutes later still gets its windows in
 			//NOTE: the reported set), and its exit is watched from now on.
@@ -394,17 +781,36 @@ wintest_agent_main (void* arg)
 		job.rc = job.fn (job.arg);
 		wintest_keep_focus ();
 		EnterCriticalSection (&wjob_cs);
-		wjob.rc = job.rc;
-		wjob_pending = false;
+		//NOTE: only the live generation publishes. A thread that was retired
+		//NOTE: while wedged comes back to a slot the replacement owns;
+		//NOTE: writing over it would hand its caller someone else's result.
+		if (gen == wagent_gen) {
+			wjob.rc = job.rc;
+			wjob_pending = false;
+		}
 		LeaveCriticalSection (&wjob_cs);
 		SetEvent (wjob_done);
 	}
-	//NOTE: the loop ended (quit request or session closed): mark it so a
-	//NOTE: late wintest_agent_run fails fast instead of polling wjob_done
-	//NOTE: forever — that hang once made list_windows stall the server.
+	//NOTE: the loop ended (quit request, session closed or retirement): mark it
+	//NOTE: so a late wintest_agent_run fails fast instead of polling wjob_done
+	//NOTE: forever — that hang once made list_windows stall the server. Only the
+	//NOTE: live generation says the agent is gone; a retired thread says nothing.
 	EnterCriticalSection (&wjob_cs);
-	wagent_exit = true;
+	if (gen == wagent_gen) wagent_exit = true;
 	LeaveCriticalSection (&wjob_cs);
+	return 0;
+}
+
+
+//NOTE: the agent thread, on its own generation. Called once at start and once
+//NOTE: per wedge (see wintest_agent_run).
+static int
+wintest_agent_spawn (void)
+{
+	HANDLE th = CreateThread (NULL, 0, wintest_agent_main,
+				  (LPVOID) (uintptr_t) wagent_gen, 0, NULL);
+	if (!th) return -1;
+	CloseHandle (th);
 	return 0;
 }
 
@@ -416,19 +822,34 @@ wintest_agent_start (void)
 	wjob_work = CreateEvent (NULL, FALSE, FALSE, NULL);
 	wjob_done = CreateEvent (NULL, FALSE, FALSE, NULL);
 	if (!wjob_work || !wjob_done) return -1;
-	HANDLE th = CreateThread (NULL, 0, wintest_agent_main, NULL, 0, NULL);
-	if (!th) return -1;
-	CloseHandle (th);
-	return 0;
+	return wintest_agent_spawn ();
 }
 
 
 int
-wintest_agent_run (wintest_jobfn fn, void* arg)
+wintest_agent_run (wintest_jobfn fn, void* arg, size_t arg_size)
 {
+	//NOTE: The job runs on a *copy* of the caller's block, made here and
+	//NOTE: handed back when the job finishes. That is what makes abandoning a
+	//NOTE: wedged job safe: the abandoned thread is still running and still
+	//NOTE: points at its argument, and the caller's own block is a stack
+	//NOTE: frame of the server thread that later calls reuse — writing into
+	//NOTE: it would be writing into somebody else's locals. The copy is
+	//NOTE: freed when the job finishes and leaked when it does not, which is
+	//NOTE: the price of recovering: bounded, and the app takes it with it
+	//NOTE: when the session dies.
+	void* home = arg;			// the caller's block
+	void* copy = NULL;		// the block the job runs on
+	if (home && arg_size) {
+		copy = malloc (arg_size);
+		if (!copy) return -1;
+		memcpy (copy, home, arg_size);
+		arg = copy;
+	}
 	EnterCriticalSection (&wjob_cs);
 	if (wjob_pending) {
 		LeaveCriticalSection (&wjob_cs);
+		free (copy);
 		return -1;
 	}
 	wjob.fn = fn;
@@ -436,19 +857,54 @@ wintest_agent_run (wintest_jobfn fn, void* arg)
 	wjob_pending = true;
 	LeaveCriticalSection (&wjob_cs);
 	SetEvent (wjob_work);
-	//NOTE: wait, but give up if the agent thread died on the way in.
-	while (WaitForSingleObject (wjob_done, 100) == WAIT_TIMEOUT) {
+	//NOTE: wait, but give up if the agent thread died on the way in, or if
+	//NOTE: the job outlives the deadline (see WINTEST_JOB_DEADLINE_MS).
+	ULONGLONG deadline = GetTickCount64 () + WINTEST_JOB_DEADLINE_MS;
+	for (;;) {
+		if (WaitForSingleObject (wjob_done, 100) == WAIT_OBJECT_0) {
+			EnterCriticalSection (&wjob_cs);
+			bool done = !wjob_pending;
+			int rc = wjob.rc;
+			LeaveCriticalSection (&wjob_cs);
+			//NOTE: the event also fires for a result the live
+			//NOTE: generation refused to publish, so trust the slot,
+			//NOTE: not the signal.
+			if (!done) continue;
+			if (copy && home) memcpy (home, copy, arg_size);
+			free (copy);
+			return rc;
+		}
 		EnterCriticalSection (&wjob_cs);
 		//NOTE: wagent_exit too: once the session closed the agent thread is
 		//NOTE: gone and no job can ever complete; fail fast, do not hang.
 		bool dead = wagent_dead || wagent_exit;
 		LeaveCriticalSection (&wjob_cs);
 		if (dead) return -1;
+		if (GetTickCount64 () < deadline) continue;
+
+		//NOTE: the deadline ran out: the agent thread is wedged inside a call
+		//NOTE: into an app that stopped answering. Retire it (it stops serving
+		//NOTE: and drops its result when it wakes) and put a replacement on
+		//NOTE: the queue, so one hung app cannot end the session.
+		fprintf (stderr, "wintest: a call did not finish in %lums and the agent "
+			 "thread was wedged; it is retired and a replacement is started "
+			 "(the wedged call may still take effect when the app answers)\n",
+			 (unsigned long) WINTEST_JOB_DEADLINE_MS);
+		EnterCriticalSection (&wjob_cs);
+		wagent_gen++;
+		wjob.fn = NULL;
+		wjob.arg = NULL;
+		wjob_pending = false;
+		bool replace = ++wagent_replacements <= WINTEST_AGENT_REPLACEMENTS;
+		LeaveCriticalSection (&wjob_cs);
+		if (replace)
+			wintest_agent_spawn ();
+		else
+			fprintf (stderr, "wintest: %u agent threads were wedged; no more "
+				 "are started — restart the server\n",
+				 (unsigned) wagent_replacements);
+		return -102;
 	}
-	EnterCriticalSection (&wjob_cs);
-	int rc = wjob.rc;
-	LeaveCriticalSection (&wjob_cs);
-	return rc;
 }
 
 
@@ -459,6 +915,56 @@ const char*
 wintest_agent_dead_reason (void)
 {
 	return wagent_dead_msg;
+}
+
+
+//
+//	bounded calls: a hung app must not take the server with it
+//
+
+struct wintest_bounded {
+	void* (*fn) (void*);
+	void* arg;
+	void* result;
+};
+
+static DWORD WINAPI
+wintest_bounded_thread (LPVOID p)
+{
+	struct wintest_bounded* b = (struct wintest_bounded*) p;
+	//NOTE: a new thread starts on the process *default* desktop — the user's.
+	//NOTE: Attach to the agent desktop before touching anything: a grab run
+	//NOTE: from there would render against the wrong screen, and a message
+	//NOTE: posted from there would land on the wrong desktop.
+	if (wintest_desktop) SetThreadDesktop (wintest_desktop);
+	b->result = b->fn (b->arg);
+	return 0;
+}
+
+int
+wintest_run_bounded (void* (*fn) (void*), void* arg, DWORD deadline_ms, void** result)
+{
+	if (result) *result = NULL;
+	struct wintest_bounded* b = calloc (1, sizeof *b);
+	if (!b) return 0;
+	b->fn = fn;
+	b->arg = arg;
+	HANDLE th = CreateThread (NULL, 0, wintest_bounded_thread, b, 0, NULL);
+	if (!th) {
+		free (b);
+		return 0;
+	}
+	if (WaitForSingleObject (th, deadline_ms) == WAIT_OBJECT_0) {
+		if (result) *result = b->result;
+		CloseHandle (th);
+		free (b);
+		return 1;
+	}
+	//NOTE: ran out: the thread is still in the call, still pointing at b. Leak
+	//NOTE: both rather than free under it.
+	fprintf (stderr, "wintest: a call did not finish in %lums and was abandoned "
+			 "(its app is not answering)\n", (unsigned long) deadline_ms);
+	return 0;
 }
 
 
@@ -1019,6 +1525,11 @@ wintest_launch_job (void* arg)
 	if (ljob && wlaunch_n < WINTEST_MAX_TREE) {
 		wlaunch[wlaunch_n].job = ljob;
 		wlaunch[wlaunch_n].root = pi.dwProcessId;
+		//NOTE: the idle clock starts now: an app nothing ever touches is closed
+		//NOTE after WINTEST_IDLE_MS (see wintest_reap_idle).
+		wlaunch[wlaunch_n].touched = GetTickCount64 ();
+		wlaunch[wlaunch_n].reaped = false;
+		wlaunch[wlaunch_n].closing = 0;
 		wlaunch_n++;
 	} else if (ljob) {
 		fprintf (stderr, "wintest: the launch list reached the %d-entry cap; pid=%lu "
@@ -1130,7 +1641,7 @@ wintest_launch (const char* path, const char* const* args, size_t nargs, const c
 		DWORD* window_pid_out, DWORD* desc_pid_out)
 {
 	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0, 0, 0 };
-	int rc = wintest_agent_run (wintest_launch_job, &la);
+	int rc = wintest_agent_run (wintest_launch_job, &la, sizeof la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
 	if (window_pid_out) *window_pid_out = la.window_pid;

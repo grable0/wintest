@@ -307,7 +307,7 @@ wintest_rec_shot (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 	}
 	LeaveCriticalSection (&rec_cs);
 	struct wintest_rec_shotjob j = { trig, seq, before };
-	wintest_agent_run (wintest_rec_shot_jobfn, &j);
+	wintest_agent_run (wintest_rec_shot_jobfn, &j, sizeof j);
 }
 
 

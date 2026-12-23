@@ -119,6 +119,47 @@ wintest_capture_active (HWND hwnd, bool on)
 }
 
 
+// The grab, on a thread of its own so a window that stopped pumping cannot take
+// the agent thread — and with it the whole server — down with it.
+//
+//NOTE: PrintWindow sends WM_PRINTCLIENT and waits for the answer. An app whose
+//NOTE: UI thread is blocked (a modal loop gone wrong, a deadlock, a debugger
+//NOTE: pause) never answers, and the call does not time out on its own: measured
+//NOTE: 2026-12-23 with a window whose thread stopped pumping — a screenshot of
+//NOTE: it never returned, and every later tool call queued behind it.
+struct wintest_grab_args {
+	HWND hwnd;
+	struct wintest_bmp bmp;
+};
+
+
+static void*
+wintest_grab_thread (void* p)
+{
+	struct wintest_grab_args* a = (struct wintest_grab_args*) p;
+	wintest_capture_active (a->hwnd, true);
+	if (wintest_grab (a->hwnd, &a->bmp, true)) {
+		wintest_capture_active (a->hwnd, false);
+		return NULL;
+	}
+	//NOTE: apps that ignore WM_PRINT come back black; try the GDI fallback and
+	//NOTE: keep whichever capture has content.
+	if (wintest_bmp_is_black (&a->bmp)) {
+		struct wintest_bmp alt = { 0 };
+		if (!wintest_grab (a->hwnd, &alt, false) && !wintest_bmp_is_black (&alt)) {
+			free (a->bmp.px);
+			a->bmp = alt;
+		}
+	}
+	//NOTE: PrintWindow leaves alpha untouched (often 0); force opaque so
+	//NOTE: viewers do not render the capture as transparent.
+	for (size_t i = 3; i < a->bmp.w * a->bmp.h * 4; i += 4)
+		if (!a->bmp.px[i]) a->bmp.px[i] = 255;
+	//NOTE: back to the paint the desktop actually gives it, before returning.
+	wintest_capture_active (a->hwnd, false);
+	return NULL;
+}
+
 int
 wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 {
@@ -126,26 +167,20 @@ wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 	out->px = NULL;
 	out->w = out->h = 0;
 
-	wintest_capture_active (hwnd, true);
-	if (wintest_grab (hwnd, out, true)) {
-		wintest_capture_active (hwnd, false);
-		return -1;
+	struct wintest_grab_args* a = calloc (1, sizeof *a);
+	if (!a) return -1;
+	a->hwnd = hwnd;
+	void* res = NULL;
+	if (!wintest_run_bounded (wintest_grab_thread, a,
+				  WINTEST_CAPTURE_DEADLINE_MS, &res)) {
+		//NOTE: abandoned — the thread still owns a and whatever bitmap it is
+		//NOTE: filling. Leaked with it; see wintest_run_bounded. The caller is
+		//NOTE: told this apart from a capture that failed, because the cause is
+		//NOTE: the app, not the window: it stopped answering.
+		return -2;
 	}
-	//NOTE: apps that ignore WM_PRINT come back black; try the GDI fallback and
-	//NOTE: keep whichever capture has content.
-	if (wintest_bmp_is_black (out)) {
-		struct wintest_bmp alt = { 0 };
-		if (!wintest_grab (hwnd, &alt, false) && !wintest_bmp_is_black (&alt)) {
-			free (out->px);
-			*out = alt;
-		}
-	}
-	//NOTE: PrintWindow leaves alpha untouched (often 0); force opaque so
-	//NOTE: viewers do not render the capture as transparent.
-	for (size_t i = 3; i < out->w * out->h * 4; i += 4)
-		if (!out->px[i]) out->px[i] = 255;
-	//NOTE: back to the paint the desktop actually gives it, before returning.
-	wintest_capture_active (hwnd, false);
+	*out = a->bmp;
+	free (a);
 	return 0;
 }
 

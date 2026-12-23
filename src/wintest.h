@@ -109,6 +109,12 @@ struct wintest_window {
 
 // A job runs on the agent thread, whose current desktop is the agent desktop.
 // Returns the job's status: 0 success, negative failure.
+//
+//NOTE: the codes the tool layer answers with something better than a bare
+//NOTE: status: -100 "not a window on the agent desktop", -101 "the app's UI
+//NOTE: thread is not answering, so UI Automation was refused", -102 "the job
+//NOTE: outlived the deadline: the agent thread was wedged and retired", -103
+//NOTE: "the window's thread did not answer within the capture deadline".
 typedef int (*wintest_jobfn) (void* arg);
 
 // Start the agent thread on wintest_desktop. 0 success, negative failure.
@@ -117,7 +123,29 @@ extern int wintest_agent_start (void);
 // Post fn/arg to the agent thread and block until it finished; returns its
 // status. Only the server thread calls this (mcpc serves one request at a
 // time), so the queue is a single slot.
-extern int wintest_agent_run (wintest_jobfn fn, void* arg);
+//
+//NOTE: arg_size is the size of the caller's block; the job runs on a copy of
+//NOTE: it and the finished block is copied back (see the note in desktop.c for
+//NOTE: why). Pass 0 when there is nothing to hand back, as for a job that only
+//NOTE: acts.
+//
+//NOTE: a job that outlives WINTEST_JOB_DEADLINE_MS is abandoned: the wedged
+//NOTE: agent thread is retired and a replacement takes the queue, and the call
+//NOTE: returns -102. The caller's block keeps no results then, and the job's
+//NOTE: copy is leaked along with the thread that still points at it.
+extern int wintest_agent_run (wintest_jobfn fn, void* arg, size_t arg_size);
+
+// How long a job may take before the agent thread is called wedged.
+#ifndef WINTEST_JOB_DEADLINE_MS
+	#define WINTEST_JOB_DEADLINE_MS	30000
+#endif
+
+// How many wedged agent threads are replaced before the server stops starting
+// replacements. Each wedge comes from a different hung app, so this is not a
+// leak guard so much as a stop sign.
+#ifndef WINTEST_AGENT_REPLACEMENTS
+	#define WINTEST_AGENT_REPLACEMENTS	8
+#endif
 
 // Drain pending window messages (foreground changes settle while a job waits).
 extern void wintest_pump (void);
@@ -126,6 +154,23 @@ extern void wintest_pump (void);
 // tool layer prints this when wintest_agent_run fails without running a job:
 // the job never executes, so nothing else can report the cause.
 extern const char* wintest_agent_dead_reason (void);
+
+// Run fn on a thread of its own and wait at most deadline_ms for it. 1 when it
+// finished in time (fn's return value lands in *result, when given), 0 when the
+// wait ran out and the call was abandoned.
+//
+//NOTE: the point is not speed, it is that some Win32 calls into an app that has
+//stopped pumping never return at all: PrintWindow and the UI Automation client
+//both wait for an answer that is not coming (measured 2026-12-23 with a window
+//whose thread stopped pumping). The agent thread *is* the server, so one hung
+//app must not be able to take the whole session down with it.
+//
+//NOTE: an abandoned call is leaked along with whatever it allocated: its thread
+//is still running and still points at the arguments. That is the price of not
+//being able to kill a thread, and it is bounded — the app dies with the session
+//and takes the thread with it.
+extern int wintest_run_bounded (void* (*fn) (void*), void* arg, DWORD deadline_ms,
+				void** result);
 
 // Build the si.lpDesktop string: station-qualified "<station>\<desktop>" when
 // the station name is known, the bare "<desktop>" otherwise. 0 success, -1
@@ -244,6 +289,33 @@ extern int wintest_wait_for_window (DWORD pid, const char* title_contains, const
 // Formatted like wintest_get_text; 0 success, negative failure.
 extern int wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out);
 
+// Does the window's UI thread answer a message within 500 ms? UI Automation
+// blocks forever on an app that has stopped pumping, so the UIA entry points
+// ask this first and refuse instead of waiting.
+extern bool wintest_thread_answers (HWND hwnd);
+
+//
+//	what happened to the apps, and their idle clocks (desktop.c)
+//
+
+// Take the queued news about the launched apps (an exit the agent did not ask
+// for, a crash, an idle close) into out, one line each, and clear the queue.
+// The tool layer puts it at the top of the next response: nothing here is
+// pushed to a client, so news that waits is news the agent never hears.
+extern void wintest_take_notes (char* out, size_t cap);
+
+// The agent did something to this window's app (a tool naming the window, or
+// naming its pid): its idle clock starts again, and after WINTEST_IDLE_MS of
+// silence wintest closes it.
+extern void wintest_touch_window (HWND hwnd);
+extern void wintest_touch_pid (DWORD pid);
+extern void wintest_touch_all (void);
+
+// The agent asked this app to end (close_window, kill, an idle close): its exit
+// is then not news — unless it crashed on the way out, which always is.
+extern void wintest_expect_window (HWND hwnd);
+extern void wintest_expect_pid (DWORD pid);
+
 // SendMessageTimeoutW with SMTO_ABORTIFHUNG on the agent thread. When text
 // (UTF-8) is given, lparam becomes a UTF-16 buffer of that string (WM_SETTEXT
 // style); otherwise lparam travels as-is. 0 = the send completed (check
@@ -312,7 +384,19 @@ extern int wintest_bmp_scale (struct wintest_bmp* bmp, double factor);
 //	capture (capture.c)
 //
 
-// Grab hwnd's full frame (DWM extended bounds) at real pixels.
+// Grab hwnd's full frame (DWM extended bounds) at real pixels. 0 success,
+// -1 the capture failed (too large, gone), -2 the window's thread did not
+// answer within the deadline and the grab was abandoned — that one is the app,
+// not the window.
+//
+//NOTE: the deadline is what makes the grab safe to attempt at all: PrintWindow
+//NOTE waits for an answer a blocked app never gives, and the grab runs on a
+//NOTE: thread of its own precisely so the agent thread — the server — survives
+//NOTE: it. Three seconds is long enough for a busy window and short enough that
+//NOTE: a client does not sit through a hang.
+#ifndef WINTEST_CAPTURE_DEADLINE_MS
+	#define WINTEST_CAPTURE_DEADLINE_MS	3000
+#endif
 extern int wintest_capture_window (HWND hwnd, struct wintest_bmp* out);
 // Encode bmp as PNG into a malloc'd buffer; 0 success, negative failure.
 extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_out);
