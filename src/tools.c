@@ -712,6 +712,10 @@ struct wintest_input_job {
 	int delta;
 	const char* text;
 	struct wintest_strs keys;
+	//NOTE: what a click on the frame turned out to be (the command posted, or
+	//NOTE: the gesture it was); filled by wintest_input_click, read by
+	//NOTE: run_input so the agent is told instead of getting a bare "ok".
+	const char* frame;
 	enum { MOVE, CLICK, DRAG, SCROLL, TYPE, KEYS } kind;
 };
 
@@ -723,7 +727,15 @@ wintest_input_run (void* a)
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
 	switch (j->kind) {
 		case MOVE:   return wintest_input_move (j->hwnd, j->x, j->y);
-		case CLICK:  return wintest_input_click (j->hwnd, j->x, j->y, j->button, j->clicks);
+		case CLICK: {
+			int rc = wintest_input_click (j->hwnd, j->x, j->y, j->button,
+						      j->clicks, &j->frame);
+			//NOTE: a frame gesture is not a failure: the point was
+			//NOTE: understood, and run_input says what it was through
+			//NOTE: j->frame. Only a real error stays an error.
+			if (rc == 1) rc = 0;
+			return rc;
+		}
 		case DRAG:   return wintest_input_drag (j->hwnd, j->x, j->y, j->x2, j->y2, j->button,
 							j->duration_ms);
 		case SCROLL: return wintest_input_scroll (j->hwnd, j->delta);
@@ -806,6 +818,14 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		errf (ucbr, "%s failed (status %d)", what, rc);
 		return false;
 	}
+	//NOTE: a click on the frame is not a click on a control: say what happened
+	//NOTE to it, so an agent that meant to close a window or move one is not
+	//NOTE: left guessing behind an "ok".
+	if (j->frame) {
+		textf (ucbr, "%s: the point is on the window frame, not a control — %s",
+		       what, j->frame);
+		return true;
+	}
 	textf (ucbr, "%s: ok", what);
 	return true;
 }
@@ -819,7 +839,7 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, MOVE };
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL, MOVE };
 	run_input (&j, ucbr, "mouse_move");
 }
 
@@ -836,7 +856,7 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int clicks = get_i32 (tool, ucbr, "clicks", 1);
 	if (clicks == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, button, clicks, 0, 0, NULL, { NULL, 0, 0 },
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, button, clicks, 0, 0, NULL, { NULL, 0, 0 }, NULL,
 				       CLICK };
 	run_input (&j, ucbr, "mouse_click");
 }
@@ -857,7 +877,7 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int duration_ms = get_i32 (tool, ucbr, "duration_ms", 300);
 	if (duration_ms == INT32_MIN) return;
 	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, button, 1, duration_ms, 0, NULL,
-				       { NULL, 0, 0 }, DRAG };
+				       { NULL, 0, 0 }, NULL, DRAG };
 	run_input (&j, ucbr, "mouse_drag");
 }
 
@@ -873,7 +893,7 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "'delta' is required and must be non-zero");
 		return;
 	}
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, delta, NULL, { NULL, 0, 0 },
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, delta, NULL, { NULL, 0, 0 }, NULL,
 				       SCROLL };
 	run_input (&j, ucbr, "mouse_scroll");
 }
@@ -887,7 +907,7 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	//NOTE: 64 KiB of typed text per call is far beyond any realistic input.
 	static char buf[65536];
 	if (!get_str (tool, ucbr, "text", buf, sizeof buf, true)) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, buf, { NULL, 0, 0 }, TYPE };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, buf, { NULL, 0, 0 }, NULL, TYPE };
 	run_input (&j, ucbr, "type_text");
 }
 
@@ -897,7 +917,7 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = get_hwnd (tool, ucbr);
 	if (!hwnd) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, KEYS };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL, KEYS };
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
 	if (!j.keys.n) {
 		errf (ucbr, "'keys' is empty");
@@ -1094,13 +1114,26 @@ wintest_hit_run (void* a)
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return -100;
 	POINT client = { 0, 0 };
 	RECT frame = { 0 };
-	HWND child = wintest_hit_test (j->hwnd, j->x, j->y, &client, &frame);
+	int nc = 0;
+	HWND child = wintest_hit_test (j->hwnd, j->x, j->y, &client, &frame, &nc);
 	if (!child) {
 		snprintf (j->text, sizeof j->text,
 			  "cannot map the image point (no frame bounds)");
 		return -1;
 	}
 	if (child == j->hwnd) {
+		//NOTE: on the frame the point is not a control: it is whatever the
+		//NOTE: window's own hit test says, and a click there goes as the
+		//NOTE: non-client messages with that code.
+		if (nc) {
+			snprintf (j->text, sizeof j->text,
+				  "image point (%d,%d) is on the frame: non-client hit "
+				  "%d (%s); a click there is posted as WM_NC*BUTTON* with "
+				  "that code (client point %d,%d)",
+				  j->x, j->y, nc, wintest_hit_name (nc),
+				  (int) client.x, (int) client.y);
+			return 0;
+		}
 		snprintf (j->text, sizeof j->text,
 			  "image point (%d,%d) lands on the top-level window itself "
 			  "(client point %d,%d real px)",
@@ -1862,7 +1895,12 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  mouse_move_call, move_props),
 	T ("mouse_click",
 	  "Click at an image point of the window (screenshot-pixel space, 0,0 = top-left of its "
-	  "screenshot). button: left|right|middle. clicks: 1 or 2 (double click).",
+	  "screenshot). button: left|right|middle. clicks: 1 or 2 (double click). A point "
+	  "outside the client area is on the window frame: the reply names what it was — "
+	  "the caption's close/minimize/maximize buttons post WM_CLOSE or the matching "
+	  "SC_ command, while the caption and the borders are drag gestures that wintest "
+	  "does not synthesise (no cursor on the agent desktop); use hit_test to see the "
+	  "code a point has, and window_state or set_window_rect for geometry.",
 	  mouse_click_call, click_props),
 	T ("mouse_drag",
 	  "Press at image point (x1,y1), drag to (x2,y2) over duration_ms, release.",

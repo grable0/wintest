@@ -103,6 +103,22 @@ wintest_grab (HWND hwnd, struct wintest_bmp* bmp, bool use_printwindow)
 }
 
 
+//NOTE: a window on the agent desktop can never be that desktop's foreground
+//NOTE: window (GetForegroundWindow is NULL there and SetForegroundWindow is
+//NOTE: refused), so win32k paints its title bar inactive — grey where the user's
+//NOTE: desktop shows blue — and reverts any WM_NCACTIVATE(TRUE) we send within
+//NOTE: about 700 ms. A capture that should look like the app's own active state
+//NOTE: therefore forces the active non-client paint for exactly the grab and puts
+//NOTE: the inactive one straight back: the lie lives inside this call, and the
+//NOTE: app's activation state (WM_ACTIVATE, GetGUIThreadInfo) is never touched.
+static void
+wintest_capture_active (HWND hwnd, bool on)
+{
+	SendMessageTimeoutW (hwnd, WM_NCACTIVATE, on ? TRUE : FALSE, 0,
+			     SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, NULL);
+}
+
+
 int
 wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 {
@@ -110,7 +126,11 @@ wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 	out->px = NULL;
 	out->w = out->h = 0;
 
-	if (wintest_grab (hwnd, out, true)) return -1;
+	wintest_capture_active (hwnd, true);
+	if (wintest_grab (hwnd, out, true)) {
+		wintest_capture_active (hwnd, false);
+		return -1;
+	}
 	//NOTE: apps that ignore WM_PRINT come back black; try the GDI fallback and
 	//NOTE: keep whichever capture has content.
 	if (wintest_bmp_is_black (out)) {
@@ -124,6 +144,8 @@ wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 	//NOTE: viewers do not render the capture as transparent.
 	for (size_t i = 3; i < out->w * out->h * 4; i += 4)
 		if (!out->px[i]) out->px[i] = 255;
+	//NOTE: back to the paint the desktop actually gives it, before returning.
+	wintest_capture_active (hwnd, false);
 	return 0;
 }
 

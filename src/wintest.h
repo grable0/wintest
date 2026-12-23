@@ -259,7 +259,13 @@ extern int wintest_send_message (HWND hwnd, UINT msg, ULONGLONG wp, ULONGLONG lp
 //
 
 extern int wintest_input_move (HWND hwnd, int x, int y);
-extern int wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks);
+// *frame_out, when not NULL, receives what a frame point was: the command posted
+// ("WM_CLOSE", "SC_MINIMIZE", ...) for the caption's buttons, or the hit code's
+// name when the point is a gesture wintest does not synthesise. NULL for client
+// points. See wintest_input_click's implementation for why gestures are left
+// alone rather than replayed as WM_NCLBUTTONDOWN.
+extern int wintest_input_click (HWND hwnd, int x, int y, const char* button,
+				int clicks, const char** frame_out);
 extern int wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2,
 			       const char* button, int duration_ms);
 extern int wintest_input_scroll (HWND hwnd, int delta);	// positive = up, in wheel notches
@@ -278,8 +284,16 @@ extern WORD wintest_key_lookup (const char* name, bool* unicode);
 // (frame rect, session scale): the child under the point (with the point in
 // that child's client space), or the top-level window itself when no child
 // covers it. *frame_out gets the DWM frame rect the mapping went through.
-// NULL when the point cannot be mapped (no frame bounds).
-extern HWND wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out);
+// *nc_out gets the window's WM_NCHITTEST code when the point is on the frame
+// (the caption, its buttons, a border) and 0 inside the client area — that is
+// the code a non-client click is posted with. NULL when the point cannot be
+// mapped (no frame bounds).
+extern HWND wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out,
+			      RECT* frame_out, int* nc_out);
+
+// The name of a WM_NCHITTEST code ("HTCAPTION", "HTCLOSE", ...), for reports;
+// anything outside the standard vocabulary comes back as a generic phrase.
+extern const char* wintest_hit_name (int code);
 
 
 //

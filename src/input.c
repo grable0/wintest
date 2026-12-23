@@ -19,6 +19,11 @@
 // scale). They are converted to real screen pixels here through the same frame
 // rect the capture grabs, so a click at an image point lands on whatever is
 // drawn at that pixel — title bar, borders and client area alike.
+//
+// A point outside the client area goes as the non-client messages it is
+// (WM_NCLBUTTONDOWN & friends, with the window's own WM_NCHITTEST code), so the
+// caption, the minimize/maximize/close buttons and the system menu behave; a
+// point inside it goes as the client messages it is, to the child under it.
 
 #include "wintest.h"
 
@@ -275,12 +280,17 @@ struct wintest_mouseent {
 	UINT down_msg;
 	UINT up_msg;
 	WPARAM mk;
+	UINT nc_down_msg;	// the same press outside the client area
+	UINT nc_up_msg;
 };
 
 static const struct wintest_mouseent wintest_mice[] = {
-	{ "left",	  WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON },
-	{ "right",	  WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON },
-	{ "middle",	  WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON },
+	{ "left",	  WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON,
+		    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP },
+	{ "right",	  WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON,
+		    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP },
+	{ "middle",	  WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON,
+		    WM_NCMBUTTONDOWN, WM_NCMBUTTONUP },
 };
 
 static const struct wintest_mouseent*
@@ -291,6 +301,124 @@ wintest_mouse_lookup (const char* button)
 		if (strcmp (wintest_mice[i].name, button) == 0)
 			return &wintest_mice[i];
 	return NULL;
+}
+
+// Is (screen) inside hwnd's client area? The frame — title bar, caption
+// buttons, borders — is outside it, and those points are not control clicks: a
+// client WM_LBUTTONDOWN at negative coordinates is a click on nothing, which is
+// why a click on Close used to do nothing at all.
+//
+//NOTE: MapWindowPoints, not ClientToScreen: the latter takes a POINT and would
+//convert only the rect's top-left, leaving right/bottom in client coordinates —
+//a half-converted rect that put client points on the frame (measured).
+static bool
+wintest_in_client (HWND hwnd, POINT screen)
+{
+	RECT rc;
+	if (!GetClientRect (hwnd, &rc)) return false;
+	MapWindowPoints (hwnd, NULL, (POINT*) &rc, 2);
+	return PtInRect (&rc, screen);
+}
+
+// The window's own answer to "what is at this screen point": the hit-test code
+// a real cursor would get (HTCAPTION, HTCLOSE, HTMINBUTTON, a border, ...).
+// Asking the window keeps the codes in step with its frame and with the theme;
+// SendMessageTimeout keeps an unresponsive app from hanging the agent thread,
+// and 0 (HTNOWHERE) means it could not answer.
+static int
+wintest_nc_hit (HWND hwnd, POINT screen)
+{
+	DWORD_PTR res = 0;
+	if (!SendMessageTimeoutW (hwnd, WM_NCHITTEST, 0,
+				  MAKELPARAM (screen.x, screen.y),
+				  SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &res))
+		return 0;
+	return (int) res;
+}
+
+// The frame's buttons are commands, and the command is what the click amounts
+// to — so that is what is posted, not a replay of the press.
+//
+//NOTE: replaying WM_NCLBUTTONDOWN would be the faithful thing and is a trap:
+//DefWindowProc's own handling of a non-client press enters a modal loop that
+//follows the cursor, and the agent desktop has no cursor of its own — measured
+//2026-12-23 (fgprobe2): a posted WM_NCLBUTTONDOWN on the caption left the
+//target thread inside that loop, stopped answering messages, and the probe hung
+//until it was killed. The window never moved either. So the buttons post their
+//command and the gestures are left alone, said out loud rather than half-done.
+//
+// The names of the hit codes an agent acts on; anything else by number.
+const char*
+wintest_hit_name (int code)
+{
+	switch (code) {
+	case 0:  return "HTNOWHERE";
+	case 1:  return "HTCLIENT";
+	case 2:  return "HTCAPTION";
+	case 3:  return "HTSYSMENU";
+	case 4:  return "HTGROWBOX";
+	case 5:  return "HTMENU";
+	case 6:  return "HTHSCROLL";
+	case 7:  return "HTVSCROLL";
+	case 8:  return "HTMINBUTTON";
+	case 9:  return "HTMAXBUTTON";
+	case 10: return "HTLEFT";
+	case 11: return "HTRIGHT";
+	case 12: return "HTTOP";
+	case 13: return "HTTOPLEFT";
+	case 14: return "HTTOPRIGHT";
+	case 15: return "HTBOTTOM";
+	case 16: return "HTBOTTOMLEFT";
+	case 17: return "HTBOTTOMRIGHT";
+	case 18: return "HTBORDER";
+	case 20: return "HTCLOSE";
+	default: return "an unlisted hit code";
+	}
+}
+
+// Returns 0 when a command went, 1 when the point is a frame gesture (caption,
+// a border, the system menu) that needs a real cursor, -1 when the window would
+// not answer WM_NCHITTEST at all. *what is a sentence for the tool's reply: the
+// command posted, or why the gesture was left alone.
+static int
+wintest_nc_click (HWND hwnd, POINT screen, const char** what)
+{
+	int hit = wintest_nc_hit (hwnd, screen);
+	if (!hit) {
+		fprintf (stderr, "wintest: WM_NCHITTEST at %ld,%ld went unanswered; "
+			 "the frame click was dropped\n",
+			 (long) screen.x, (long) screen.y);
+		return -1;
+	}
+	static char phrase[192];
+	switch (hit) {
+	case HTCLOSE:
+		*what = "posted WM_CLOSE";
+		return wintest_post (hwnd, WM_CLOSE, 0, 0, "WM_CLOSE");
+	case HTMINBUTTON:
+		*what = "posted SC_MINIMIZE";
+		return wintest_post (hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0, "SC_MINIMIZE");
+	case HTMAXBUTTON: {
+		WINDOWPLACEMENT wp = { 0 };
+		wp.length = sizeof wp;
+		GetWindowPlacement (hwnd, &wp);
+		bool maxed = (wp.showCmd == SW_SHOWMAXIMIZED);
+		*what = maxed ? "posted SC_RESTORE" : "posted SC_MAXIMIZE";
+		return wintest_post (hwnd, WM_SYSCOMMAND,
+				     maxed ? SC_RESTORE : SC_MAXIMIZE, 0, *what);
+	}
+	default:
+		//NOTE: HTCAPTION, the borders and HTSYSMENU are gestures: dragging
+		//NOTE or resizing follows the cursor, and the system menu is a
+		//NOTE popup that would sit on the desktop with no way to dismiss.
+		_snprintf (phrase, sizeof phrase / sizeof *phrase,
+			   "%s is a gesture, which wintest does not synthesise: the "
+			   "agent desktop has no cursor, and replaying the press would "
+			   "put the app in a modal loop it cannot leave",
+			   wintest_hit_name (hit));
+		*what = phrase;
+		return 1;
+	}
 }
 
 // The child under a screen point, with the point converted to that child's
@@ -315,13 +443,26 @@ wintest_child_at (HWND hwnd, POINT screen, POINT* client)
 
 // Exported for the hit_test tool: the same mapping a click would go through,
 // so the report says where a click at this image point would actually land.
+// nc_out gets the window's WM_NCHITTEST code when the point is on the frame
+// (0 inside the client area), which is what a non-client click is posted with.
 HWND
-wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out)
+wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out,
+		  int* nc_out)
 {
 	RECT frame;
 	if (!wintest_frame_rect (hwnd, &frame)) return NULL;
 	if (frame_out) *frame_out = frame;
 	POINT screen = { frame.left + wintest_real_coord (x), frame.top + wintest_real_coord (y) };
+	if (nc_out) *nc_out = 0;
+	if (!wintest_in_client (hwnd, screen)) {
+		if (nc_out) *nc_out = wintest_nc_hit (hwnd, screen);
+		if (client_out) {
+			POINT p = screen;
+			ScreenToClient (hwnd, &p);
+			*client_out = p;
+		}
+		return hwnd;
+	}
 	POINT client;
 	HWND r = wintest_child_at (hwnd, screen, &client);
 	if (client_out) *client_out = client;
@@ -355,15 +496,26 @@ wintest_input_move (HWND hwnd, int x, int y)
 
 
 int
-wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks)
+wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
+		     const char** frame_out)
 {
 	const struct wintest_mouseent* m = wintest_mouse_lookup (button);
 	if (!m) return -1;
 	if (clicks < 1) clicks = 1;
 	if (clicks > 4) clicks = 4;
+	if (frame_out) *frame_out = NULL;
 
 	POINT screen;
 	if (!wintest_image_to_screen (hwnd, x, y, &screen)) return -1;
+	//NOTE: outside the client area the point belongs to the frame, not to a
+	//NOTE: control: the caption, its buttons and the borders are answered by
+	//NOTE: the window's own hit test, and a client click there lands on nothing.
+	if (!wintest_in_client (hwnd, screen)) {
+		const char* what = NULL;
+		int rc = wintest_nc_click (hwnd, screen, &what);
+		if (frame_out) *frame_out = what;
+		return rc;
+	}
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
 	wintest_note_point (hwnd, client);

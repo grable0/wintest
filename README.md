@@ -79,6 +79,11 @@ keyboard and screen are never touched.
   image goes out as an MCP image content block
   (`{"type":"image","data":"<base64>","mimeType":"image/png"}`) together with
   a text line stating its size, the window's real size and the scale factor.
+  The grab forces the *active* non-client paint (`WM_NCACTIVATE(TRUE)`) for its
+  duration and puts the inactive one straight back, so a capture shows the
+  title bar the way the user's desktop would rather than the grey win32k gives
+  a window that can never be this desktop's foreground; the app's own
+  activation state is never touched.
 - **Input is synthesized by posting window messages** (`WM_CHAR`,
   `WM_KEYDOWN`/`WM_KEYUP`, `WM_MOUSE*`) on the agent desktop. `SendInput`
   cannot be used: win32k only injects into the window station's *input*
@@ -179,8 +184,19 @@ for driving without coordinates:
   not up yet has no line.
 - **`hit_test`** — an image point through the same mapping a click uses: the
   child control under it (hwnd, class, title, control id, client rect in real
-  and image space) or the top-level window itself. The question behind the
-  earlier "input went nowhere" bugs: which control actually took the click.
+  and image space), the top-level window itself, or — when the point is outside
+  the client area — the frame's own `WM_NCHITTEST` code (`HTCAPTION`, `HTCLOSE`,
+  a border) with the client point it maps to. The question behind the earlier
+  "input went nowhere" bugs: what actually took the click.
+- **Frame clicks** — a click outside the client area is not a control click.
+  The caption's buttons post what they mean: `HTCLOSE` → `WM_CLOSE`,
+  `HTMINBUTTON` → `SC_MINIMIZE`, `HTMAXBUTTON` → `SC_MAXIMIZE`/`SC_RESTORE`,
+  and the reply says so. The caption and the borders are *gestures* and are
+  left alone: replaying `WM_NCLBUTTONDOWN` puts the app in DefWindowProc's
+  modal loop, which follows the cursor — and the agent desktop has no cursor,
+  so the loop never ends (measured 2026-12-23: the target thread stopped
+  answering and a probe hung until killed). Move and resize through
+  `set_window_rect`, show state through `window_state`.
 - **`get_pixel`** — the R/G/B and `#RRGGBB` at an image point, read from a
   real `PrintWindow` capture: assert colors (hue probes, themes) without
   decoding a PNG.
