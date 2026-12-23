@@ -259,7 +259,15 @@ wintest_key_lparam (WORD vk, bool up)
 static int
 wintest_post_char (HWND target, wchar_t ch)
 {
-	return wintest_post (target, WM_CHAR, (WPARAM) ch, 1, "WM_CHAR");
+	//NOTE: the lParam a TranslateMessage-produced WM_CHAR carries: repeat 1 and
+	//NOTE: the scan code of the key that made the character. Posting lParam 1
+	//NOTE: left the scan code 0, which an app reading it sees as "no key"
+	//NOTE: (measured with smoke/msglog: a translated WM_CHAR arrived with
+	//NOTE: scan=0x1E and ours with scan=0x00).
+	WORD vk = (WORD) VkKeyScanExW (ch, GetKeyboardLayout (0)) & 0xFF;
+	DWORD scan = vk && vk != 0xFF ? MapVirtualKey (vk, MAPVK_VK_TO_VSC) : 0;
+	return wintest_post (target, WM_CHAR, (WPARAM) ch,
+			     (LPARAM) (1 | (scan << 16)), "WM_CHAR");
 }
 
 static int
@@ -269,6 +277,20 @@ wintest_post_key (HWND target, WORD vk, bool down)
 			     (WPARAM) vk, wintest_key_lparam (vk, !down),
 			     down ? "WM_KEYDOWN" : "WM_KEYUP");
 }
+
+//NOTE: a typed character is posted as WM_CHAR alone, and that is deliberate —
+//NOTE: but not for the reason this used to give. The real reason: the target
+//NOTE: translates its own WM_KEYDOWN. Post the key and the character and every
+//NOTE: character arrives twice, because TranslateMessage makes a WM_CHAR of the
+//NOTE: WM_KEYDOWN on top of ours (measured 2026-12-23 with smoke/msglog: type_text
+//NOTE: "ab" put "aabb" in the edit). So the character stands for the key here,
+//NOTE: and the keys that have no character — arrows, function keys, Home/End —
+//NOTE: go as WM_KEYDOWN/WM_KEYUP pairs through wintest_post_key.
+//
+//NOTE: what that costs is the key state: an app tracking GetAsyncKeyState sees no
+//NOTE: key down while text is typed, and an app that never calls TranslateMessage
+//NOTE: gets the character with no key behind it. Both are the price of text that
+//NOTE: survives the target's keyboard layout, which is the point of posting it.
 
 
 //
@@ -471,14 +493,19 @@ wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out,
 
 //NOTE: where the wheel message lands; the agent desktop has no cursor of its
 //NOTE: own, so remember the last point the agent touched in this window.
-static POINT wintest_last_client = { 0, 0 };
+//NOTE: Screen space, not client: the point is converted into whichever window
+//NOTE: takes the wheel. Storing the client point of the child the agent clicked
+//NOTE: and posting it to the top window put it in the wrong place (measured with
+//NOTE: smoke/msglog: a click on the edit at its own (115,13) made the wheel
+//NOTE: arrive at the parent's (115,13), which is nowhere near the edit).
+static POINT wintest_last_screen;
 static HWND wintest_last_hwnd;
 
 static void
-wintest_note_point (HWND hwnd, POINT client)
+wintest_note_point (HWND hwnd, POINT screen)
 {
 	wintest_last_hwnd = hwnd;
-	wintest_last_client = client;
+	wintest_last_screen = screen;
 }
 
 
@@ -489,7 +516,7 @@ wintest_input_move (HWND hwnd, int x, int y)
 	if (!wintest_image_to_screen (hwnd, x, y, &screen)) return -1;
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
-	wintest_note_point (hwnd, client);
+	wintest_note_point (hwnd, screen);
 	return wintest_post (t, WM_MOUSEMOVE, 0,
 			     MAKELPARAM (client.x, client.y), "WM_MOUSEMOVE");
 }
@@ -518,7 +545,7 @@ wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
 	}
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
-	wintest_note_point (hwnd, client);
+	wintest_note_point (hwnd, screen);
 	//NOTE: a click says which control the agent meant: remember it so the
 	//NOTE: keys that follow go there even when the app reports no focus.
 	wintest_note_interaction (hwnd, t);
@@ -609,7 +636,7 @@ wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2, const char* butto
 
 	POINT from_client;
 	HWND src = wintest_child_at (hwnd, a.from_screen, &from_client);
-	wintest_note_point (hwnd, from_client);
+	wintest_note_point (hwnd, a.from_screen);
 	//NOTE: the press point's child is what the agent grabbed: remember it for
 	//NOTE: the keys that may follow (see wintest_note_interaction).
 	wintest_note_interaction (hwnd, src);
@@ -621,12 +648,31 @@ int
 wintest_input_scroll (HWND hwnd, int delta)
 {
 	if (!delta) return 0;
-	// The wheel lands on the named window, at the last point the agent
-	// touched there (or the origin) — the agent desktop has no cursor.
-	POINT pt = { 0, 0 };
-	if (wintest_last_hwnd == hwnd) pt = wintest_last_client;
+	// The wheel lands where the pointer would be — the last point the agent
+	// touched in this window, or the window itself when it has not touched one —
+	// at a point in *that* window's client space. The agent desktop has no
+	// cursor, so there is nothing else to ask.
+	//
+	//NOTE: routed to the child under the point, like a real wheel event: the
+	//NOTE: list under the wheel is the thing that scrolls, and a WM_MOUSEWHEEL
+	//NOTE: posted to the top window never reaches it.
+	RECT rc;
+	GetClientRect (hwnd, &rc);
+	HWND target = hwnd;
+	POINT pt = { rc.right / 2, rc.bottom / 2 };	//NOTE: no pointer: the middle.
+	if (wintest_last_hwnd == hwnd) {
+		POINT client;
+		HWND t = wintest_child_at (hwnd, wintest_last_screen, &client);
+		RECT trc;
+		if (GetClientRect (t, &trc) && PtInRect (&trc, client)) {
+			target = t;
+			pt = client;
+		}
+		//NOTE: a remembered point outside its window's client rect would be
+		//NOTE: an out-of-spec wheel message, so the middle stands in for it.
+	}
 	DWORD data = (DWORD) ((INT) delta * WHEEL_DELTA);
-	return wintest_post (hwnd, WM_MOUSEWHEEL,
+	return wintest_post (target, WM_MOUSEWHEEL,
 			     (WPARAM) (data << 16),
 			     MAKELPARAM (pt.x, pt.y), "WM_MOUSEWHEEL");
 }
@@ -637,11 +683,15 @@ wintest_input_type_text (HWND hwnd, const char* text)
 {
 	if (!text || !*text) return 0;
 	wchar_t wbuf[4096];
+	//NOTE: -1 makes MultiByteToWideChar return the length *with* the terminator,
+	//NOTE: so the loop stops at wn - 1: posting the NUL sent a WM_CHAR 0x0000
+	//NOTE: after the text (measured with smoke/msglog), which a control that
+	//NOTE: appends what it is given puts in the middle of its string.
 	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf,
 				      (int) sizeof wbuf / sizeof *wbuf - 1);
 	if (wn <= 0) return -1;
 	HWND target = wintest_key_target (hwnd);
-	for (int i = 0; i < wn; i++) {
+	for (int i = 0; i < wn - 1; i++) {
 		int rc = wintest_post_char (target, wbuf[i]);
 		if (rc) return rc;
 		Sleep (5);	//NOTE: let text controls interleave naturally.

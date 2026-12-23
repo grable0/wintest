@@ -100,7 +100,25 @@ keyboard and screen are never touched.
   desktop. A drag belongs to the child that took the press for its
   whole path (capture semantics, like `SetCapture`): every move and the
   release land on that child, even when the path crosses other controls or
-  leaves the window.
+  leaves the window. The wheel lands on the control under the point the agent
+  last touched in that window — the list under the wheel is the thing that
+  scrolls — at a point in *that* control's client space, or in the middle of
+  the window when nothing was touched yet.
+  Every message is checked against the spec by `smoke/msglog`, a probe window
+  that logs what it and its children receive; three defects were found and
+  fixed that way (2026-12-23): a trailing `WM_CHAR 0x0000` after typed text,
+  a remembered point kept in the child's coordinate space and replayed against
+  the parent, and a `WM_CHAR` whose scan code was 0.
+- **Typed characters go as `WM_CHAR` alone, and that is deliberate.** The
+  target translates its own `WM_KEYDOWN`: post the key *and* the character and
+  every character arrives twice, because `TranslateMessage` makes a `WM_CHAR`
+  of the `WM_KEYDOWN` on top of ours (measured: `type_text` "ab" put "aabb" in
+  the edit). So the character stands for the key, with the scan code a real
+  translated `WM_CHAR` would carry; the keys that have no character — arrows,
+  function keys, Home/End — go as `WM_KEYDOWN`/`WM_KEYUP` pairs. What that
+  costs is the key state: an app tracking `GetAsyncKeyState` sees no key down
+  while text is typed, which is the price of text that survives the target's
+  keyboard layout.
 - **Text extraction** reads the window title, child-control texts
   (`EnumChildWindows` + `WM_GETTEXT`) and a UI Automation name/value peek.
 - `shutdown` closes every launched app (WM_CLOSE, then terminate survivors),
@@ -144,8 +162,8 @@ The agent works entirely in **screenshot-pixel space**:
 | `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space) |
 | `mouse_click` | `hwnd*`, `x*`, `y*` (image point), `button` (left/right/middle), `clicks` (1 or 2) |
 | `mouse_drag` | `hwnd*`, `x1*`, `y1*`, `x2*`, `y2*` (image points), `button`, `duration_ms` (default 300) |
-| `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up) |
-| `type_text` | `hwnd*`, `text*` (UTF-8) |
+| `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up; lands on the control under the last point touched in that window) |
+| `type_text` | `hwnd*`, `text*` (UTF-8; one `WM_CHAR` per character, with the scan code of the key that made it) |
 | `press_keys` | `keys*` (array of key names, pressed in order, released in reverse) |
 | `set_window_rect` | `hwnd*`, `x`, `y` (new top-left, screen space, scaled — both or neither), `width`, `height` (scaled pixels — both or neither); at least one pair |
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`; front switches the desktop's active window, a z-order reorder may not commit) |
@@ -367,6 +385,39 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   screenshot → close (verifies the
   window is gone) → shutdown (verifies exit 0). It never touches the user's
   desktop.
+- `make msglog` — builds `smoke/msglog/msglog.exe`, the **message-conformance
+  probe**. It shows one control of each kind an agent aims at (button, edit,
+  slider, list, check, combo) inside a normal frame, subclasses itself and
+  every child, and logs each message it receives: sequence, wall clock,
+  milliseconds since start, the gap since the previous message, the destination
+  (`top`, `edit#102`), the message by name, its parameters decoded for their
+  kind, and the physical button/key state at delivery. Messages that do not add
+  up are marked `<<WARN` and collected for the summary: a client mouse message
+  whose point is outside the receiving window's client rect (the wrong
+  coordinate space, or a frame point posted as a client click), a non-client
+  message whose point is off the virtual screen or inside the client rect, a
+  hit code outside the `HT*` vocabulary, a `WM_COMMAND`/`WM_NOTIFY` from a
+  control that is not ours, a `WM_CHAR` carrying a C1 control or a surrogate
+  half, a wheel delta that is not a multiple of `WHEEL_DELTA`. The summary
+  reduces the timings to min/mean/max per kind — move-to-move (a real hover is
+  8–16 ms), press-to-release (a real click is held 50–150 ms), key-to-key
+  (real typing is 50–200 ms) — and counts the presses that arrived with no
+  physical state behind them, which is what a posted message always does.
+
+  Run it by hand to see what a real interaction looks like, then drive the same
+  window through wintest and compare the numbers:
+
+  ```powershell
+  smoke\msglog\msglog.exe --log="$env:TEMP\msglog.log"
+  ```
+
+  With a console attached the log also prints as it goes; without `--log=` and
+  without a console it writes `%TEMP%\msglog.log`, and the header says where.
+  Driving it: `launch` it with `--log=`, then
+  `mouse_click`/`mouse_drag`/`mouse_scroll`/`type_text`/`press_keys` over the
+  controls and the frame, and read the log — one line per message, so a click
+  that lands on the wrong control, in the wrong space, or at a rhythm no hand
+  has is visible at a glance.
 
 ## Limitations
 
@@ -409,5 +460,8 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   `capture.c` (PrintWindow capture + PNG), `text.c` (text extraction),
   `rec.c` (the capture recorder), `tools.c` (the MCP tool layer).
 - `mcpc/` — vendored MCP protocol library.
-- `smoke/` — the end-to-end smoke driver.
+- `smoke/` — the end-to-end smoke driver, and the manual-verification targets:
+  `anim` (a moving window), `huewin` (a slider that paints the window), `pad`
+  (the SDL2 gamepad game), `gfx/` (the renderers), and `msglog/` (the
+  message-conformance probe).
 - `tst/` — unit tests.

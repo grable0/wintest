@@ -178,6 +178,16 @@ smoke/gfx/clip.mp4:
 	    -i testsrc2=size=640x480:rate=30 -t 10 -c:v libx264 \
 	    -pix_fmt yuv420p -movflags +faststart $@
 
+#NOTE: the message-conformance probe: a window of one control per kind, logging
+#NOTE: every message it and its children receive, decoded and checked against
+#NOTE: the coordinate space and intent a synthesized message must have. It has
+#NOTE: its own makefile (it needs -mwindows and comctl32), so recurse.
+MSGLOG_DIR := smoke/msglog
+MSGLOG_BIN := $(MSGLOG_DIR)/msglog.exe
+
+msglog:
+	$(MAKE) -C $(MSGLOG_DIR)
+
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -195,7 +205,7 @@ release:
 	$(MAKE) OPT="-O2 -s" $(BIN)
 
 clean:
-	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) smoke/gfx/clip.mp4
+	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) smoke/gfx/clip.mp4
 
 help:
 	@echo "wintest targets:"
@@ -203,6 +213,7 @@ help:
 	@echo "  test     build and run every tst/test*.c unit test"
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
+	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
@@ -212,4 +223,4 @@ help:
 
 -include $(DEP)
 
-.PHONY: all test smoke anim pad gfx vpad release clean help
+.PHONY: all test smoke anim pad gfx vpad msglog release clean help
