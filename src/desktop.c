@@ -12,6 +12,19 @@ HDESK wintest_desktop;
 double wintest_scale = 1.0;
 const wchar_t* wintest_desktop_name = WINTEST_DESKTOP_NAME;
 
+//NOTE: window-station context, read once at init. The desktop is created on
+//NOTE: the process's current window station and launched apps inherit it; off
+//NOTE: the interactive station (service, ssh, another session, an
+//NOTE: elevation-mismatched client) children die at user32 init (0xC0000142)
+//NOTE: or never show a window (MS KB 184802). Logged and warned about, and
+//NOTE: used to qualify si.lpDesktop below.
+static wchar_t wintest_station_name[64];
+//NOTE: the si.lpDesktop string: station-qualified "<station>\<desktop>", or
+//NOTE: the bare desktop name when the station name is unavailable. Verified
+//NOTE: equivalent on Win11 (probe: 300/300 bare, 100/100 qualified), but the
+//NOTE: qualified form leaves no name-resolution ambiguity.
+static wchar_t wintest_lp_desktop[160];
+
 // Launched process table, filled by launch jobs on the agent thread and read
 // by cleanup on the server thread once the queue is idle. The handles stay
 // open so the agent thread can watch them: a launched app that exits or
@@ -38,6 +51,7 @@ static struct wintest_job wjob;
 static bool wjob_pending;
 static bool wagent_dead;		// agent thread died (desktop attach failed)
 static bool wagent_exit;		// agent thread left on purpose (session closed)
+static char wagent_dead_msg[256];	// why the agent thread died; "" while healthy
 static CRITICAL_SECTION wjob_cs;
 static HANDLE wjob_work;		// server -> agent: a job was posted
 static HANDLE wjob_done;		// agent -> server: the job finished
@@ -99,8 +113,15 @@ wintest_agent_main (void* arg)
 {
 	(void) arg;
 	if (!SetThreadDesktop (wintest_desktop)) {
-		fprintf (stderr, "wintest: agent thread cannot attach to the desktop (err %lu)\n",
-			 (unsigned long) GetLastError ());
+		//NOTE: keep the reason for the tool layer: without it every later
+		//NOTE: call fails with an empty message and no cause (the job never
+		//NOTE: runs, so nothing else can report this).
+		DWORD err = GetLastError ();
+		snprintf (wagent_dead_msg, sizeof wagent_dead_msg,
+			  "agent thread cannot attach to the desktop (err %lu)",
+			  (unsigned long) err);
+		fputs (wagent_dead_msg, stderr);
+		fputc ('\n', stderr);
 		EnterCriticalSection (&wjob_cs);
 		wagent_dead = true;
 		LeaveCriticalSection (&wjob_cs);
@@ -122,6 +143,24 @@ wintest_agent_main (void* arg)
 		LeaveCriticalSection (&wjob_cs);
 		if (job.fn == NULL)		// quit request
 			break;
+		//NOTE: jobs must run on the agent desktop. Nothing here switches
+		//NOTE: it, but a lost attachment would silently act on the wrong
+		//NOTE: desktop; re-check per job and repair rather than trust.
+		if (GetThreadDesktop (GetCurrentThreadId ()) != wintest_desktop) {
+			if (!SetThreadDesktop (wintest_desktop)) {
+				DWORD err = GetLastError ();
+				snprintf (wagent_dead_msg, sizeof wagent_dead_msg,
+					  "agent thread lost the desktop and cannot re-attach (err %lu)",
+					  (unsigned long) err);
+				fputs (wagent_dead_msg, stderr);
+				fputc ('\n', stderr);
+				EnterCriticalSection (&wjob_cs);
+				wagent_dead = true;
+				LeaveCriticalSection (&wjob_cs);
+				break;
+			}
+			fprintf (stderr, "wintest: agent thread was off the agent desktop; re-attached\n");
+		}
 		job.rc = job.fn (job.arg);
 		wintest_keep_focus ();
 		EnterCriticalSection (&wjob_cs);
@@ -183,6 +222,16 @@ wintest_agent_run (wintest_jobfn fn, void* arg)
 }
 
 
+// Why the agent thread died (SetThreadDesktop or re-attach failure), or ""
+// while it is healthy. The tool layer prints this when a job could not run:
+// the job never executes, so nothing else can report the cause.
+const char*
+wintest_agent_dead_reason (void)
+{
+	return wagent_dead_msg;
+}
+
+
 //
 //	desktop lifecycle
 //
@@ -193,9 +242,64 @@ wintest_desktop_open (void)
 	HDESK dsk = CreateDesktopW (wintest_desktop_name, NULL, NULL, 0, DESKTOP_ALL_ACCESS, NULL);
 	if (dsk) return dsk;
 	//NOTE: a crashed earlier run may have left the desktop behind (with orphan
-	//NOTE: windows on it); reuse it so those windows stay controllable.
+	//NOTE: windows on it); reuse it so those windows stay controllable. Say so:
+	//NOTE: a leftover desktop also means the name is not unique to this run.
 	if (GetLastError () != ERROR_ALREADY_EXISTS) return NULL;
+	fprintf (stderr, "wintest: desktop '%ls' already exists (leftover from an earlier run); reusing it\n",
+		 wintest_desktop_name);
 	return OpenDesktopW (wintest_desktop_name, 0, FALSE, DESKTOP_ALL_ACCESS);
+}
+
+
+// Build the si.lpDesktop string: the station-qualified "<station>\<desktop>"
+// when the station name is known, the bare "<desktop>" otherwise (a bare name
+// resolves on the child's inherited station, which is the parent's). 0 success,
+// -1 when the result does not fit in cap wchars (dst untouched). Exported for
+// the unit test.
+int
+wintest_make_lpdesktop (wchar_t* dst, size_t cap, const wchar_t* station, const wchar_t* desktop)
+{
+	if (!dst || !desktop || cap == 0) return -1;
+	const wchar_t* st = (station && *station) ? station : NULL;
+	size_t need = st ? wcslen (st) + 1 + wcslen (desktop) + 1 : wcslen (desktop) + 1;
+	if (need > cap) return -1;
+	if (st)
+		swprintf (dst, cap, L"%ls\\%ls", st, desktop);
+	else
+		wcscpy (dst, desktop);
+	return 0;
+}
+
+
+// Read the process's window station into wintest_station_name, log it with the
+// session id, and warn when it is not the interactive WinSta0: off that station
+// launched apps fail to initialize (0xC0000142) or never show windows, and the
+// failure looks like "launch sometimes does not start the process" depending on
+// which context started the server. Warn, do not fail: exotic setups stay
+// possible. Then build wintest_lp_desktop for si.lpDesktop.
+static void
+wintest_station_check (void)
+{
+	HWINSTA sta = GetProcessWindowStation ();
+	wchar_t stname[256] = { 0 };
+	if (sta && GetUserObjectInformationW (sta, UOI_NAME, stname, sizeof stname, NULL)) {
+		swprintf (wintest_station_name, sizeof wintest_station_name / sizeof *wintest_station_name,
+			  L"%ls", stname);	//NOTE: truncated if > 63, as the log allows
+		DWORD sid = 0;
+		ProcessIdToSessionId (GetCurrentProcessId (), &sid);
+		fprintf (stderr, "wintest: window station '%ls', session %lu\n",
+			 wintest_station_name, (unsigned long) sid);
+		if (wcscmp (stname, L"WinSta0") != 0)
+			fprintf (stderr, "wintest: WARNING: '%ls' is not the interactive window station "
+				 "(WinSta0); launched apps may fail to initialize (0xC0000142) "
+				 "or never show windows\n", wintest_station_name);
+	}
+	if (wintest_make_lpdesktop (wintest_lp_desktop,
+				    sizeof wintest_lp_desktop / sizeof *wintest_lp_desktop,
+				    wintest_station_name, wintest_desktop_name))
+		//NOTE: cannot happen with names this short (63 + 63 + 2 < 160),
+		//NOTE: but never hand CreateProcess an empty lpDesktop.
+		wcscpy (wintest_lp_desktop, wintest_desktop_name);
 }
 
 
@@ -212,6 +316,7 @@ wintest_desktop_init (void)
 			 wintest_desktop_name, (unsigned long) GetLastError ());
 		return -1;
 	}
+	wintest_station_check ();
 	//NOTE: kill-on-close job: every launched app is assigned to it, so when
 	//NOTE: this server dies the kernel kills the apps with it. The handle is
 	//NOTE: kept open for the whole life on purpose — closing it early would
@@ -501,6 +606,7 @@ struct wintest_launch_args {
 	const char* cwd;
 	int wait_ms;
 	DWORD pid;
+	DWORD exit_code;		// when the child exited before showing a window
 };
 
 // Quote one command-line token the CreateProcess way: always quoted when it
@@ -594,8 +700,9 @@ wintest_launch_job (void* arg)
 	//NOTE: without this the child lands on the Default desktop even when the
 	//NOTE: calling thread is attached to the agent desktop (verified on Win11:
 	//NOTE: calling-thread inheritance is NOT honored by CreateProcessW here).
-	//NOTE: lpDesktop is non-const in the SDK; we never write through it.
-	si.lpDesktop = (LPWSTR) wintest_desktop_name;
+	//NOTE: lpDesktop is non-const in the SDK; we never write through it. The
+	//NOTE: station-qualified name leaves no resolution ambiguity.
+	si.lpDesktop = (LPWSTR) wintest_lp_desktop;
 	PROCESS_INFORMATION pi = { 0 };
 	//NOTE: called from the agent thread, so the child and its primary thread
 	//NOTE: inherit the agent desktop — that is the whole point.
@@ -603,9 +710,12 @@ wintest_launch_job (void* arg)
 	if (!ok) {
 		DWORD err = GetLastError ();
 		//NOTE: the command line in the message: "file not found" is only
-		//NOTE: actionable knowing which file was not found.
-		fprintf (stderr, "wintest: CreateProcess failed (err %lu) for '%ls'\n",
-			 (unsigned long) err, wcmd);
+		//NOTE: actionable knowing which file was not found. The desktop and
+		//NOTE: station name: an access/desktop failure is only diagnosable
+		//NOTE: knowing which desktop the child was pointed at.
+		fprintf (stderr, "wintest: CreateProcess failed (err %lu) for '%ls' "
+			 "(lpDesktop '%ls')\n",
+			 (unsigned long) err, wcmd, wintest_lp_desktop);
 		free (wcmd);
 		free (wcwd);
 		return -(int) err;	//NOTE: negative rc carries the Win32 error.
@@ -647,6 +757,14 @@ wintest_launch_job (void* arg)
 		wintest_pump ();
 	} while (GetTickCount64 () < deadline);
 
+	if (exited) {
+		//NOTE: the exit code is the signature of a failed launch: 0xC0000142
+		//NOTE: means the child could not initialize on this desktop (window
+		//NOTE: station/desktop access, or desktop-heap exhaustion — MS KB
+		//NOTE: 184802), not that it is a stub. Hand it to the caller.
+		GetExitCodeProcess (pi.hProcess, &la->exit_code);
+	}
+
 	//NOTE: one last look before calling it a timeout: the window can land
 	//NOTE: while the loop sleeps or pumps other jobs, and reporting a timeout
 	//NOTE: for a window that is already up is the launch wait's one false alarm.
@@ -681,12 +799,14 @@ wintest_launch_job (void* arg)
 
 int
 wintest_launch (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		int wait_ms, DWORD* pid_out)
+		int wait_ms, DWORD* pid_out, DWORD* exit_code_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0 };
 	int rc = wintest_agent_run (wintest_launch_job, &la);
 	if (pid_out) *pid_out = la.pid;
-	return rc;	// 0 window found, 1 timed out, negative: -Win32Error
+	if (exit_code_out) *exit_code_out = la.exit_code;
+	return rc;	// 0 window found, 1 timed out, 2 exited without a window,
+			//NOTE: negative: -Win32Error from CreateProcess.
 }
 
 
@@ -694,11 +814,12 @@ wintest_launch (const char* path, const char* const* args, size_t nargs, const c
 //NOTE: thread (the job queue is single-slot, so nesting would deadlock-fail).
 int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		      int wait_ms, DWORD* pid_out)
+		      int wait_ms, DWORD* pid_out, DWORD* exit_code_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0 };
 	int rc = wintest_launch_job (&la);
 	if (pid_out) *pid_out = la.pid;
+	if (exit_code_out) *exit_code_out = la.exit_code;
 	return rc;
 }
 

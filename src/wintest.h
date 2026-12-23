@@ -116,6 +116,17 @@ extern int wintest_agent_run (wintest_jobfn fn, void* arg);
 // Drain pending window messages (foreground changes settle while a job waits).
 extern void wintest_pump (void);
 
+// Why the agent thread died (desktop attach failed), or "" while healthy. The
+// tool layer prints this when wintest_agent_run fails without running a job:
+// the job never executes, so nothing else can report the cause.
+extern const char* wintest_agent_dead_reason (void);
+
+// Build the si.lpDesktop string: station-qualified "<station>\<desktop>" when
+// the station name is known, the bare "<desktop>" otherwise. 0 success, -1
+// when the result does not fit in cap wchars (dst untouched). For tests.
+extern int wintest_make_lpdesktop (wchar_t* dst, size_t cap, const wchar_t* station,
+				   const wchar_t* desktop);
+
 
 //
 //	desktop lifecycle, launch, enumeration (desktop.c)
@@ -151,13 +162,16 @@ extern bool wintest_window_shows (HWND hwnd);
 // (the process exiting first ends the wait early). On success *pid_out gets
 // the child pid; 0 = window found, 1 = timed out (the app may simply be slow
 // or spawn its window in another process), 2 = the process exited without
-// ever showing a window, negative = -Win32Error from CreateProcess.
+// ever showing a window — *exit_code_out (when given) carries its exit code:
+// 0xC0000142 there means the child could not initialize on the desktop
+// (window-station/desktop access or desktop-heap exhaustion, MS KB 184802),
+// negative = -Win32Error from CreateProcess.
 extern int wintest_launch (const char* path, const char* const* args, size_t nargs,
-			   const char* cwd, int wait_ms, DWORD* pid_out);
+			   const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out);
 
 // Same, for callers already running on the agent thread (no job post).
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
-				 const char* cwd, int wait_ms, DWORD* pid_out);
+				 const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out);
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).

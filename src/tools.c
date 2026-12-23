@@ -48,6 +48,19 @@ errf (mcpc_ucbr_t* ucbr, const char* fmt, ...)
 }
 
 
+// When wintest_agent_run fails without the job ever running (the agent thread
+// died, or the queue was busy), the job's text buffer stays empty and the
+// client would get silence. Give it the cause instead.
+static void
+agent_failure_text (char* text, size_t cap, int rc)
+{
+	if (rc >= 0 || text[0] != '\0')
+		return;
+	const char* why = wintest_agent_dead_reason ();
+	snprintf (text, cap, "failed: %s", why[0] ? why : "agent thread unavailable");
+}
+
+
 // One window line with dual geometry: the scaled-space rect the agent works
 // in, and the real-pixel rect, plus the session scale. The exe base name of
 // the owning process comes along ("" unreadable prints as (unknown)).
@@ -451,6 +464,7 @@ struct wintest_launch_job {
 	const char* cwd;
 	int wait_ms;
 	DWORD pid;
+	DWORD exit_code;		// when the child exited before showing a window
 	char text[2048];
 };
 
@@ -460,7 +474,7 @@ wintest_launch_run (void* a)
 {
 	struct wintest_launch_job* j = (struct wintest_launch_job*) a;
 	int rc = wintest_launch_agent (j->path, (const char* const*) j->args.v, j->args.n, j->cwd,
-				       j->wait_ms, &j->pid);
+				       j->wait_ms, &j->pid, &j->exit_code);
 	if (rc < 0) {
 		snprintf (j->text, sizeof j->text, "launch failed: CreateProcess error %d", -rc);
 		return -1;
@@ -468,12 +482,22 @@ wintest_launch_run (void* a)
 	if (rc == 0)
 		snprintf (j->text, sizeof j->text, "launched pid=%u, window is up",
 			  (unsigned) j->pid);
-	else if (rc == 2)
+	else if (rc == 2) {
 		snprintf (j->text, sizeof j->text,
-			  "launched pid=%u but the process exited without showing a window; it is "
-			  "probably a stub or a launcher whose real app needs a desktop we cannot "
-			  "provide", (unsigned) j->pid);
-	else
+			  "launched pid=%u but the process exited without showing a window "
+			  "(exit code 0x%08lx); it is probably a stub or a launcher whose real "
+			  "app needs a desktop we cannot provide",
+			  (unsigned) j->pid, (unsigned long) j->exit_code);
+		//NOTE: 0xC0000142 is the signature of a desktop that the child
+		//NOTE: could not initialize on (window-station/desktop access, or
+		//NOTE: desktop-heap exhaustion — MS KB 184802), not a stub app.
+		if (j->exit_code == 0xC0000142)
+			strncat (j->text,
+				  "\nexit code 0xC0000142: the process could not initialize on "
+				  "this desktop — a window-station/desktop access or "
+				  "desktop-heap problem (MS KB 184802), not a stub app.",
+				  sizeof j->text - strlen (j->text) - 1);
+	} else
 		snprintf (j->text, sizeof j->text,
 			  "launched pid=%u but no window appeared within %d ms; the process may "
 			  "still be starting or may spawn its window in another process",
@@ -507,7 +531,7 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (wait_ms < 0) wait_ms = 0;
 	if (wait_ms > 20000) wait_ms = 20000;
 
-	struct wintest_launch_job j = { path, { NULL, 0, 0 }, NULL, wait_ms, 0, { 0 } };
+	struct wintest_launch_job j = { path, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, { 0 } };
 	if (mcpc_tool_has_tpropval (tool, "args")) {
 		if (!parse_str_array (tool, ucbr, "args", &j.args)) return;
 	}
@@ -534,6 +558,7 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
+	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	for (size_t i = 0; i < j.args.n; i++) free (j.args.v[i]);
 	free (j.args.v);
@@ -574,7 +599,8 @@ list_windows_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	(void) tool;
 	struct wintest_list_job j = { { 0 } };
-	wintest_agent_run (wintest_list_run, &j);
+	int rc = wintest_agent_run (wintest_list_run, &j);
+	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 }
 
@@ -633,6 +659,7 @@ wait_for_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	int rc = wintest_agent_run (wintest_wait_run, &j);
+	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(no match)");
 }
@@ -1086,6 +1113,7 @@ hit_test_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		      (unsigned long long) (intptr_t) hwnd);
 		return;
 	}
+	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(hit test failed)");
 }
@@ -1144,6 +1172,7 @@ get_pixel_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		      (unsigned long long) (intptr_t) hwnd);
 		return;
 	}
+	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(pixel read failed)");
 }

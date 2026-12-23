@@ -282,17 +282,48 @@ context cannot be opened, so two servers at different integrity levels need
 different names.
 
 The server logs its lifecycle to stderr: the pid and desktop at startup, the
-front window it is keeping active, every launched app exiting or crashing
-(with its exit code), and the loop ending (stdin EOF, `shutdown`, or the
-last-app-exit stop hook).
+window station and session it runs on, the front window it is keeping active,
+every launched app exiting or crashing (with its exit code), and the loop
+ending (stdin EOF, `shutdown`, or the last-app-exit stop hook).
+
+## Troubleshooting: launches that do not start
+
+`launch` can fail to start a process for reasons that are about *context*, not
+timing — there is no wait needed after `CreateDesktop` (it is synchronous in
+the object manager, and the agent thread attaches before the first job runs).
+The documented failure modes (MS KB 184802) are access-related:
+
+- **Wrong window station.** wintest creates its desktop on the window station
+  of the process that started it. If the MCP client starts the server from a
+  service, an ssh session, or an elevated context that does not match the
+  user's, the desktop exists but apps launched onto it either die during
+  user32 initialization — exit code `0xC0000142`, which `launch` now reports
+  explicitly — or never show a window. The startup log names the window
+  station and session, and warns when it is not the interactive `WinSta0`;
+  check those lines first.
+- **Desktop ownership across security contexts.** A desktop name already owned
+  by a process at another integrity level cannot be opened (`ERROR_ACCESS_DENIED`
+  at startup); `--desktop=NAME` picks another one.
+- **A leftover desktop.** If a crashed run left the desktop behind, the next
+  server whose pid matches reuses it and says so in the log; windows on it
+  belong to the old session.
+- **Dead agent thread.** If the agent thread cannot attach to the desktop at
+  startup, every tool call fails with the recorded reason (`failed: agent
+  thread cannot attach to the desktop (err N)`) instead of silence; restart the
+  server.
+
+A `CreateProcess` failure is never retried blindly: every documented cause is
+deterministic for a given context, and the stderr line now carries the command
+line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
 
 ## Testing
 
 - `make test` — unit tests: the scale mapping (including the invariant that
   a scaled bitmap's dimensions equal the reported scaled dimensions), the PNG
   codec round-trip (decoded with libpng, orientation pinned), the key name
-  table, and the launch command-line builder (UTF-16 termination, path slash
-  normalization, argument quoting).
+  table, the launch command-line builder (UTF-16 termination, path slash
+  normalization, argument quoting), and the `lpDesktop` builder (station-
+  qualified form, bare-name fallback, truncation safety).
 - `make smoke` — the interactive driver (`smoke/smoke.c`) spawns
   `wintest.exe`, speaks JSON-RPC over anonymous pipes, checks every tool name
   in `tools/list`, and exercises the surface against `charmap` on the agent
