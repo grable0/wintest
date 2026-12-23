@@ -505,6 +505,20 @@ wintest_launch_run (void* a)
 				  "this desktop — a window-station/desktop access or "
 				  "desktop-heap problem (MS KB 184802), not a stub app.",
 				  sizeof j->text - strlen (j->text) - 1);
+		//NOTE: any other STATUS code is a fault inside the process it started
+		//NOTE: (an access violation, heap corruption, ...), so blaming the
+		//NOTE: desktop would send the reader the wrong way. This box's IFEO
+		//NOTE: notepad shim lands here: it corrupts its own command-line copy
+		//NOTE: before it can start the editor.
+		else if (j->exit_code >= 0xC0000000u) {
+			char extra[192];
+			snprintf (extra, sizeof extra,
+				  "\nexit code 0x%08lx is a fault inside the launched process "
+				  "itself (access violation, heap corruption or similar), not a "
+				  "desktop problem: nothing it spawned was left running.",
+				  (unsigned long) j->exit_code);
+			strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
+		}
 	} else {
 		snprintf (j->text, sizeof j->text,
 			  "launched pid=%u but no window appeared within %d ms; the process may "
