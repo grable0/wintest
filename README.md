@@ -36,20 +36,21 @@ keyboard and screen are never touched.
   that name on purpose (test drivers rely on it); a name already owned by a
   process in another security context (elevated vs normal) cannot be opened
   (`ERROR_ACCESS_DENIED`).
-- **The session ends with its last app.** While apps launched by this server
-  are running, the session is valid; the agent thread watches the handles of
-  every process of every launched tree while idle, and when the last one exits
-  or crashes the desktop is cleaned up and the server stops — so an agent never
-  drives a session whose apps are all gone. A launcher that exits after spawning
-  does not end the session under the app it started. One app exiting on its own
-  does not tear down its siblings: a multi-app session survives a single exit,
-  and the exit is logged with its code. The reverse holds too: every launched
-  child is assigned to a job object (nested in the session job) with
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if this server dies (crash, kill, EOF)
-  the kernel kills its apps with it —
-  including any that looked healthy a moment ago. Consequence for clients:
-  after the last app exits, the next MCP call sees the server gone; call
-  `launch` again to start a new session.
+- **The session ends with its last app; the server does not.** The agent thread
+  watches the handles of every process of every launched tree while idle, and
+  when the last one exits or crashes the session's state is dropped — launch
+  jobs, the process tree, the window set, the front-window memory — while the
+  desktop stays and the server keeps serving. The next `launch` starts a fresh
+  session on that same desktop, so an agent can launch, close the app and launch
+  again without anything restarting the server. A launcher that exits after
+  spawning does not end the session under the app it started, and one app
+  exiting on its own does not tear down its siblings: a multi-app session
+  survives a single exit, and the exit is logged with its code. What ends the
+  server is stdin EOF, the `shutdown` tool, or a crash. The reverse holds too:
+  every launched child is assigned to a job object (nested in the session job)
+  with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if this server dies (crash,
+  kill, EOF) the kernel kills its apps with it — including any that looked
+  healthy a moment ago.
 - **The window set is the apps', and something is always active.**
   `list_windows` (and the window list `launch` returns) is scoped to the members
   of every launch's job object — the launched process plus everything it spawned,
@@ -254,8 +255,8 @@ ends it with everything at once (a single still grab is just `screenshot`):
   (`event 2: t=+1200 ms, mouse_click, hwnd=…, x=100 y=200 …, rc=0, frames
   3(before) 4(after)`), and a totals line.
 - **Lifecycle caveat**: a running recording dies with the session — its frames
-  are lost when the last launched app exits or the server stops. Call
-  `capture_stop` before that.
+  are lost when the last launched app exits (the session resets under it) or
+  when the server stops. Call `capture_stop` before that.
 
 ## Build
 

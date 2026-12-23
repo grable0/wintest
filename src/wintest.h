@@ -146,11 +146,11 @@ extern int wintest_desktop_init (void);
 // close the desktop. Idempotent.
 extern void wintest_desktop_cleanup (void);
 
-// Set by main.c to a function that stops the mcpc server. The agent thread
-// calls it when the last process of any launched tree exits or crashes (so the
-// session ends with its app, launchers included), and the kill-on-close job
-// makes the server's death end the app.
-extern void (*wintest_session_exit) (void);
+// Drop the session's state when its last app exits or crashes: the launch jobs
+// and their trees go, the desktop stays. The server keeps serving, so the next
+// launch starts a fresh session on the same desktop instead of finding a dead
+// server. The kill-on-close job still makes the server's death end the app.
+extern void wintest_session_reset (void);
 
 // The agent desktop's name: WINTEST_DESKTOP_NAME unless --desktop= overrode
 // it. A name another security context already owns cannot be opened (err 5),

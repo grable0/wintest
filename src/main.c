@@ -36,18 +36,6 @@ usage (FILE* f)
 }
 
 
-// The server instance the session-exit hook stops; set in main before serving.
-static mcpc_server_t* wintest_sv;
-
-// Session-exit hook for the agent thread (desktop.c): stop the server so the
-// session ends when a launched app exits or crashes.
-static void
-wintest_session_stop (void)
-{
-	mcpc_server_stop (wintest_sv);
-}
-
-
 int
 main (int argc, char** argv)
 {
@@ -136,10 +124,6 @@ main (int argc, char** argv)
 		wintest_desktop_cleanup ();
 		return 1;
 	}
-	//NOTE: the app-exit watcher (desktop.c) stops the server from the agent
-	//NOTE: thread through this hook; set before the first launch can happen.
-	wintest_sv = sv;
-	wintest_session_exit = wintest_session_stop;
 	mcpc_server_set_name (sv, "wintest", 7);
 	mcpc_server_set_version (sv, "0.1.0");
 	mcpc_server_set_title (sv, "wintest — Windows apps on a private desktop");
@@ -152,8 +136,9 @@ main (int argc, char** argv)
 	}
 
 	mcpc_errcode_t rc = mcpc_server_start (sv);
-	//NOTE: lifecycle log: the loop ends on stdin EOF, on the shutdown tool, or
-	//NOTE: on the app-exit stop hook; knowing which happened matters in prod.
+	//NOTE: lifecycle log: the loop ends on stdin EOF or on the shutdown tool —
+	//NOTE: not when the launched apps exit, which only ends the session state;
+	//NOTE: knowing which happened matters in prod.
 	fprintf (stderr, "wintest: server loop ended (rc %d)\n", (int) rc);
 	mcpc_server_close (sv);
 	fprintf (stderr, "wintest: server closed; cleaning the desktop\n");

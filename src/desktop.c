@@ -28,14 +28,18 @@ static wchar_t wintest_lp_desktop[160];
 
 // Launched process table, filled by launch jobs on the agent thread and read
 // by cleanup on the server thread once the queue is idle. The handles stay
-// open so the agent thread can watch them: a launched app that exits or
-// crashes closes the whole session (the server stops), and the kill-on-close
-// job below does the reverse (a dead server kills its apps).
+// open so the agent thread can watch them: when the last of them exits the
+// session is reset and the server keeps serving (wintest_session_reset), and
+// the kill-on-close job below does the reverse (a dead server kills its apps).
 static DWORD wintest_procs[WINTEST_MAX_PROCS];
 static HANDLE wintest_phnd[WINTEST_MAX_PROCS];
 static size_t wintest_nprocs;
 static HANDLE wintest_job;		// KILL_ON_JOB_CLOSE, created at init
-void (*wintest_session_exit) (void);	// set by main.c: stops the mcpc server
+//NOTE: the window wintest_keep_focus last made active, at file scope so a
+//NOTE: reset session can forget it: the next launch's first window is a "first"
+//NOTE: again, and a stale hwnd from the session that just ended would make the
+//NOTE: next front look like a change it never was.
+static HWND wfront_last;
 
 //NOTE: the process tree, attributed by job membership rather than by parent pids:
 //NOTE: job membership is inherited by children, so one job per launch holds that
@@ -135,8 +139,12 @@ wintest_tree_add_watched (DWORD pid, HANDLE hnd)
 // the CreateProcess handle and watches its root itself, and only while the root
 // lives — so a launch that finds nothing does not take the session down with it.
 // Dead members drop out of the set (their windows went with them).
+//
+// watch_roots is for the one moment the watch table has emptied and the session's
+// liveness has to be re-established from the jobs: then a live root is worth
+// watching too, because nothing else is watching it (see wintest_watch).
 static void
-wintest_tree_adopt (void)
+wintest_tree_adopt (bool watch_roots)
 {
 	static DWORD pids[WINTEST_MAX_TREE];
 	size_t total = 0;
@@ -168,7 +176,7 @@ wintest_tree_adopt (void)
 			bool is_root = false;
 			for (size_t k = 0; k < wlaunch_n; k++)
 				if (wlaunch[k].root == pid) { is_root = true; break; }
-			if (is_root) {
+			if (is_root && !watch_roots) {
 				CloseHandle (hnd);
 				wtree[total++] = pid;
 				continue;
@@ -194,9 +202,9 @@ wintest_tree_adopt (void)
 // what joined. A launch job that cannot be read simply contributes nothing this
 // time; the next tick tries again.
 static void
-wintest_tree_refresh (void)
+wintest_tree_refresh (bool watch_roots)
 {
-	wintest_tree_adopt ();
+	wintest_tree_adopt (watch_roots);
 }
 
 
@@ -231,11 +239,13 @@ wintest_pump (void)
 }
 
 
-// Watch the launched apps: the session ends when the last process of any launched
-// tree exits or crashes — a single exit must not tear down its siblings, so a
-// multi-app session survives one app going away. Returns true when the session
-// was torn down. Runs on the agent thread, which is attached to the desktop.
-static bool
+// Watch the launched apps: when the last process of any launched tree exits or
+// crashes the session is over — a single exit must not tear down its siblings, so
+// a multi-app session survives one app going away. The session's *state* goes
+// (wintest_session_reset); the server and its desktop stay, so a client that
+// launches, closes the app and launches again gets a working server instead of a
+// dead one. Runs on the agent thread, which is attached to the desktop.
+static void
 wintest_watch (void)
 {
 	for (size_t i = 0; i < wintest_nprocs;) {
@@ -261,21 +271,63 @@ wintest_watch (void)
 		if (wintest_nprocs == 0) {
 			//NOTE: before calling the session over, look once more for
 			//NOTE: what the exiting process left behind: a launcher that
-			//NOTE: exits right after spawning must not close the session
+			//NOTE: exits right after spawning must not end the session
 			//NOTE: under the app it started.
-			wintest_tree_refresh ();
+			wintest_tree_refresh (false);
 			if (wintest_nprocs == 0) {
-				wintest_desktop_cleanup ();
-				if (wintest_session_exit)
-					wintest_session_exit ();
-				return true;
+				//NOTE: nothing watched. Either the session really is
+				//NOTE: over, or its only survivors are launch roots,
+				//NOTE: which the table never holds — so ask the jobs
+				//NOTE: again and watch whatever is still alive before
+				//NOTE: deciding. Resetting while a member lives would
+				//NOTE: close its job and KILL_ON_JOB_CLOSE would take
+				//NOTE: the app down with the session.
+				wintest_tree_refresh (true);
+				if (wintest_nprocs == 0) {
+					wintest_session_reset ();
+					//NOTE: keep serving: the loop goes on with an
+					//NOTE: empty desktop, and the next launch starts
+					//NOTE: a new session on it.
+					continue;
+				}
 			}
 			//NOTE: a descendant took over the watch: resume with the rest.
 			continue;
 		}
 		i++;
 	}
-	return false;
+}
+
+
+// The session's last app is gone. Drop what belonged to it and keep the desktop:
+// the server stays up, so a client that launches, closes the app and launches
+// again gets a working server instead of a dead one.
+//
+// Called only when nothing is alive and nothing is watched, so closing the launch
+// jobs kills nothing (KILL_ON_JOB_CLOSE) and the next launch starts clean on the
+// same desktop.
+void
+wintest_session_reset (void)
+{
+	fprintf (stderr, "wintest: session over (its last app exited); the desktop "
+		 "stays and the next launch starts a new session\n");
+	for (size_t i = 0; i < wintest_nprocs; i++) {
+		if (wintest_phnd[i]) {
+			CloseHandle (wintest_phnd[i]);
+			wintest_phnd[i] = NULL;
+		}
+	}
+	wintest_nprocs = 0;
+	wtree_n = 0;
+	wtree_truncated = false;
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		if (wlaunch[i].job) CloseHandle (wlaunch[i].job);
+		wlaunch[i].job = NULL;
+		wlaunch[i].root = 0;
+	}
+	wlaunch_n = 0;
+	//NOTE: the next session's first window is a first again.
+	wfront_last = NULL;
 }
 
 
@@ -301,15 +353,16 @@ wintest_agent_main (void* arg)
 		return 1;
 	}
 	for (;;) {
-		//NOTE: bounded, not INFINITE: idle time watches the launched apps
-		//NOTE: so their exit closes the session (see wintest_watch).
+		//NOTE: bounded, not INFINITE: idle time watches the launched apps so
+		//NOTE: their exit ends the session state (see wintest_watch).
 		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
-			if (wintest_watch ())
-				break;
+			wintest_watch ();
 			//NOTE: late spawns join the session's tree here (an app that
 			//NOTE: starts a helper minutes later still gets its windows in
 			//NOTE: the reported set), and its exit is watched from now on.
-			wintest_tree_refresh ();
+			//NOTE: Launch roots stay out of the table: the launch watches
+			//NOTE: its own root while it waits for a window.
+			wintest_tree_refresh (false);
 			//NOTE: the recorder's time trigger rides this tick.
 			wintest_rec_tick ();
 			wintest_keep_focus ();
@@ -720,7 +773,6 @@ static void
 wintest_keep_focus (void)
 {
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
-	static HWND wlast_front;
 	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
 	if (n <= 0) return;
 	HWND front = wins[0].hwnd;
@@ -729,10 +781,10 @@ wintest_keep_focus (void)
 			front = wins[i].hwnd;
 			break;
 		}
-	if (front == wlast_front)
+	if (front == wfront_last)
 		return;
-	bool first = (wlast_front == NULL);
-	wlast_front = front;
+	bool first = (wfront_last == NULL);
+	wfront_last = front;
 	//NOTE: lifecycle log: which window the session now keeps active.
 	fprintf (stderr, "wintest: front window %llu; keeping it the desktop foreground\n",
 		 (unsigned long long) (intptr_t) front);
@@ -995,7 +1047,7 @@ wintest_launch_job (void* arg)
 		//NOTE: the session tree first, so a late spawn is watched and in scope
 		//NOTE: from here on; this launch's own set comes from its job and must
 		//NOTE: not wait for the idle tick's refresh.
-		wintest_tree_refresh ();
+		wintest_tree_refresh (false);
 		ltree = wintest_job_pids (ljob, lset, WINTEST_MAX_TREE);
 		//NOTE: the first live process below the root, for the caller's "the
 		//NOTE: launcher exited, pid=N may still be starting" note.
