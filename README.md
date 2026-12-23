@@ -17,6 +17,19 @@ keyboard and screen are never touched.
   its windows exist only there — invisible to the user. `path` and `cwd` may
   use `/` or `\`; forward slashes are normalized to backslashes because
   `CreateProcess` rejects them in the module path (arguments are untouched).
+  The wait for the first window covers the launched process **and any process it
+  spawns**, which is what launchers, bootstrappers and exec shims do: on this box
+  `C:\Windows\System32\notepad.exe` is redirected by an IFEO `Debugger` value to
+  `notepad_shim.exe`, which forwards to SciTE — the created process is the shim
+  and the window belongs to SciTE. The tree is attributed by **job object**, not
+  by parent pids: the process is created suspended, put in a job of its own before
+  it runs, and resumed. Job membership is inherited by children, so that job holds
+  the launch's whole tree however deep, even when an intermediate launcher exits
+  within microseconds (its pid is then in no process list, which is exactly where
+  walking `th32ParentProcessID` breaks). A launch whose process exits right after
+  spawning keeps waiting (the result names the spawned pid); a launch that exits
+  with nothing alive behind it is reported as a stub. Each new process is watched
+  from then on and logged as `wintest: tracking spawned pid=…`.
   The default desktop name is unique per server process (`wintest-<pid>`):
   two servers must never share one desktop — they would fight over its
   foreground and could destroy each other's windows. `--desktop=NAME` reuses
@@ -24,22 +37,25 @@ keyboard and screen are never touched.
   process in another security context (elevated vs normal) cannot be opened
   (`ERROR_ACCESS_DENIED`).
 - **The session ends with its last app.** While apps launched by this server
-  are running, the session is valid; the agent thread watches the launched
-  process handles while idle, and when the last one exits or crashes the
-  desktop is cleaned up and the server stops — so an agent never drives a
-  session whose apps are all gone. One app exiting on its own does not tear
-  down its siblings: a multi-app session survives a single exit, and the exit
-  is logged with its code. The reverse holds too: every launched child is
-  assigned to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if
-  this server dies (crash, kill, EOF) the kernel kills its apps with it —
+  are running, the session is valid; the agent thread watches the handles of
+  every process of every launched tree while idle, and when the last one exits
+  or crashes the desktop is cleaned up and the server stops — so an agent never
+  drives a session whose apps are all gone. A launcher that exits after spawning
+  does not end the session under the app it started. One app exiting on its own
+  does not tear down its siblings: a multi-app session survives a single exit,
+  and the exit is logged with its code. The reverse holds too: every launched
+  child is assigned to a job object (nested in the session job) with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so if this server dies (crash, kill, EOF)
+  the kernel kills its apps with it —
   including any that looked healthy a moment ago. Consequence for clients:
   after the last app exits, the next MCP call sees the server gone; call
   `launch` again to start a new session.
 - **The window set is the apps', and something is always active.**
-  `list_windows` (and the window list `launch` returns) is scoped to the
-  processes this server launched plus any windows they own — message boxes,
-  owned dialogs, even windows another process hosts through the owner chain;
-  anything else on the agent desktop is disregarded. When more than one window
+  `list_windows` (and the window list `launch` returns) is scoped to the members
+  of every launch's job object — the launched process plus everything it spawned,
+  at any depth — and to any windows those processes own (message boxes, owned
+  dialogs, even windows another process hosts through the owner chain); anything
+  else on the agent desktop is disregarded. When more than one window
   is shown they are all returned, unless a tool call names a specific `hwnd`.
   The topmost window in z-order is marked `[front]` — a z-order marker, not
   an activation state; input does not need a window to be `[front]`.
@@ -113,7 +129,7 @@ The agent works entirely in **screenshot-pixel space**:
 
 | Tool | Properties |
 | --- | --- |
-| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early if the process exits without a window) |
+| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early when the process exits with nothing it spawned still alive) |
 | `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd*` |
 | `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
@@ -283,6 +299,7 @@ different names.
 
 The server logs its lifecycle to stderr: the pid and desktop at startup, the
 window station and session it runs on, the front window it is keeping active,
+every process it starts watching (`wintest: tracking spawned pid=…`),
 every launched app exiting or crashing (with its exit code), and the loop
 ending (stdin EOF, `shutdown`, or the last-app-exit stop hook).
 
@@ -322,7 +339,7 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   a scaled bitmap's dimensions equal the reported scaled dimensions), the PNG
   codec round-trip (decoded with libpng, orientation pinned), the key name
   table, the launch command-line builder (UTF-16 termination, path slash
-  normalization, argument quoting), and the `lpDesktop` builder (station-
+  normalization, argument quoting) and the `lpDesktop` builder (station-
   qualified form, bare-name fallback, truncation safety).
 - `make smoke` — the interactive driver (`smoke/smoke.c`) spawns
   `wintest.exe`, speaks JSON-RPC over anonymous pipes, checks every tool name
@@ -350,6 +367,12 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
 - Some apps misbehave on a non-input desktop. Store stubs (the modern
   `notepad.exe`) never show a window there; `C:/Windows/System32/charmap.exe`
   is a reliable target but starts slowly — give it a generous `wait_ms`.
+- A child that deliberately shows its window on *another* desktop (an explicit
+  `lpDesktop` of its own) is unreachable: it is in the tree, its window is not on
+  the agent desktop, and the launch reports a timeout naming the spawned pid.
+- A process that breaks away from its job (only possible because the session job
+  allows silent breakaway) leaves the tree: its windows are outside the scoped
+  set. Nothing we launch does this on purpose.
 - Elevation: wintest runs at the user's integrity level; it cannot drive
   elevated apps or the secure desktop (and must not).
 - The message-input choice is corroborated by independent 2026 projects doing

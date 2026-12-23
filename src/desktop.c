@@ -3,6 +3,7 @@
 
 #include "wintest.h"
 
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,168 @@ static size_t wintest_nprocs;
 static HANDLE wintest_job;		// KILL_ON_JOB_CLOSE, created at init
 void (*wintest_session_exit) (void);	// set by main.c: stops the mcpc server
 
+//NOTE: the process tree, attributed by job membership rather than by parent pids:
+//NOTE: job membership is inherited by children, so one job per launch holds that
+//NOTE: launch's whole tree — launcher, shim, Store stub and everything they spawn,
+//NOTE: however deep, even when an intermediate launcher already exited (its pid is
+//NOTE: then in no process list, which is exactly where ppid walking breaks). Each
+//NOTE: launch job is nested in the session job, so the kill-on-close guard still
+//NOTE: covers the lot. wtree is the session's tree (the union of the job members),
+//NOTE: rebuilt by wintest_tree_refresh on every agent-thread idle tick and inside
+//NOTE: each launch wait.
+struct wintest_launch_tree {
+	HANDLE job;
+	DWORD root;			// the pid the launch created
+};
+
+static struct wintest_launch_tree wlaunch[WINTEST_MAX_TREE];
+static size_t wlaunch_n;
+static DWORD wtree[WINTEST_MAX_TREE];
+static size_t wtree_n;
+static bool wtree_truncated;		// a refresh hit the cap since the last log
+
+
+//
+//	process tree
+//
+
+// A window belongs to the session when its process is in a launch's job: job
+// membership is inherited by children, so the job is exactly the launched app's
+// tree. (Windows lets a process be a member of only one job, so the per-launch
+// jobs are nested in the session job, which needs SILENT_BREAKAWAY_OK.)
+//
+// The pids of job's members into out (at most cap), or 0 when the job cannot be
+// read. Unlike a process snapshot this list still names the members of a tree
+// whose intermediate launcher exited long ago.
+static size_t
+wintest_job_pids (HANDLE job, DWORD* out, size_t cap)
+{
+	if (!job) return 0;
+	//NOTE: ask into a stack buffer first — a launch tree is small — and only malloc
+	//NOTE: when the list does not fit (ERROR_INSUFFICIENT_BUFFER carries the size).
+	//NOTE: A NULL/0 sizing probe does NOT work here: it comes back "successful" with
+	//NOTE: zero bytes, which reads as an empty tree.
+	static DWORD small_buf[512];
+	DWORD* buf = small_buf;
+	ULONG len = sizeof small_buf;
+	if (!QueryInformationJobObject (job, JobObjectBasicProcessIdList, buf, len, &len)) {
+		if (GetLastError () != ERROR_INSUFFICIENT_BUFFER || len == 0) return 0;
+		buf = malloc (len);
+		if (!buf) return 0;
+		if (!QueryInformationJobObject (job, JobObjectBasicProcessIdList, buf, len, &len)) {
+			free (buf);
+			return 0;
+		}
+	}
+	size_t n = len / sizeof (DWORD);
+	if (n > cap) n = cap;
+	for (size_t i = 0; i < n; i++)
+		out[i] = buf[i];
+	if (buf != small_buf) free (buf);
+	return n;
+}
+
+
+static bool
+wintest_pid_watched (DWORD pid)
+{
+	for (size_t i = 0; i < wintest_nprocs; i++)
+		if (wintest_procs[i] == pid)
+			return true;
+	return false;
+}
+
+
+// Add (pid, handle) to the watch table unless it is already there. The handle
+// belongs to the table: whoever adds it must not close it.
+static void
+wintest_tree_add_watched (DWORD pid, HANDLE hnd)
+{
+	if (wintest_pid_watched (pid)) {
+		CloseHandle (hnd);
+		return;
+	}
+	if (wintest_nprocs >= WINTEST_MAX_PROCS) {
+		fprintf (stderr, "wintest: watch table full (%d processes); pid=%lu not watched\n",
+			 WINTEST_MAX_PROCS, (unsigned long) pid);
+		CloseHandle (hnd);
+		return;
+	}
+	wintest_procs[wintest_nprocs] = pid;
+	wintest_phnd[wintest_nprocs] = hnd;
+	wintest_nprocs++;
+}
+
+
+// Rebuild the session tree from every launch job's member list and watch the
+// members we have no handle for. A launch root is skipped here: the launch holds
+// the CreateProcess handle and watches its root itself, and only while the root
+// lives — so a launch that finds nothing does not take the session down with it.
+// Dead members drop out of the set (their windows went with them).
+static void
+wintest_tree_adopt (void)
+{
+	static DWORD pids[WINTEST_MAX_TREE];
+	size_t total = 0;
+	bool full = false;
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
+		for (size_t j = 0; j < n; j++) {
+			DWORD pid = pids[j];
+			bool seen = false;
+			for (size_t k = 0; k < total; k++)
+				if (wtree[k] == pid) { seen = true; break; }
+			if (seen) continue;
+			if (total >= WINTEST_MAX_TREE) { full = true; continue; }
+			if (wintest_pid_watched (pid)) {
+				wtree[total++] = pid;
+				continue;
+			}
+			HANDLE hnd = OpenProcess (SYNCHRONIZE, FALSE, pid);
+			//NOTE: a job keeps the member list of exited processes too, so
+			//NOTE: liveness is the handle's state, not the list.
+			if (!hnd || WaitForSingleObject (hnd, 0) == WAIT_OBJECT_0) {
+				if (hnd) CloseHandle (hnd);
+				continue;
+			}
+			//NOTE: in the set whether or not we watch it: the launch root's own
+			//NOTE: window is the app's, and the launch watches the root itself
+			//NOTE: (with the CreateProcess handle) only while it lives, so a
+			//NOTE: launch that finds nothing does not take the session down.
+			bool is_root = false;
+			for (size_t k = 0; k < wlaunch_n; k++)
+				if (wlaunch[k].root == pid) { is_root = true; break; }
+			if (is_root) {
+				CloseHandle (hnd);
+				wtree[total++] = pid;
+				continue;
+			}
+			wintest_tree_add_watched (pid, hnd);
+			fprintf (stderr, "wintest: tracking spawned pid=%lu\n",
+				 (unsigned long) pid);
+			wtree[total++] = pid;
+		}
+	}
+	wtree_n = total;
+	if (full && !wtree_truncated) {
+		wtree_truncated = true;
+		fprintf (stderr, "wintest: the process tree reached the %d-process cap; "
+			 "later spawns may be left out of the window set\n", WINTEST_MAX_TREE);
+	} else if (!full) {
+		wtree_truncated = false;
+	}
+}
+
+
+// One refresh on the agent thread: read the launch jobs, rebuild the set, watch
+// what joined. A launch job that cannot be read simply contributes nothing this
+// time; the next tick tries again.
+static void
+wintest_tree_refresh (void)
+{
+	wintest_tree_adopt ();
+}
+
 
 //
 //	agent thread and job queue
@@ -68,10 +231,10 @@ wintest_pump (void)
 }
 
 
-// Watch the launched apps: the session ends when the last one exits or
-// crashes — a single exit must not tear down its siblings, so a multi-app
-// session survives one app going away. Returns true when the session was
-// torn down. Runs on the agent thread, which is attached to the desktop.
+// Watch the launched apps: the session ends when the last process of any launched
+// tree exits or crashes — a single exit must not tear down its siblings, so a
+// multi-app session survives one app going away. Returns true when the session
+// was torn down. Runs on the agent thread, which is attached to the desktop.
 static bool
 wintest_watch (void)
 {
@@ -96,11 +259,21 @@ wintest_watch (void)
 		}
 		wintest_nprocs--;
 		if (wintest_nprocs == 0) {
-			wintest_desktop_cleanup ();
-			if (wintest_session_exit)
-				wintest_session_exit ();
-			return true;
+			//NOTE: before calling the session over, look once more for
+			//NOTE: what the exiting process left behind: a launcher that
+			//NOTE: exits right after spawning must not close the session
+			//NOTE: under the app it started.
+			wintest_tree_refresh ();
+			if (wintest_nprocs == 0) {
+				wintest_desktop_cleanup ();
+				if (wintest_session_exit)
+					wintest_session_exit ();
+				return true;
+			}
+			//NOTE: a descendant took over the watch: resume with the rest.
+			continue;
 		}
+		i++;
 	}
 	return false;
 }
@@ -133,6 +306,10 @@ wintest_agent_main (void* arg)
 		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
 			if (wintest_watch ())
 				break;
+			//NOTE: late spawns join the session's tree here (an app that
+			//NOTE: starts a helper minutes later still gets its windows in
+			//NOTE: the reported set), and its exit is watched from now on.
+			wintest_tree_refresh ();
 			//NOTE: the recorder's time trigger rides this tick.
 			wintest_rec_tick ();
 			wintest_keep_focus ();
@@ -327,7 +504,11 @@ wintest_desktop_init (void)
 			 "apps will outlive a server crash\n", (unsigned long) GetLastError ());
 	else {
 		JOBOBJECT_EXTENDED_LIMIT_INFORMATION eli = { 0 };
-		eli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		//NOTE: SILENT_BREAKAWAY_OK is what allows the per-launch jobs to nest in
+		//NOTE: here: a process may belong to only one job, and the launch jobs
+		//NOTE: are that one job. Nothing we launch breaks away on its own.
+		eli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+			| JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 		if (!SetInformationJobObject (wintest_job, JobObjectExtendedLimitInformation,
 					      &eli, sizeof eli)) {
 			fprintf (stderr, "wintest: SetInformationJobObject failed (err %lu); "
@@ -347,6 +528,8 @@ wintest_desktop_init (void)
 
 struct wintest_enum_ctx {
 	DWORD pid;			// 0: any pid
+	const DWORD* pids;		// NULL: any pid; else the window must belong to one of these
+	size_t npids;
 	const char* title_contains;	// NULL: any title
 	const char* cls;		// NULL: any class
 	HWND match;			// find this exact window
@@ -357,14 +540,14 @@ struct wintest_enum_ctx {
 	bool overflow;
 };
 
-//NOTE: the session's apps: the pids this server launched. The window set we
-//NOTE: report is theirs and theirs only; anything else on the agent desktop is
-//NOTE: disregarded.
+//NOTE: the session's apps: every process of a launched tree (the launch roots and
+//NOTE: everything they spawned). The window set we report is theirs and theirs
+//NOTE: only; anything else on the agent desktop is disregarded.
 static bool
 wintest_pid_tracked (DWORD pid)
 {
-	for (size_t i = 0; i < wintest_nprocs; i++)
-		if (wintest_procs[i] == pid)
+	for (size_t i = 0; i < wtree_n; i++)
+		if (wtree[i] == pid)
 			return true;
 	return false;
 }
@@ -422,6 +605,12 @@ wintest_enum_cb (HWND hwnd, LPARAM lp)
 	//NOTE: the windows they own, and disregard everything else.
 	if (ctx->scoped && !wintest_pid_tracked (pid) && !wintest_owned_by_tracked (hwnd))
 		return TRUE;
+	if (ctx->pids) {
+		bool in = false;
+		for (size_t i = 0; i < ctx->npids; i++)
+			if (ctx->pids[i] == pid) { in = true; break; }
+		if (!in) return TRUE;
+	}
 	if (ctx->pid && pid != ctx->pid) return TRUE;
 	if (ctx->title_contains) {
 		char title[512];
@@ -579,12 +768,15 @@ wintest_keep_focus (void)
 }
 
 
-// Find the first shown window of pid; 0 when none yet.
+// Find the first shown window of any pid in pids (npids of them); 0 when none
+// yet. Used by the launch wait, which accepts a window from the launched process
+// or from any process it spawned.
 static HWND
-wintest_find_pid_window (DWORD pid)
+wintest_find_pids_window (const DWORD* pids, size_t npids)
 {
 	struct wintest_enum_ctx ctx = { 0 };
-	ctx.pid = pid;
+	ctx.pids = pids;
+	ctx.npids = npids;
 	ctx.cap = 1;
 	ctx.out = (struct wintest_window[1]) { 0 };
 	//NOTE: cap 1 with out set collects into the array; a match shows up as n==1.
@@ -607,6 +799,8 @@ struct wintest_launch_args {
 	int wait_ms;
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
+	DWORD window_pid;		// the pid whose window ended the wait (0 before one)
+	DWORD desc_pid;			// first live process the child spawned, if any
 };
 
 // Quote one command-line token the CreateProcess way: always quoted when it
@@ -674,6 +868,21 @@ wintest_launch_cmdline (const char* path, const char* const* args, size_t nargs)
 	return wcmd;
 }
 
+// Keep the launched process watched while it lives, with the handle CreateProcess
+// handed us. A root that already exited is not watched on purpose: then nothing of
+// this launch is in the watch table, and the agent thread does not tear the
+// session down over a launch that found nothing. Idempotent on the pid.
+static void
+wintest_launch_watch (HANDLE hnd, DWORD pid)
+{
+	if (WaitForSingleObject (hnd, 0) == WAIT_OBJECT_0) {
+		CloseHandle (hnd);
+		return;
+	}
+	wintest_tree_add_watched (pid, hnd);
+}
+
+
 static int
 wintest_launch_job (void* arg)
 {
@@ -705,8 +914,10 @@ wintest_launch_job (void* arg)
 	si.lpDesktop = (LPWSTR) wintest_lp_desktop;
 	PROCESS_INFORMATION pi = { 0 };
 	//NOTE: called from the agent thread, so the child and its primary thread
-	//NOTE: inherit the agent desktop — that is the whole point.
-	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, FALSE, 0, NULL, wcwd, &si, &pi);
+	//NOTE: inherit the agent desktop — that is the whole point. Created suspended:
+	//NOTE: the job assignment below must land before the first process it spawns.
+	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, FALSE, CREATE_SUSPENDED,
+				  NULL, wcwd, &si, &pi);
 	if (!ok) {
 		DWORD err = GetLastError ();
 		//NOTE: the command line in the message: "file not found" is only
@@ -722,90 +933,158 @@ wintest_launch_job (void* arg)
 	}
 	free (wcmd);
 	free (wcwd);
-	CloseHandle (pi.hThread);
 	la->pid = pi.dwProcessId;
-	//NOTE: put the child in the kill-on-close job: when this server dies (crash
-	//NOTE: or kill) the kernel kills the app too, so the session and its app
-	//NOTE: live and die together. Best effort: a failure only loses that guard.
-	if (wintest_job && !AssignProcessToJobObject (wintest_job, pi.hProcess))
+	//NOTE: the child was created suspended and goes into its own job *before* it
+	//NOTE: runs, so the job holds the whole tree from the first process onward: a
+	//NOTE: launcher that spawns within microseconds of starting cannot slip out of
+	//NOTE: attribution (job membership is inherited by children). The launch job is
+	//NOTE: nested in the session job, so the kill-on-close guard still covers the
+	//NOTE: lot: when this server dies the kernel kills the app too. Best effort — a
+	//NOTE: failure only loses the attribution or the guard, never the launch.
+	HANDLE ljob = NULL;
+	if (wintest_job) {
+		ljob = CreateJobObjectW (NULL, NULL);
+		if (ljob) {
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION eli = { 0 };
+			eli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			if (!SetInformationJobObject (ljob, JobObjectExtendedLimitInformation,
+						      &eli, sizeof eli)) {
+				CloseHandle (ljob);
+				ljob = NULL;
+			}
+		}
+		if (ljob && !AssignProcessToJobObject (ljob, pi.hProcess)) {
+			fprintf (stderr, "wintest: cannot put pid=%lu in its launch job (err %lu)\n",
+				 (unsigned long) pi.dwProcessId, (unsigned long) GetLastError ());
+			CloseHandle (ljob);
+			ljob = NULL;
+		}
+	}
+	if (!ljob && wintest_job
+	    && !AssignProcessToJobObject (wintest_job, pi.hProcess))
 		fprintf (stderr, "wintest: cannot put pid=%lu in the job (err %lu)\n",
 			 (unsigned long) pi.dwProcessId, (unsigned long) GetLastError ());
+	if (ljob && wlaunch_n < WINTEST_MAX_TREE) {
+		wlaunch[wlaunch_n].job = ljob;
+		wlaunch[wlaunch_n].root = pi.dwProcessId;
+		wlaunch_n++;
+	} else if (ljob) {
+		fprintf (stderr, "wintest: the launch list reached the %d-entry cap; pid=%lu "
+			 "spawns will not be tracked\n", WINTEST_MAX_TREE,
+			 (unsigned long) pi.dwProcessId);
+		CloseHandle (ljob);
+	}
+	//NOTE: only now does it run.
+	ResumeThread (pi.hThread);
+	CloseHandle (pi.hThread);
 
-	// Poll for the first visible window of the child, with a second indicator:
-	// a child that exits before showing anything is a stub or a launcher, and
-	// waiting it out teaches nothing.
+	// Poll for the first visible window of the child OR of any process in its job —
+	// the launcher, bootstrapper, IFEO shim and Store-stub pattern, where the
+	// created process shows its window through a child, however many levels down. A
+	// child that exits with nothing alive behind it is a stub and waiting it out
+	// teaches nothing; a child that exits leaving something alive keeps the wait
+	// going.
 	ULONGLONG deadline = GetTickCount64 () + (ULONGLONG) la->wait_ms;
-	bool exited = false;
+	static DWORD lset[WINTEST_MAX_TREE];
+	size_t ltree = 0;
+	DWORD solo[1];
+	solo[0] = pi.dwProcessId;
+	bool root_gone = false;
+	DWORD desc_pid = 0;
 	do {
-		HWND hwnd = wintest_find_pid_window (pi.dwProcessId);
+		//NOTE: the session tree first, so a late spawn is watched and in scope
+		//NOTE: from here on; this launch's own set comes from its job and must
+		//NOTE: not wait for the idle tick's refresh.
+		wintest_tree_refresh ();
+		ltree = wintest_job_pids (ljob, lset, WINTEST_MAX_TREE);
+		//NOTE: the first live process below the root, for the caller's "the
+		//NOTE: launcher exited, pid=N may still be starting" note.
+		desc_pid = 0;
+		for (size_t i = 0; i < ltree && !desc_pid; i++) {
+			if (lset[i] == pi.dwProcessId) continue;
+			HANDLE hnd = OpenProcess (SYNCHRONIZE, FALSE, lset[i]);
+			if (!hnd) continue;
+			if (WaitForSingleObject (hnd, 0) != WAIT_OBJECT_0)
+				desc_pid = lset[i];
+			CloseHandle (hnd);
+		}
+		//NOTE: the launched pid alone when its job cannot be read: a window of
+		//NOTE: another app of the session must never answer for this launch.
+		const DWORD* want = ltree ? lset : solo;
+		size_t nwant = ltree ? ltree : 1;
+		HWND hwnd = wintest_find_pids_window (want, nwant);
 		if (hwnd) {
-			//NOTE: tracked from here on: the app is the session's, and the
-			//NOTE: agent thread watches it until the session closes.
-			if (wintest_nprocs < WINTEST_MAX_PROCS) {
-				wintest_procs[wintest_nprocs] = pi.dwProcessId;
-				wintest_phnd[wintest_nprocs] = pi.hProcess;
-				wintest_nprocs++;
-			} else
-				CloseHandle (pi.hProcess);
+			DWORD wpid = 0;
+			GetWindowThreadProcessId (hwnd, &wpid);
+			la->window_pid = wpid;
+			//NOTE: the app is the session's from here on: watch the root while
+			//NOTE: it lives; the descendant that showed the window is already
+			//NOTE: watched by the adopt above.
+			wintest_launch_watch (pi.hProcess, pi.dwProcessId);
 			return 0;
 		}
 		if (WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) {
-			exited = true;
-			break;
+			root_gone = true;
+			if (!desc_pid)
+				break;	//NOTE: nothing alive behind it: a stub, report it.
 		}
 		Sleep (100);
 		wintest_pump ();
 	} while (GetTickCount64 () < deadline);
 
-	if (exited) {
+	//NOTE: only when the launched process is gone: the caller's note says "the
+	//NOTE: launched process exited", so a live root with a helper must not claim it.
+	if (root_gone)
+		la->desc_pid = desc_pid;
+	if (root_gone) {
 		//NOTE: the exit code is the signature of a failed launch: 0xC0000142
 		//NOTE: means the child could not initialize on this desktop (window
 		//NOTE: station/desktop access, or desktop-heap exhaustion — MS KB
 		//NOTE: 184802), not that it is a stub. Hand it to the caller.
 		GetExitCodeProcess (pi.hProcess, &la->exit_code);
+		if (!desc_pid) {
+			//NOTE: nothing to watch: the handle goes away untracked, so a
+			//NOTE: launch that found nothing does not end the session.
+			CloseHandle (pi.hProcess);
+			return 2;
+		}
+		CloseHandle (pi.hProcess);
+		return 1;
 	}
 
 	//NOTE: one last look before calling it a timeout: the window can land
 	//NOTE: while the loop sleeps or pumps other jobs, and reporting a timeout
 	//NOTE: for a window that is already up is the launch wait's one false alarm.
-	if (!exited) {
-		HWND late = wintest_find_pid_window (pi.dwProcessId);
-		if (late) {
-			if (wintest_nprocs < WINTEST_MAX_PROCS) {
-				wintest_procs[wintest_nprocs] = pi.dwProcessId;
-				wintest_phnd[wintest_nprocs] = pi.hProcess;
-				wintest_nprocs++;
-			} else
-				CloseHandle (pi.hProcess);
-			return 0;
-		}
+	HWND late = wintest_find_pids_window (ltree ? lset : solo, ltree ? ltree : 1);
+	if (late) {
+		DWORD wpid = 0;
+		GetWindowThreadProcessId (late, &wpid);
+		la->window_pid = wpid;
+		wintest_launch_watch (pi.hProcess, pi.dwProcessId);
+		return 0;
 	}
 
 	//NOTE: no window yet is not necessarily a failure — the process may be a
 	//NOTE: slow launcher; the caller reports the pid either way, and a slow
 	//NOTE: launcher that never exits is still tracked and watched.
-	if (!exited && wintest_nprocs < WINTEST_MAX_PROCS) {
-		wintest_procs[wintest_nprocs] = pi.dwProcessId;
-		wintest_phnd[wintest_nprocs] = pi.hProcess;
-		wintest_nprocs++;
-	} else {
-		//NOTE: exited before showing a window (or the table is full): nothing
-		//NOTE: to watch, so the handle goes away untracked.
-		CloseHandle (pi.hProcess);
-	}
-	return exited ? 2 : 1;
+	wintest_launch_watch (pi.hProcess, pi.dwProcessId);
+	return 1;
 }
 
 
 int
 wintest_launch (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		int wait_ms, DWORD* pid_out, DWORD* exit_code_out)
+		int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
+		DWORD* window_pid_out, DWORD* desc_pid_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0, 0, 0 };
 	int rc = wintest_agent_run (wintest_launch_job, &la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
-	return rc;	// 0 window found, 1 timed out, 2 exited without a window,
+	if (window_pid_out) *window_pid_out = la.window_pid;
+	if (desc_pid_out) *desc_pid_out = la.desc_pid;
+	return rc;	// 0 a window of the app or a process it spawned is up,
+			//NOTE: 1 timed out, 2 exited with nothing alive behind it,
 			//NOTE: negative: -Win32Error from CreateProcess.
 }
 
@@ -814,12 +1093,15 @@ wintest_launch (const char* path, const char* const* args, size_t nargs, const c
 //NOTE: thread (the job queue is single-slot, so nesting would deadlock-fail).
 int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		      int wait_ms, DWORD* pid_out, DWORD* exit_code_out)
+		      int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
+		      DWORD* window_pid_out, DWORD* desc_pid_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0, 0, 0 };
 	int rc = wintest_launch_job (&la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
+	if (window_pid_out) *window_pid_out = la.window_pid;
+	if (desc_pid_out) *desc_pid_out = la.desc_pid;
 	return rc;
 }
 
@@ -864,6 +1146,15 @@ wintest_desktop_cleanup (void)
 		}
 	}
 	wintest_nprocs = 0;
+	//NOTE: the tree goes with the session: the launch jobs and their members are
+	//NOTE: this desktop's apps, and the desktop is gone. Closing a launch job
+	//NOTE: handle would kill its processes, so they are closed after the sweep.
+	wtree_n = 0;
+	for (size_t i = 0; i < wlaunch_n; i++) {
+		if (wlaunch[i].job) CloseHandle (wlaunch[i].job);
+		wlaunch[i].job = NULL;
+	}
+	wlaunch_n = 0;
 	if (wintest_desktop) {
 		CloseDesktop (wintest_desktop);
 		wintest_desktop = NULL;

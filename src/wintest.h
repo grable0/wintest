@@ -46,6 +46,12 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 	#define WINTEST_MAX_PROCS		64
 #endif
 
+//NOTE: the process tree: one job object per launch (its members are that launch's
+//NOTE: whole tree) and the session-wide set of their pids.
+#ifndef WINTEST_MAX_TREE
+	#define WINTEST_MAX_TREE		128
+#endif
+
 #ifndef WINTEST_CAPTURE_MAX_DIM
 	#define WINTEST_CAPTURE_MAX_DIM		8192
 #endif
@@ -141,8 +147,9 @@ extern int wintest_desktop_init (void);
 extern void wintest_desktop_cleanup (void);
 
 // Set by main.c to a function that stops the mcpc server. The agent thread
-// calls it when a watched launched app exits or crashes, so the session ends
-// with its app; the kill-on-close job makes the server's death end the app.
+// calls it when the last process of any launched tree exits or crashes (so the
+// session ends with its app, launchers included), and the kill-on-close job
+// makes the server's death end the app.
 extern void (*wintest_session_exit) (void);
 
 // The agent desktop's name: WINTEST_DESKTOP_NAME unless --desktop= overrode
@@ -158,20 +165,28 @@ extern bool wintest_window_on_desktop (HWND hwnd);
 extern bool wintest_window_shows (HWND hwnd);
 
 // Launch path (with args and optional cwd) from the agent thread so the child
-// inherits the desktop, then poll up to wait_ms for its first visible window
-// (the process exiting first ends the wait early). On success *pid_out gets
-// the child pid; 0 = window found, 1 = timed out (the app may simply be slow
-// or spawn its window in another process), 2 = the process exited without
-// ever showing a window — *exit_code_out (when given) carries its exit code:
+// inherits the desktop, then poll up to wait_ms for the first visible window of
+// the child OR of any process it spawns (launcher, bootstrapper, IFEO shim and
+// Store-stub pattern: the created process may show its window through a child).
+// The process exiting first ends the wait early — but only when nothing it
+// spawned is still alive; a launcher that exits right after spawning keeps the
+// wait going. On success *pid_out gets the child pid; 0 = a window of the child
+// or of a process it spawned is up (*window_pid_out, when given, says which pid
+// showed it, and *desc_pid_out the first live descendant pid when the child
+// itself is gone), 1 = timed out (the app may simply be slow, or show its window
+// on a desktop we cannot reach), 2 = the process exited with no live descendant
+// and never showed a window — *exit_code_out (when given) carries its exit code:
 // 0xC0000142 there means the child could not initialize on the desktop
 // (window-station/desktop access or desktop-heap exhaustion, MS KB 184802),
 // negative = -Win32Error from CreateProcess.
 extern int wintest_launch (const char* path, const char* const* args, size_t nargs,
-			   const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out);
+			   const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
+			   DWORD* window_pid_out, DWORD* desc_pid_out);
 
 // Same, for callers already running on the agent thread (no job post).
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
-				 const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out);
+				 const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
+				 DWORD* window_pid_out, DWORD* desc_pid_out);
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).

@@ -1,7 +1,8 @@
 // Unit tests for the launch path's pure builders (desktop.c): the CreateProcess
 // command line (the UTF-16 string must be null-terminated, path slashes
-// normalized, args quoted without touching slashes inside them) and the
-// si.lpDesktop string (station-qualified, bare-name fallback, truncation).
+// normalized, args quoted without touching slashes inside them), the si.lpDesktop
+// string (station-qualified, bare-name fallback, truncation). Tree membership is
+// attributed by job object (see desktop.c), which needs no pure builder to test.
 
 #include "wintest.h"
 

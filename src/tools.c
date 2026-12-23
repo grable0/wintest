@@ -465,6 +465,8 @@ struct wintest_launch_job {
 	int wait_ms;
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
+	DWORD window_pid;		// the pid whose window ended the wait
+	DWORD desc_pid;			// first live process the child spawned, if any
 	char text[2048];
 };
 
@@ -474,15 +476,21 @@ wintest_launch_run (void* a)
 {
 	struct wintest_launch_job* j = (struct wintest_launch_job*) a;
 	int rc = wintest_launch_agent (j->path, (const char* const*) j->args.v, j->args.n, j->cwd,
-				       j->wait_ms, &j->pid, &j->exit_code);
+				       j->wait_ms, &j->pid, &j->exit_code,
+				       &j->window_pid, &j->desc_pid);
 	if (rc < 0) {
 		snprintf (j->text, sizeof j->text, "launch failed: CreateProcess error %d", -rc);
 		return -1;
 	}
-	if (rc == 0)
-		snprintf (j->text, sizeof j->text, "launched pid=%u, window is up",
-			  (unsigned) j->pid);
-	else if (rc == 2) {
+	if (rc == 0) {
+		if (j->window_pid && j->window_pid != j->pid)
+			snprintf (j->text, sizeof j->text,
+				  "launched pid=%u, window is up (shown by spawned pid=%u)",
+				  (unsigned) j->pid, (unsigned) j->window_pid);
+		else
+			snprintf (j->text, sizeof j->text, "launched pid=%u, window is up",
+				  (unsigned) j->pid);
+	} else if (rc == 2) {
 		snprintf (j->text, sizeof j->text,
 			  "launched pid=%u but the process exited without showing a window "
 			  "(exit code 0x%08lx); it is probably a stub or a launcher whose real "
@@ -497,11 +505,20 @@ wintest_launch_run (void* a)
 				  "this desktop — a window-station/desktop access or "
 				  "desktop-heap problem (MS KB 184802), not a stub app.",
 				  sizeof j->text - strlen (j->text) - 1);
-	} else
+	} else {
 		snprintf (j->text, sizeof j->text,
 			  "launched pid=%u but no window appeared within %d ms; the process may "
 			  "still be starting or may spawn its window in another process",
 			  (unsigned) j->pid, j->wait_ms);
+		if (j->desc_pid) {
+			char extra[192];
+			snprintf (extra, sizeof extra,
+				  "\nthe launched process exited; a process it spawned (pid=%u) "
+				  "may still be starting — try list_windows again",
+				  (unsigned) j->desc_pid);
+			strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
+		}
+	}
 
 	// List the desktop's windows for context.
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
@@ -531,7 +548,7 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (wait_ms < 0) wait_ms = 0;
 	if (wait_ms > 20000) wait_ms = 20000;
 
-	struct wintest_launch_job j = { path, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, { 0 } };
+	struct wintest_launch_job j = { path, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, 0, 0, { 0 } };
 	if (mcpc_tool_has_tpropval (tool, "args")) {
 		if (!parse_str_array (tool, ucbr, "args", &j.args)) return;
 	}
@@ -1813,7 +1830,8 @@ struct wintest_toolent {
 static const struct wintest_toolent wintest_tooltable[] = {
 	T ("launch",
 	  "Launch a Windows application on the private agent desktop and wait for its first "
-	  "window. Returns the pid and the desktop's window list.",
+	  "window — the window of the launched process or of any process it spawns "
+	  "(launcher, exec shim, Store stub). Returns the pid and the desktop's window list.",
 	  launch_call, launch_props),
 	T ("list_windows",
 	  "List the top-level windows of the launched apps on the agent desktop "
