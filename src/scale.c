@@ -29,7 +29,12 @@ static uint8_t
 wintest_box_avg (const uint8_t* px, size_t stride, size_t x0, size_t x1, size_t y0, size_t y1,
 		  size_t ch)
 {
-	uint32_t sum = 0;
+	//NOTE: 64-bit sum. A box over a whole WINTEST_CAPTURE_MAX_DIM (8192)
+	//NOTE frame is 67 million pixels, and 255 each of them does not fit 32
+	//NOTE bits: the sum wrapped and the averaged channel came out wrong. The
+	//NOTE wider division costs nothing measurable (measured at factors 0.5,
+	//NOTE 0.25 and 0.125 over a 4K frame).
+	uint64_t sum = 0;
 	size_t n = 0;
 	for (size_t y = y0; y < y1; y++) {
 		const uint8_t* row = px + y * stride;

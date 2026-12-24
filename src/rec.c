@@ -96,10 +96,29 @@ rec_hash (const uint8_t* px, size_t w, size_t h)
 			fnv *= 0x100000001b3ull;
 		}
 	}
-	for (size_t i = 0; i < w * h * 4; i++) {
+	//NOTE: eight bytes a round, not FNV's byte-at-a-time chain: a recorded
+	//NOTE session hashes every pixel of every frame it looks at, and a 4K window
+	//NOTE is tens of megabytes. The rotate keeps the order of the chunks (a sum
+	//NOTE would not), and one avalanche at the end puts the whole frame in the
+	//NOTE low bits. The mix is its own — the hash is compared across frames of
+	//NOTE one process and never stored or sent, so all that has to hold is that
+	//NOTE the same pixels give the same number.
+	size_t n = w * h * 4;
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8) {
+		uint64_t v;
+		memcpy (&v, px + i, sizeof v);
+		fnv ^= v;
+		fnv = (fnv << 27) | (fnv >> 37);
+		fnv *= 0x2545F4914F6CDD1Dull;
+	}
+	for (; i < n; i++) {
 		fnv ^= px[i];
 		fnv *= 0x100000001b3ull;
 	}
+	fnv ^= fnv >> 33;
+	fnv *= 0xff51afd7ed558ccdull;
+	fnv ^= fnv >> 33;
 	return fnv;
 }
 

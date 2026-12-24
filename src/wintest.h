@@ -85,6 +85,14 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 	#define WINTEST_TICK_MS		200
 #endif
 
+// How often the reaper may re-read a launch tree's process list to find out
+// whether it is still alive. A tree that is idle, or inside its closing grace,
+// is scanned on every tick; this is the ceiling for the others, whose only
+// reason to be scanned is forgetting a tree whose last process died.
+#ifndef WINTEST_REAP_SCAN_MS
+	#define WINTEST_REAP_SCAN_MS	1000
+#endif
+
 // How long a message that only asks "are you answering?" may take: WM_NULL from
 // describe_window's liveness probe. Long enough for a busy thread, short enough
 // that a hung app does not stall the agent for long.
@@ -149,6 +157,9 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 #ifndef WINTEST_UA_BUF
 	#define WINTEST_UA_BUF		(512 * 1024)
 #endif
+// The larger of the two: the agent thread keeps one scratch this big and both
+// walks write into it (tools.c), so neither costs a malloc per call.
+#define WINTEST_READ_BUF	(WINTEST_UA_BUF > WINTEST_DESC_BUF ? WINTEST_UA_BUF : WINTEST_DESC_BUF)
 #ifndef WINTEST_VALUE_BUF
 	#define WINTEST_VALUE_BUF		1024
 #endif

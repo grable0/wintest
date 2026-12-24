@@ -44,7 +44,10 @@ wintest_grab (HWND hwnd, struct wintest_bmp* bmp, bool use_printwindow)
 	size_t h = (size_t) (r.bottom - r.top);
 	if (w > WINTEST_CAPTURE_MAX_DIM || h > WINTEST_CAPTURE_MAX_DIM) return -1;
 
-	uint8_t* px = calloc (w * h, 4);
+	//NOTE: malloc, not calloc: the memcpy below overwrites every byte on the
+	//NOTE success path, and the failure path frees without reading. Zeroing up to
+	//NOTE WINTEST_CAPTURE_MAX_DIM^2 * 4 bytes first is work nobody sees.
+	uint8_t* px = malloc (w * h * 4);
 	if (!px) return -1;
 
 	// Top-down 32bpp DIB section; the bits are the bitmap directly.

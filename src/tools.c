@@ -18,6 +18,19 @@
 static mcpc_server_t* wintest_sv;	// kept for the shutdown tool
 
 
+// The text the two big reads write into (describe_window's block and the UIA
+// tree), one per agent thread rather than one malloc per call.
+//
+//NOTE: the agent thread is the only writer and the caller only reads what it
+//NOTE left behind, so the buffer can outlive the call. Per thread because a
+//NOTE retired agent thread keeps writing into whatever it was given: with one
+//NOTE shared buffer the wedged job and the thread that replaced it would write
+//NOTE over each other's answer. Nothing here is freed — the block belongs to the
+//NOTE thread that owns it, and a wedged one takes its own with it instead of
+//NOTE leaking a malloc nobody can name.
+static _Thread_local char wread_buf[WINTEST_READ_BUF];
+
+
 //
 //	result helpers
 //
@@ -1280,26 +1293,16 @@ describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!hwnd) return;
 	int texts = get_i32 (tool, ucbr, "texts", 0);
 	if (texts == INT32_MIN) return;
-	struct wintest_desc_job j = { hwnd, texts != 0, NULL, 0, 0 };
-	j.buf = malloc (WINTEST_DESC_BUF);
-	if (!j.buf) {
-		errf (ucbr, "out of memory");
-		return;
-	}
-	j.cap = WINTEST_DESC_BUF;
+	struct wintest_desc_job j = { hwnd, texts != 0, wread_buf, WINTEST_DESC_BUF, 0 };
 	int rc = wintest_agent_run (wintest_desc_run, &j, sizeof j);
 	int v = report_job_rc (ucbr, "describe_window", rc, hwnd);
-	//NOTE: abandoned at the deadline: the wedged job still points at j.buf, so
-	//NOTE it is leaked with the call rather than freed under it.
+	//NOTE: abandoned at the deadline: the wedged job is still writing into its
+	//NOTE own thread's scratch, which the next call does not share.
 	if (v == 1) return;
 	if (v < 0 && rc)
 		errf (ucbr, "describe_window failed");
-	if (rc) {
-		free (j.buf);
-		return;
-	}
+	if (rc) return;
 	textf (ucbr, "%s", j.buf);
-	free (j.buf);
 }
 
 
@@ -1562,26 +1565,17 @@ uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (elems > 1024) elems = 1024;
 	int bounds = get_i32 (tool, ucbr, "bounds", 0);
 	if (bounds == INT32_MIN) return;
-	struct wintest_utree_job j = { hwnd, depth, (size_t) elems, bounds != 0, NULL, 0, 0 };
-	j.buf = malloc (WINTEST_UA_BUF);
-	if (!j.buf) {
-		errf (ucbr, "out of memory");
-		return;
-	}
-	j.cap = WINTEST_UA_BUF;
+	struct wintest_utree_job j = { hwnd, depth, (size_t) elems, bounds != 0, wread_buf,
+				       WINTEST_UA_BUF, 0 };
 	int rc = wintest_agent_run (wintest_utree_run, &j, sizeof j);
 	int v = report_job_rc (ucbr, "uia_tree", rc, hwnd);
-	//NOTE: abandoned at the deadline: the wedged walk still writes into j.buf,
-	//NOTE so it is leaked with the call rather than freed under it.
+	//NOTE: abandoned at the deadline: the wedged walk is still writing into its
+	//NOTE own thread's scratch, which the next call does not share.
 	if (v == 1) return;
 	if (v < 0 && rc)
 		errf (ucbr, "uia_tree failed");
-	if (rc) {
-		free (j.buf);
-		return;
-	}
+	if (rc) return;
 	textf (ucbr, "%s", j.buf);
-	free (j.buf);
 }
 
 

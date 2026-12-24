@@ -273,6 +273,12 @@ wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx*
 
 	char pats[512] = { 0 };
 	size_t off = 0;
+	//NOTE: twelve probes an element, and measured to be over half of a deep
+	//NOTE walk: 50 walks of msglog's tree took 3156 ms with them and 2044 ms
+	//NOTE with the loop skipped. Narrowing them by control type would need a
+	//NOTE table that can only ever lose patterns, and a lost pattern is a
+	//NOTE control the agent can no longer drive — in the tool whose job is to
+	//NOTE say what can be driven. So: all twelve, every element.
 	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_patterns); i++) {
 		IUnknown* unk = NULL;
 		HRESULT hr = IUIAutomationElement_GetCurrentPattern (el, wintest_patterns[i].id,

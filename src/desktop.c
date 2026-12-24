@@ -76,6 +76,7 @@ struct wintest_launch_tree {
 	ULONGLONG touched;
 	bool reaped;
 	ULONGLONG closing;
+	ULONGLONG scanned;		// last liveness scan (see wintest_reap_idle)
 };
 
 static struct wintest_launch_tree wlaunch[WINTEST_MAX_TREE];
@@ -287,6 +288,19 @@ wintest_tree_adopt (bool watch_roots)
 		}
 	}
 	wtree_n = total;
+	//NOTE: sorted, so wintest_pid_tracked can bisect: the window enumeration asks
+	//NOTE it once per window and once per owner link, and a session that has
+	//NOTE launched a dozen apps holds a dozen entries. An insertion sort because
+	//NOTE the set changes by a process or two per tick.
+	for (size_t i = 1; i < total; i++) {
+		DWORD pid = wtree[i];
+		size_t j = i;
+		while (j && wtree[j - 1] > pid) {
+			wtree[j] = wtree[j - 1];
+			j--;
+		}
+		wtree[j] = pid;
+	}
 	if (full && !wtree_truncated) {
 		wtree_truncated = true;
 		fprintf (stderr, "wintest: the process tree reached the %d-process cap; "
@@ -403,12 +417,28 @@ wintest_touch_pid (DWORD pid)
 	ULONGLONG now = GetTickCount64 ();
 	DWORD pids[WINTEST_MAX_TREE];
 	wintest_session_lock ();
+	//NOTE: the roots first, and without a job query: the pid a tool names is
+	//NOTE usually the process the launch created, which is the tree's root, and
+	//NOTE this runs on every tool call. Only a pid that is no root — a helper the
+	//NOTE app spawned, whose window the agent can address too — costs the
+	//NOTE membership scan of every tree.
+	bool root_hit = false;
 	for (size_t i = 0; i < wlaunch_n; i++) {
-		bool hit = pid == wlaunch[i].root;
+		if (pid != wlaunch[i].root) continue;
+		wlaunch[i].touched = now;
+		root_hit = true;
+	}
+	if (root_hit) {
+		wintest_session_unlock ();
+		return;
+	}
+	for (size_t i = 0; i < wlaunch_n; i++) {
 		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
-		for (size_t j = 0; j < n && !hit; j++)
-			if (pids[j] == pid) hit = true;
-		if (hit) wlaunch[i].touched = now;
+		for (size_t j = 0; j < n; j++)
+			if (pids[j] == pid) {
+				wlaunch[i].touched = now;
+				break;
+			}
 	}
 	wintest_session_unlock ();
 }
@@ -678,6 +708,13 @@ wintest_reap_idle (void)
 	for (size_t i = 0; i < wlaunch_n; i++) {
 		struct wintest_launch_tree* t = &wlaunch[i];
 		if (!t->job) continue;
+		//NOTE: the scan costs an OpenProcess per pid, and this runs on every
+		//NOTE idle tick. It is only urgent for a tree that is idle now or is
+		//NOTE in its closing grace: for the rest its one job is forgetting a
+		//NOTE tree whose last process died, which once a second still does.
+		bool urgent = t->reaped || now - t->touched >= WINTEST_IDLE_MS;
+		if (!urgent && now - t->scanned < WINTEST_REAP_SCAN_MS) continue;
+		t->scanned = now;
 		//NOTE: only the live members are worth acting on; a job keeps the pids
 		//NOTE: of processes that left long ago.
 		size_t n = wintest_job_pids (t->job, pids, WINTEST_MAX_TREE);
@@ -1185,12 +1222,18 @@ struct wintest_enum_ctx {
 //NOTE: the session's apps: every process of a launched tree (the launch roots and
 //NOTE: everything they spawned). The window set we report is theirs and theirs
 //NOTE: only; anything else on the agent desktop is disregarded.
+//NOTE: wtree is sorted by wintest_tree_adopt, so this bisects.
 static bool
 wintest_pid_tracked (DWORD pid)
 {
-	for (size_t i = 0; i < wtree_n; i++)
-		if (wtree[i] == pid)
-			return true;
+	size_t lo = 0;
+	size_t hi = wtree_n;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		if (wtree[mid] == pid) return true;
+		if (wtree[mid] < pid) lo = mid + 1;
+		else hi = mid;
+	}
 	return false;
 }
 
