@@ -344,12 +344,27 @@ extern int wintest_input_click (HWND hwnd, int x, int y, const char* button,
 extern int wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2,
 			       const char* button, int duration_ms);
 extern int wintest_input_scroll (HWND hwnd, int delta);	// positive = up, in wheel notches
+//NOTE: the wheel's delta travels in a *signed 16-bit field* of the message (the
+//NOTE high word of wParam) already multiplied by WHEEL_DELTA (120), so one
+//NOTE message carries at most 32767/120 notches. Past that the product no longer
+//NOTE fits the field and the wheel spins the other way — measured with
+//NOTE smoke/msglog: 273 notches arrived as +273, and 274 (the high word 0x8070)
+//NOTE arrived as -272.
+#define WINTEST_WHEEL_MAX	273
+// One type_text call types this many UTF-16 units at most; a longer text is
+// refused whole (wintest_input_type_text returns -2) rather than typed half.
+#define WINTEST_TYPE_CHARS	4096
 extern int wintest_input_type_text (HWND hwnd, const char* text);	// UTF-8
 // Chord: press all keys in order, release in reverse. Key names: modifier and
 // special names (ctrl, alt, shift, win, enter, esc, tab, space, backspace,
 // delete, insert, home, end, pgup, pgdn, arrows, f1..f24) or single letters
-// and digits.
+// and digits — in their own case, so "A" types a capital.
 extern int wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys);
+
+// Forget the point the wheel is aimed at (the last point the agent touched in a
+// window): the session's apps are gone, and a recycled top-level handle is not
+// the window that was touched.
+extern void wintest_forget_point (void);
 
 // Key name to virtual-key code; *unicode gets true for letters/digits typed
 // via WM_CHAR. 0 when the name is unknown. For tests.

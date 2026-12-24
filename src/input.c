@@ -82,8 +82,13 @@ wintest_key_lookup (const char* name, bool* unicode)
 	// Single letters and digits go through WM_CHAR so layout and shift state
 	// cannot corrupt them.
 	if (!name[1]) {
-		char c = (char) tolower ((unsigned char) name[0]);
-		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+		//NOTE: the case is kept: "A" types A. Lowering here used to make
+		//NOTE press_keys ["A"] type "a" — the one thing the agent could not
+		//NOTE say with this tool — while the lowering it wanted (recognising
+		//NOTE a letter whatever its case) needs only the test below.
+		char c = name[0];
+		char lo = (char) tolower ((unsigned char) c);
+		if ((lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9')) {
 			if (unicode) *unicode = true;
 			return (WORD) c;
 		}
@@ -103,7 +108,16 @@ wintest_key_lookup (const char* name, bool* unicode)
 static int
 wintest_post (HWND target, UINT msg, WPARAM w, LPARAM l, const char* what)
 {
-	if (!PostMessage (target, msg, w, l)) {
+	//NOTE: PostMessageW spelled out, because the bare PostMessage is the *ANSI*
+	//NOTE: entry point here (the build does not define UNICODE) and the ANSI one
+	//NOTE: narrows the wParam of a character message to a single byte: posting
+	//NOTE: WM_CHAR 0x4E2D arrived as 0x002D, and an emoji's two halves as their
+	//NOTE: low bytes, so type_text typed "-" and "=" for 中 and a smiley (measured
+	//NOTE: with smoke/msglog, and with a same-process probe that posted the same
+	//NOTE: value through both entry points). Every other message id, and lParam,
+	//NOTE: come through whole — a WM_MOUSEWHEEL's delta and a pointer lParam are
+	//NOTE: untouched — so only typed text above U+00FF was affected.
+	if (!PostMessageW (target, msg, w, l)) {
 		//NOTE: input can destroy its own target: Enter on a dialog's default
 		//NOTE: button, a click on Close. The messages already delivered had
 		//NOTE: their effect, so a vanished target is success, not failure —
@@ -153,6 +167,10 @@ wintest_image_to_screen (HWND hwnd, int x, int y, POINT* out)
 struct wintest_focusent {
 	HWND top;
 	HWND child;
+	//NOTE: when it was last used: the table is full before a long session ends,
+	//NOTE and the oldest entry is the one worth giving up (see
+	//NOTE wintest_note_interaction).
+	ULONGLONG stamp;
 };
 
 #define WINTEST_FOCUS_SLOTS 16
@@ -164,17 +182,41 @@ wintest_note_interaction (HWND top, HWND child)
 {
 	//NOTE: only children of the operated window are meaningful key targets.
 	if (!child || child == top || !IsWindow (child)) return;
+	ULONGLONG now = GetTickCount64 ();
 	for (size_t i = 0; i < wintest_focus_n; i++) {
 		if (wintest_focus_table[i].top == top) {
 			wintest_focus_table[i].child = child;
+			wintest_focus_table[i].stamp = now;
 			return;
 		}
 	}
 	if (wintest_focus_n < WINTEST_FOCUS_SLOTS) {
 		wintest_focus_table[wintest_focus_n].top = top;
 		wintest_focus_table[wintest_focus_n].child = child;
+		wintest_focus_table[wintest_focus_n].stamp = now;
 		wintest_focus_n++;
+		return;
 	}
+	//NOTE: full. A slot whose window is gone is the cheapest to give up; failing
+	//NOTE that, the least recently used one goes, so the next window's child is
+	//NOTE remembered instead of every later window being silently forgotten.
+	size_t victim = 0;
+	bool dead = false;
+	for (size_t i = 0; i < wintest_focus_n; i++) {
+		if (!IsWindow (wintest_focus_table[i].child)) {
+			victim = i;
+			dead = true;
+			break;
+		}
+	}
+	if (!dead) {
+		for (size_t i = 1; i < wintest_focus_n; i++)
+			if (wintest_focus_table[i].stamp < wintest_focus_table[victim].stamp)
+				victim = i;
+	}
+	wintest_focus_table[victim].top = top;
+	wintest_focus_table[victim].child = child;
+	wintest_focus_table[victim].stamp = now;
 }
 
 static HWND
@@ -218,8 +260,15 @@ wintest_key_target (HWND hwnd)
 	DWORD tid = GetWindowThreadProcessId (hwnd, NULL);
 	memset (&gi, 0, sizeof gi);
 	gi.cbSize = sizeof gi;
+	//NOTE: the focused control, but only when it belongs to the window the agent
+	//NOTE named: GetGUIThreadInfo reports what that thread holds focus, which is
+	//NOTE not necessarily a descendant of this window (a modal child of another
+	//NOTE top-level window, a recycled handle). Without the check a key could go
+	//NOTE to a window outside the target — the same reason the remembered child
+	//NOTE below is checked.
 	if (tid && GetGUIThreadInfo (tid, &gi)
-	    && gi.hwndFocus && gi.hwndFocus != hwnd && IsWindow (gi.hwndFocus))
+	    && gi.hwndFocus && gi.hwndFocus != hwnd && IsWindow (gi.hwndFocus)
+	    && wintest_is_descendant (gi.hwndFocus, hwnd))
 		return gi.hwndFocus;
 
 	//NOTE: no focused child reported: the child the agent last operated on,
@@ -500,12 +549,24 @@ wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out, RECT* frame_out,
 //NOTE: arrive at the parent's (115,13), which is nowhere near the edit).
 static POINT wintest_last_screen;
 static HWND wintest_last_hwnd;
+static bool wintest_last_valid;
 
 static void
 wintest_note_point (HWND hwnd, POINT screen)
 {
 	wintest_last_hwnd = hwnd;
 	wintest_last_screen = screen;
+	wintest_last_valid = true;
+}
+
+// Forget the remembered point. The session's apps are gone with it, and a
+// top-level handle Windows hands to the next window is not the one that was
+// touched: aiming the wheel at it would scroll a window the agent never named.
+void
+wintest_forget_point (void)
+{
+	wintest_last_hwnd = NULL;
+	wintest_last_valid = false;
 }
 
 
@@ -657,20 +718,35 @@ wintest_input_scroll (HWND hwnd, int delta)
 	//NOTE: list under the wheel is the thing that scrolls, and a WM_MOUSEWHEEL
 	//NOTE: posted to the top window never reaches it.
 	RECT rc;
-	GetClientRect (hwnd, &rc);
+	//NOTE: checked like every other geometry call in this file: an uninitialized
+	//NOTE rect would put the wheel message at a point that means nothing.
+	if (!GetClientRect (hwnd, &rc)) return -1;
 	HWND target = hwnd;
 	POINT pt = { rc.right / 2, rc.bottom / 2 };	//NOTE: no pointer: the middle.
-	if (wintest_last_hwnd == hwnd) {
-		POINT client;
-		HWND t = wintest_child_at (hwnd, wintest_last_screen, &client);
-		RECT trc;
-		if (GetClientRect (t, &trc) && PtInRect (&trc, client)) {
-			target = t;
-			pt = client;
+	if (wintest_last_valid && wintest_last_hwnd == hwnd) {
+		//NOTE: the remembered point has to be inside this window's frame: a
+		//NOTE recycled top-level handle at another place on the desktop is a
+		//NOTE different window, and its wheel would land nowhere near it.
+		RECT fr;
+		if (wintest_frame_rect (hwnd, &fr) && PtInRect (&fr, wintest_last_screen)) {
+			POINT client;
+			HWND t = wintest_child_at (hwnd, wintest_last_screen, &client);
+			RECT trc;
+			if (t && wintest_is_descendant (t, hwnd)
+			    && GetClientRect (t, &trc) && PtInRect (&trc, client)) {
+				target = t;
+				pt = client;
+			}
+			//NOTE: a remembered point outside its window's client rect would be
+			//NOTE an out-of-spec wheel message, so the middle stands in for it.
 		}
-		//NOTE: a remembered point outside its window's client rect would be
-		//NOTE: an out-of-spec wheel message, so the middle stands in for it.
 	}
+	//NOTE: the wheel's delta field is a signed 16-bit word already multiplied by
+	//NOTE WHEEL_DELTA, so a notch count past WINTEST_WHEEL_MAX wraps and the
+	//NOTE wheel spins the other way. Clamped here and in the tool layer, which
+	//NOTE says so, so the schema and the code agree.
+	if (delta > WINTEST_WHEEL_MAX) delta = WINTEST_WHEEL_MAX;
+	if (delta < -WINTEST_WHEEL_MAX) delta = -WINTEST_WHEEL_MAX;
 	DWORD data = (DWORD) ((INT) delta * WHEEL_DELTA);
 	return wintest_post (target, WM_MOUSEWHEEL,
 			     (WPARAM) (data << 16),
@@ -682,16 +758,32 @@ int
 wintest_input_type_text (HWND hwnd, const char* text)
 {
 	if (!text || !*text) return 0;
-	wchar_t wbuf[4096];
+	wchar_t wbuf[WINTEST_TYPE_CHARS];
+	//NOTE: sized first, and a text too long for one call is refused outright.
+	//NOTE MultiByteToWideChar does not truncate — it fails when the buffer cannot
+	//NOTE hold the whole string — so "type what fits" would mean finding the
+	//NOTE prefix by hand, and half of 5000 characters typed into a field the
+	//NOTE agent cannot see is worse than a clear "send it in parts". The sizing
+	//NOTE call counts the terminator too, so a 4096-character text is the last
+	//NOTE one that fits.
+	int need = MultiByteToWideChar (CP_UTF8, 0, text, -1, NULL, 0);
+	if (need <= 0) return -1;		//NOTE: invalid UTF-8; nothing was typed.
+	if (need > (int) countof (wbuf)) return -2;	//NOTE: too long; nothing typed.
 	//NOTE: -1 makes MultiByteToWideChar return the length *with* the terminator,
 	//NOTE: so the loop stops at wn - 1: posting the NUL sent a WM_CHAR 0x0000
 	//NOTE: after the text (measured with smoke/msglog), which a control that
 	//NOTE: appends what it is given puts in the middle of its string.
-	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf,
-				      (int) sizeof wbuf / sizeof *wbuf - 1);
+	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf, (int) countof (wbuf));
 	if (wn <= 0) return -1;
 	HWND target = wintest_key_target (hwnd);
 	for (int i = 0; i < wn - 1; i++) {
+		//NOTE: a character outside the BMP (an emoji, most of CJK extension B)
+		//NOTE: is two wchar_t — a high surrogate and a low one — and they go
+		//NOTE as the two WM_CHARs, high then low, that the input stack itself
+		//NOTE uses for such a character: that is what a control storing UTF-16
+		//NOTE combines back into the one character. Packing the pair into a
+		//NOTE single 32-bit wParam instead would be a value no app reads, since
+		//NOTE WM_CHAR's wParam is a 16-bit character code.
 		int rc = wintest_post_char (target, wbuf[i]);
 		if (rc) return rc;
 		Sleep (5);	//NOTE: let text controls interleave naturally.

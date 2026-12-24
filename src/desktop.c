@@ -779,6 +779,10 @@ wintest_session_reset (void)
 	}
 	wlaunch_n = 0;
 	wintest_session_unlock ();
+	//NOTE: the next session's wheel aim is a first again: the remembered point
+	//NOTE belongs to a window that is gone, and its handle may be handed out
+	//NOTE again (see wintest_forget_point).
+	wintest_forget_point ();
 	//NOTE: the next session's first window is a first again.
 	wfront_last = NULL;
 }
@@ -1767,7 +1771,7 @@ wintest_pid_close (DWORD pid)
 	ctx.cap = WINTEST_MAX_WINDOWS;
 	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
 	for (ssize_t i = 0; i < ctx.n; i++)
-		PostMessage (wins[i].hwnd, WM_CLOSE, 0, 0);
+		PostMessageW (wins[i].hwnd, WM_CLOSE, 0, 0);
 
 	HANDLE proc = OpenProcess (PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
 	if (!proc) return;

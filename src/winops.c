@@ -133,7 +133,9 @@ wintest_window_close (HWND hwnd, int timeout_ms)
 {
 	DWORD pid = 0;
 	GetWindowThreadProcessId (hwnd, &pid);
-	PostMessage (hwnd, WM_CLOSE, 0, 0);
+	//NOTE: the W entry point, like every other post in this tree: the bare one is
+	//NOTE the ANSI entry point, which narrows a character message's wParam.
+	PostMessageW (hwnd, WM_CLOSE, 0, 0);
 
 	ULONGLONG deadline = GetTickCount64 () + (ULONGLONG) timeout_ms;
 	while (GetTickCount64 () < deadline) {

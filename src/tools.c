@@ -239,9 +239,14 @@ parse_str_array (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name,
 	out->n = 0;
 	if (!out->v) { free (json); return false; }
 
+	//NOTE: whether the array's ] was seen. Running out of JSON before it means the
+	//NOTE arguments were truncated, and a truncated list would otherwise be a
+	//NOTE silently shorter one — a chord missing its last key, a launch missing
+	//NOTE its last argument — with the call reported as done.
+	bool closed = false;
 	while (p < end) {
 		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-		if (p < end && *p == ']') { p++; break; }
+		if (p < end && *p == ']') { p++; closed = true; break; }
 		if (p >= end || *p != '"') {
 			free (json);
 			for (size_t i = 0; i < out->n; i++) free (out->v[i]);
@@ -320,9 +325,17 @@ parse_str_array (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name,
 		out->v[out->n++] = s;
 		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
 		if (p < end && *p == ',') { p++; continue; }
-		if (p < end && *p == ']') { p++; break; }
+		if (p < end && *p == ']') { p++; closed = true; break; }
 	}
 	free (json);
+	if (!closed) {
+		for (size_t i = 0; i < out->n; i++) free (out->v[i]);
+		free (out->v);
+		out->v = NULL;
+		out->n = 0;
+		errf (ucbr, "'%s' is a truncated array (its ']' is missing)", name);
+		return false;
+	}
 	return true;
 }
 
@@ -923,6 +936,13 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		      (unsigned long long) (intptr_t) j->hwnd);
 		return 0;
 	}
+	if (rc == -2) {
+		//NOTE: refused, not cut: saying "ok" here would hide that nothing
+		//NOTE was typed, and "failed (status -2)" would hide why.
+		textf (ucbr, "%s: the text is longer than one call types (%d characters), "
+		      "so none of it was typed — send it in parts", what, WINTEST_TYPE_CHARS - 1);
+		return 0;
+	}
 	if (rc) {
 		errf (ucbr, "%s failed (status %d)", what, rc);
 		return 0;
@@ -1005,6 +1025,15 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "'delta' is required and must be non-zero");
 		return;
 	}
+	//NOTE: clamped to what one message can carry (see WINTEST_WHEEL_MAX), and the
+	//NOTE clamp is said out loud: an agent that asked for 1000 notches and was
+	//NOTE given 273 should not have to guess. wintest_input_scroll clamps too.
+	bool clipped = false;
+	if (delta > WINTEST_WHEEL_MAX) { delta = WINTEST_WHEEL_MAX; clipped = true; }
+	if (delta < -WINTEST_WHEEL_MAX) { delta = -WINTEST_WHEEL_MAX; clipped = true; }
+	if (clipped)
+		textf (ucbr, "mouse_scroll: delta was clamped to %d notches — one wheel "
+		      "message carries no more", WINTEST_WHEEL_MAX);
 	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, delta, NULL, { NULL, 0, 0 },
 				       NULL, SCROLL };
 	run_input (&j, ucbr, "mouse_scroll");
@@ -1974,12 +2003,14 @@ static const struct wintest_tprop drag_props[] = {
 
 static const struct wintest_tprop scroll_props[] = {
 	HWND_PROP,
-	P_I ("delta", "Wheel notches: positive up, negative down."),
+	P_I ("delta", "Wheel notches: positive up, negative down. One message carries at "
+		      "most 273 notches; more is clamped."),
 };
 
 static const struct wintest_tprop type_props[] = {
 	HWND_PROP,
-	P_S ("text", "UTF-8 text to type."),
+	P_S ("text", "UTF-8 text to type. One call types 4095 characters at most; a "
+		     "longer text is refused, so send it in parts."),
 };
 
 static const struct wintest_tprop keys_props[] = {
