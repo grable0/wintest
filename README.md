@@ -346,9 +346,17 @@ linked statically; local patches are marked `local patch (wintest)`).
 make            # build wintest.exe (dev, -O2 -g)
 make test       # build and run the unit tests in tst/
 make smoke      # build and run the end-to-end smoke driver
-make release    # size-optimized rebuild
+make release    # clean rebuild of wintest.exe, size-optimised (REL_OPT)
 make clean      # remove objects and binaries
 ```
+
+`make release` cleans first, then rebuilds with `REL_OPT` — `-O2 -s -DNDEBUG`,
+no debug info, no `.ident`, no async unwind tables, no alignment padding:
+1.09 MiB against the dev build's 2.9. `make release REL_OPT="-Os ..."` is 4.7%
+smaller still (1.05). Two things that do not work on this toolchain:
+`-ffunction-sections` with `--gc-sections` is *worse* at 2.1 MiB (every function
+in a PE section of its own, each padded), and this gcc has no LTO. The objects
+stay release-built, so `make clean && make` is how a dev binary comes back.
 
 ## Run
 

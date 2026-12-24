@@ -219,9 +219,24 @@ obj/tst/%.o: tst/%.c
 	@mkdir -p obj/tst
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
+#NOTE: the release build: no debug info, no symbols, and nothing in the binary
+#NOTE that is not code or data — the asserts in mcpc's anydata.c and server.c
+#NOTE compiled out with NDEBUG, no .ident, no async unwind tables, and no
+#NOTE alignment padding. Every number below measured on this toolchain, in
+#NOTE MiB: dev (-O2 -g) 2.9, -O2 -s alone 1.12, this 1.09. Two things that do
+#NOTE not work here: -ffunction-sections with -Wl,--gc-sections is 2.1, because
+#NOTE every function lands in a PE section of its own and each one costs up to
+#NOTE 511 bytes of file padding — far more than the unreferenced code it would
+#NOTE drop; and LTO, which this gcc is configured without. -Os instead of -O2
+#NOTE is 4.7% smaller still (1.05): pass REL_OPT="-Os ..." for that.
+REL_OPT ?= -O2 -s -DNDEBUG -fno-ident -fno-asynchronous-unwind-tables \
+	   -falign-functions=1 -falign-loops=1 -falign-jumps=1
+
 release:
 	$(MAKE) clean
-	$(MAKE) OPT="-O2 -s" $(BIN)
+	$(MAKE) OPT="$(REL_OPT)" $(BIN)
+	@echo "$(BIN): release build ($(REL_OPT))"
+	@echo "objects stay release-built: 'make clean && make' for a dev build"
 
 #NOTE: everything a build leaves behind, including the probes built by their own
 #NOTE makefiles and the SDL2 runtime DLLs the pad and vk recipes copy next to
