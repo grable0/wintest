@@ -57,13 +57,36 @@ main (int argc, char** argv)
 	while ((c = getopt_long (argc, argv, "-s:d:h", longopts, NULL)) != -1) {
 		switch (c) {
 			case 'd': {
-				if (!*optarg || strlen (optarg) > 63) {
+				//NOTE: converted first and checked: the limit is on the
+				//NOTE *characters* of the name (63, the desktop name's own
+				//NOTE limit), while the guard this replaced counted the UTF-8
+				//NOTE bytes — so a 30-character CJK name, legal for Windows,
+				//NOTE was refused, and a name whose conversion failed would
+				//NOTE have gone on as an empty desktop name.
+				static wchar_t desktop_buf[64];
+				//NOTE: strict: the name identifies the desktop, and quietly
+				//NOTE turning a stray byte into U+FFFD could give two different
+				//NOTE names the one desktop.
+				int need = MultiByteToWideChar (CP_UTF8, MB_ERR_INVALID_CHARS,
+							    optarg, -1, NULL, 0);
+				if (need <= 0) {
+					fprintf (stderr, "wintest: --desktop is not valid UTF-8: '%s'\n",
+						 optarg);
+					return 2;
+				}
+				//NOTE: the sizing call counts the terminator, so 64 units is
+				//NOTE the whole buffer, 1 is an empty name and 63 is the longest.
+				if (need <= 1 || need > (int) (sizeof desktop_buf / sizeof *desktop_buf)) {
 					fprintf (stderr, "wintest: --desktop wants a name of 1..63 characters\n");
 					return 2;
 				}
-				static wchar_t desktop_buf[64];
-				MultiByteToWideChar (CP_UTF8, 0, optarg, -1, desktop_buf,
-					     (int) (sizeof desktop_buf / sizeof *desktop_buf));
+				if (MultiByteToWideChar (CP_UTF8, MB_ERR_INVALID_CHARS, optarg, -1,
+							 desktop_buf,
+							 (int) (sizeof desktop_buf / sizeof *desktop_buf)) <= 0) {
+					fprintf (stderr, "wintest: --desktop could not be converted: '%s'\n",
+						 optarg);
+					return 2;
+				}
 				wintest_desktop_name = desktop_buf;
 				desktop_given = true;
 				break;

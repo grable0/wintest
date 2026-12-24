@@ -197,6 +197,16 @@ HANGWIN_BIN := $(HANGWIN_DIR)/hangwin.exe
 hangwin:
 	$(MAKE) -C $(HANGWIN_DIR)
 
+#NOTE: the tiny window a launch is aimed at when the point is the window itself:
+#NOTE one top-level window, no children, a title and a class to find. tst/
+#NOTE test_launch.c names smoke/huewin.exe, and the idle-reaper and tree checks
+#NOTE are hand-run against it.
+HUEWIN_DIR := smoke/huewin
+HUEWIN_BIN := $(HUEWIN_DIR)/huewin.exe
+
+huewin:
+	$(MAKE) -C $(HUEWIN_DIR)
+
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -213,8 +223,14 @@ release:
 	$(MAKE) clean
 	$(MAKE) OPT="-O2 -s" $(BIN)
 
+#NOTE: everything a build leaves behind, including the probes built by their own
+#NOTE makefiles and the SDL2 runtime DLLs the pad and vk recipes copy next to
+#NOTE their exes (those two are the only things that keep a probe runnable from
+#NOTE another directory, and they are regenerable).
 clean:
-	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) $(PAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) smoke/gfx/clip.mp4
+	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
+	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) \
+	    smoke/gfx/clip.mp4 smoke/*.dll smoke/gfx/*.dll
 
 help:
 	@echo "wintest targets:"
@@ -224,6 +240,7 @@ help:
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
 	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
 	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
+	@echo "  huewin    build $(HUEWIN_BIN), the tiny window a launch is aimed at"
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
@@ -231,6 +248,11 @@ help:
 	@echo "  clean    remove objects and binaries"
 	@echo "  help     this message"
 
--include $(DEP)
+#NOTE: every generated dependency file, the tests' included: obj/tst/%.o is
+#NOTE compiled with -MMD like the rest, and without obj/tst/*.d a src/wintest.h
+#NOTE edit relinked the test binaries against stale objects — make test could
+#NOTE pass on a build that did not contain the change. A wildcard, because the
+#NOTE list is not known until the first build has run.
+-include $(DEP) $(wildcard obj/tst/*.d)
 
-.PHONY: all test smoke anim pad gfx vpad msglog hangwin release clean help
+.PHONY: all test smoke anim pad gfx vpad msglog hangwin huewin release clean help
