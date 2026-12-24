@@ -103,15 +103,28 @@ wintest_window_bring_to_front (HWND hwnd)
 }
 
 
+// Terminate a process and wait for it to actually go.
+//
+//NOTE: 0 = it is gone, -1 = it could not be signalled at all (no such process
+//NOTE: or access denied), WINTEST_KILL_SURVIVED = TerminateProcess went through
+//NOTE: but the process is still alive after the grace period. Not a hypothetical:
+//NOTE: an app the kernel cannot finish off survives the signal, and a caller
+//NOTE: told "killed" would go on believing a window that is still there.
+
 int
 wintest_kill_pid (DWORD pid)
 {
 	HANDLE proc = OpenProcess (PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
 	if (!proc) return -1;
-	TerminateProcess (proc, 1);
-	WaitForSingleObject (proc, 2000);
+	//NOTE: checked, because a failure here leaves the process running and the
+	//NOTE: caller reporting a kill that never happened.
+	bool ok = TerminateProcess (proc, 1) != FALSE;
+	DWORD wait = ok ? WaitForSingleObject (proc, 2000) : WAIT_FAILED;
 	CloseHandle (proc);
-	return 0;
+	if (!ok) return -1;
+	//NOTE: WAIT_OBJECT_0 is the process handle signalled at exit; a timeout
+	//NOTE means it is still running, WAIT_FAILED that the wait itself broke.
+	return wait == WAIT_OBJECT_0 ? 0 : WINTEST_KILL_SURVIVED;
 }
 
 

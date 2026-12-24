@@ -32,12 +32,22 @@ static void
 wintest_com_init (void)
 {
 	if (wintest_com_ready) return;
-	wintest_com_ready = true;
 	HRESULT hr = CoInitializeEx (NULL, COINIT_APARTMENTTHREADED);
-	if (FAILED (hr) && hr != RPC_E_CHANGED_MODE) return;
+	if (FAILED (hr) && hr != RPC_E_CHANGED_MODE) {
+		//NOTE: the apartment is not up: UIA cannot be created, but the flag
+		//NOTE is left alone so a later call can try again. Setting it here
+		//NOTE (as it used to be) turned one failed init into "UIA is off for
+		//NOTE: the rest of the session", including when the failure was a
+		//NOTE transient the next call would not have met.
+		return;
+	}
 	hr = CoCreateInstance (&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation,
 			       (void**) &wintest_uia);
 	if (FAILED (hr)) wintest_uia = NULL;
+	//NOTE: the apartment is initialized whether or not the instance came up, and
+	//NOTE CoUninitialize is never called: the flag says "this thread did its
+	//NOTE apartment init", not "UIA works".
+	wintest_com_ready = true;
 }
 
 
@@ -81,11 +91,23 @@ wintest_child_cb (HWND hwnd, LPARAM lp)
 	//NOTE: the Unicode names.
 	char text[1024] = { 0 };
 	DWORD_PTR result = 0;
-	SendMessageTimeout (hwnd, WM_GETTEXT, (WPARAM) (sizeof text - 1), (LPARAM) text,
-			    SMTO_ABORTIFHUNG, 300, &result);
+	bool sent = SendMessageTimeout (hwnd, WM_GETTEXT, (WPARAM) (sizeof text - 1), (LPARAM) text,
+					SMTO_ABORTIFHUNG, 300, &result) != FALSE;
 
-	ctx->n = wintest_append (ctx->out, ctx->cap, ctx->n, "  control hwnd=%llu class=%s text=\"%s\"\n",
-				 (unsigned long long) (intptr_t) hwnd, cls, text);
+	//NOTE: a control whose thread did not answer is not an empty control. Its
+	//NOTE text="" sent the agent hunting for a missing label when the label was
+	//NOTE only unreadable in that moment, so an unanswered control says so.
+	//NOTE: result is only the message's own return value when the send worked,
+	//NOTE: and for WM_GETTEXT 0 is a real answer (a control with no text): the
+	//NOTE: timeout is knowable from the return value alone.
+	if (sent)
+		ctx->n = wintest_append (ctx->out, ctx->cap, ctx->n,
+					 "  control hwnd=%llu class=%s text=\"%s\"\n",
+					 (unsigned long long) (intptr_t) hwnd, cls, text);
+	else
+		ctx->n = wintest_append (ctx->out, ctx->cap, ctx->n,
+					 "  control hwnd=%llu class=%s text=<no answer in 300 ms>\n",
+					 (unsigned long long) (intptr_t) hwnd, cls);
 	return TRUE;
 }
 
@@ -403,6 +425,11 @@ wintest_bstr (const char* s)
 //NOTE: pair a label with its control under one UIA Name (charmap: a text and
 //NOTE: an edit both named "Search for :"), so a name-based action picks the
 //NOTE: first same-named hit the pattern can actually act on.
+//NOTE: an unknown name answers false — see wintest_uia_action, which refuses a
+//NOTE: name outside the vocabulary before it ever gets here. Returning true for
+//NOTE: anything unrecognised used to send a typo to the element, where the
+//NOTE: dispatch chain found no branch for it and reported a failure with an
+//NOTE: HRESULT that said success.
 static bool
 wintest_elem_has_pattern (IUIAutomationElement* el, const char* pattern)
 {
@@ -416,8 +443,10 @@ wintest_elem_has_pattern (IUIAutomationElement* el, const char* pattern)
 	else if (!strcmp (pattern, "set_value")) {
 		ids[n++] = UIA_ValuePatternId;
 		ids[n++] = UIA_RangeValuePatternId;
-	} else {
+	} else if (!strcmp (pattern, "focus")) {
 		return true;	//NOTE: focus needs no pattern.
+	} else {
+		return false;
 	}
 	bool ok = false;
 	for (size_t i = 0; i < n && !ok; i++) {
@@ -431,15 +460,35 @@ wintest_elem_has_pattern (IUIAutomationElement* el, const char* pattern)
 }
 
 
+// The patterns uia_action can act with, and all of them: a name outside this list
+// is a mistake in the call, not something to try on the element.
+static const char* const wintest_patterns_ok[] = {
+	"invoke", "toggle", "select", "expand", "collapse", "set_value", "focus"
+};
+
+
 int
 wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char* value,
 		    char* out, size_t cap, size_t* len_out)
 {
 	if (!out || cap < 2 || !pattern || !*pattern) return -1;
+	size_t n = 0;
+	//NOTE: a name outside the vocabulary is refused here, before any COM round
+	//NOTE trip: a typo would otherwise be reported as an element that could not
+	//NOTE be acted on, which is a different problem from a mistyped pattern.
+	bool known = false;
+	for (size_t i = 0; i < countof (wintest_patterns_ok); i++)
+		if (!strcmp (pattern, wintest_patterns_ok[i])) { known = true; break; }
+	if (!known) {
+		n = wintest_append (out, cap, n, "unknown pattern \"%s\" (use invoke, toggle, "
+						 "select, expand, collapse, set_value or focus)\n",
+				 pattern);
+		if (len_out) *len_out = n;
+		return -1;
+	}
 	//NOTE: as for the tree: an action is a COM round trip into the app, and an
 	//NOTE: app that has stopped pumping never answers it.
 	if (!wintest_thread_answers (hwnd)) return -101;
-	size_t n = 0;
 	wintest_com_init ();
 	if (!wintest_uia) {
 		n = wintest_append (out, cap, n, "(UIA unavailable)\n");
@@ -516,6 +565,11 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 
 	HRESULT hr = E_NOTIMPL;
 	const char* how = "pattern not supported";
+	//NOTE: whether the action was actually performed. An HRESULT alone cannot
+	//NOTE answer that: a pattern query on an element without the pattern can come
+	//NOTE back S_OK with a NULL interface (seen on a trackbar thumb), and a call
+	//NOTE that never ran then reported success. Only having acted is proof.
+	bool acted = false;
 
 	if (!strcmp (pattern, "invoke")) {
 		IUIAutomationInvokePattern* p = NULL;
@@ -523,6 +577,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		if (SUCCEEDED (hr) && p) {
 			hr = IUIAutomationInvokePattern_Invoke (p);
 			how = "invoke";
+			acted = true;
 		}
 		if (p) IUIAutomationInvokePattern_Release (p);
 	} else if (!strcmp (pattern, "toggle")) {
@@ -531,6 +586,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		if (SUCCEEDED (hr) && p) {
 			hr = IUIAutomationTogglePattern_Toggle (p);
 			how = "toggle";
+			acted = true;
 		}
 		if (p) IUIAutomationTogglePattern_Release (p);
 	} else if (!strcmp (pattern, "select")) {
@@ -540,6 +596,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		if (SUCCEEDED (hr) && p) {
 			hr = IUIAutomationSelectionItemPattern_Select (p);
 			how = "select";
+			acted = true;
 		}
 		if (p) IUIAutomationSelectionItemPattern_Release (p);
 	} else if (!strcmp (pattern, "expand") || !strcmp (pattern, "collapse")) {
@@ -550,6 +607,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 			hr = !strcmp (pattern, "expand") ? IUIAutomationExpandCollapsePattern_Expand (p)
 			     : IUIAutomationExpandCollapsePattern_Collapse (p);
 			how = pattern;
+			acted = true;
 		}
 		if (p) IUIAutomationExpandCollapsePattern_Release (p);
 	} else if (!strcmp (pattern, "set_value")) {
@@ -557,18 +615,33 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		hr = IUIAutomationElement_GetCurrentPattern (el, UIA_ValuePatternId, (IUnknown**) &vp);
 		if (SUCCEEDED (hr) && vp) {
 			BSTR sv = wintest_bstr (value && *value ? value : "");
-			hr = IUIAutomationValuePattern_SetValue (vp, sv);
-			how = "value";
-			if (sv) SysFreeString (sv);
+			if (!sv) {
+				//NOTE: SetValue (vp, NULL) would be a call that sets
+				//NOTE nothing, and "value" in the report would be a
+				//NOTE lie; out of memory says what happened instead.
+				hr = E_OUTOFMEMORY;
+				how = "out of memory";
+			} else {
+				hr = IUIAutomationValuePattern_SetValue (vp, sv);
+				how = "value";
+				acted = true;
+			}
+			SysFreeString (sv);
 			IUIAutomationValuePattern_Release (vp);
 		}
-		//NOTE: sliders and spinners take numbers, not strings: when there
-		//NOTE: is no string ValuePattern, fall back to RangeValuePattern.
-		if (!vp) {
+		//NOTE: sliders and spinners take numbers, not strings: fall back to
+		//NOTE RangeValuePattern both when there is no string ValuePattern to
+		//NOTE ask for and when the string set itself was refused — a control
+		//NOTE that answers the string pattern but not the write still has the
+		//NOTE number one, and trying it is the only way to find out.
+		//NOTE: The HRESULT from the first attempt is kept when the second has
+		//NOTE nothing to offer, so the report names the attempt that failed
+		//NOTE rather than a query that found nothing.
+		if (!acted) {
 			IUIAutomationRangeValuePattern* rp = NULL;
-			hr = IUIAutomationElement_GetCurrentPattern (el, UIA_RangeValuePatternId,
-								      (IUnknown**) &rp);
-			if (SUCCEEDED (hr) && rp) {
+			HRESULT qhr = IUIAutomationElement_GetCurrentPattern (el, UIA_RangeValuePatternId,
+										(IUnknown**) &rp);
+			if (SUCCEEDED (qhr) && rp) {
 				//NOTE: w64devkit's prototype takes the double directly.
 				//NOTE: the value must be a complete number, so a stray
 				//NOTE: string cannot silently set the control to zero.
@@ -581,6 +654,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 				} else {
 					hr = IUIAutomationRangeValuePattern_SetValue (rp, d);
 					how = "range_value";
+					acted = SUCCEEDED (hr);
 				}
 				IUIAutomationRangeValuePattern_Release (rp);
 			}
@@ -588,7 +662,14 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 	} else if (!strcmp (pattern, "focus")) {
 		hr = IUIAutomationElement_SetFocus (el);
 		how = "set_focus";
+		acted = true;
 	}
+
+	//NOTE: nothing was performed on the element (no such pattern on it, or a
+	//NOTE query that came back S_OK with no interface): the HRESULT is not a
+	//NOTE verdict, so make it one rather than report success for a call that
+	//NOTE did nothing.
+	if (!acted && SUCCEEDED (hr)) hr = E_NOTIMPL;
 
 	n = wintest_append (out, cap, n, "uia_action %s on \"%s\" (%s): %s, hr=0x%08lx\n",
 			    pattern, ename ? ename : "", tname, how, (unsigned long) hr);

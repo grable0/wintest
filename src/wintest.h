@@ -271,6 +271,9 @@ extern int wintest_window_restore (HWND hwnd);
 extern int wintest_window_bring_to_front (HWND hwnd);
 // WM_CLOSE, wait up to timeout_ms, terminate the process if still alive.
 extern int wintest_window_close (HWND hwnd, int timeout_ms);
+// Terminate a process and wait for it to go: 0 gone, -1 could not be signalled
+// (no such process, access denied), WINTEST_KILL_SURVIVED signalled but alive.
+#define WINTEST_KILL_SURVIVED	(-2)
 extern int wintest_kill_pid (DWORD pid);
 // Poll until a window matches (any of pid / title_contains / class given),
 // timeout_ms budget; 0 success with out filled, -1 timeout/failure.

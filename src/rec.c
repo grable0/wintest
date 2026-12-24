@@ -220,7 +220,15 @@ rec_grab (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 	LeaveCriticalSection (&rec_cs);
 
 	bool scaled_down = scale < 1.0;
-	if (scaled_down) wintest_bmp_scale (&bmp, scale);
+	if (scaled_down && wintest_bmp_scale (&bmp, scale)) {
+		//NOTE: the scale could not be done (out of memory): keep the frame at
+		//NOTE its real size rather than promise one the pixels do not have.
+		//NOTE The manifest and the frame text both quote the size and the
+		//NOTE factor, and an agent aiming a click at "half size" coordinates
+		//NOTE would land outside the window.
+		scaled_down = false;
+		scale = 1.0;
+	}
 	uint8_t* png = NULL;
 	size_t len = 0;
 	int rc = wintest_bmp_png (&bmp, &png, &len);
@@ -426,7 +434,9 @@ wintest_rec_set_rc (ULONGLONG seq, int rc)
 int
 wintest_rec_stop (struct wintest_rec_result* out)
 {
-	if (!rec_inited) return -1;
+	//NOTE: the only entry point with no out-parameter check of its own; a NULL
+	//NOTE here would be a memset into nothing.
+	if (!rec_inited || !out) return -1;
 	EnterCriticalSection (&rec_cs);
 	if (!rec.active) {
 		LeaveCriticalSection (&rec_cs);

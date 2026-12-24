@@ -84,6 +84,43 @@ static DWORD wtree[WINTEST_MAX_TREE];
 static size_t wtree_n;
 static bool wtree_truncated;		// a refresh hit the cap since the last log
 
+//NOTE: the two tables above and the watch table (wintest_procs / wintest_phnd /
+//NOTE: wintest_exit_state) are written by the agent thread — the idle tick, the
+//NOTE: reaper's shift-downs, the watch's own shift-down, the session reset — and
+//NOTE: read by the server thread between jobs: every tool that names a window or
+//NOTE: a pid resets its tree's clock (wintest_touch_pid) and every close or kill
+//NOTE: marks what it asked for (wintest_expect_pid). Two threads on one array with
+//NOTE: nothing held meant a reader could take a tree's job handle in one hand and
+//NOTE: the reaper's CloseHandle in the other, or read a `touched` from the entry
+//NOTE: that has just moved down.
+//
+//NOTE: one critical section, held for the shortest thing that works: table reads
+//NOTE: and writes, plus the job's member list (a bounded syscall, no user code).
+//NOTE: It is never held across a wait, a tool call, wintest_agent_run or a note —
+//NOTE: wintest_note writes to stderr, which is a pipe, and a pipe nobody reads is
+//NOTE: a wait. The agent thread's own long sweeps (wintest_tree_adopt, the reaper's
+//NOTE: liveness scan, EnumWindows) run outside it, and so does everything the
+//NOTE: shutdown path does after the agent thread is gone: nothing else is left to
+//NOTE: race with.
+static CRITICAL_SECTION wsession_cs;
+static bool wsession_cs_ready;
+
+static void
+wintest_session_lock (void)
+{
+	if (!wsession_cs_ready) {
+		InitializeCriticalSection (&wsession_cs);
+		wsession_cs_ready = true;
+	}
+	EnterCriticalSection (&wsession_cs);
+}
+
+static void
+wintest_session_unlock (void)
+{
+	LeaveCriticalSection (&wsession_cs);
+}
+
 // An app the agent has not touched for this long is closed by wintest, the way
 // a user would close it, and terminated if it does not go away: a stale instance
 // left running after a session's work is done is the thing this prevents.
@@ -180,6 +217,9 @@ wintest_tree_add_watched (DWORD pid, HANDLE hnd)
 		CloseHandle (hnd);
 		return;
 	}
+	//NOTE: under the session lock: the server thread reads this table from
+	//NOTE wintest_expect_pid, and the entry's fields are written one by one.
+	wintest_session_lock ();
 	wintest_procs[wintest_nprocs] = pid;
 	wintest_phnd[wintest_nprocs] = hnd;
 	wintest_exit_state[wintest_nprocs] = WINTEST_EXP_NONE;
@@ -189,6 +229,7 @@ wintest_tree_add_watched (DWORD pid, HANDLE hnd)
 		snprintf (wintest_exes[wintest_nprocs],
 			  sizeof wintest_exes[wintest_nprocs], "pid=%lu", (unsigned long) pid);
 	wintest_nprocs++;
+	wintest_session_unlock ();
 }
 
 
@@ -361,6 +402,7 @@ wintest_touch_pid (DWORD pid)
 	if (!pid) return;
 	ULONGLONG now = GetTickCount64 ();
 	DWORD pids[WINTEST_MAX_TREE];
+	wintest_session_lock ();
 	for (size_t i = 0; i < wlaunch_n; i++) {
 		bool hit = pid == wlaunch[i].root;
 		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
@@ -368,6 +410,7 @@ wintest_touch_pid (DWORD pid)
 			if (pids[j] == pid) hit = true;
 		if (hit) wlaunch[i].touched = now;
 	}
+	wintest_session_unlock ();
 }
 
 
@@ -377,7 +420,9 @@ void
 wintest_touch_all (void)
 {
 	ULONGLONG now = GetTickCount64 ();
+	wintest_session_lock ();
 	for (size_t i = 0; i < wlaunch_n; i++) wlaunch[i].touched = now;
+	wintest_session_unlock ();
 }
 
 
@@ -425,8 +470,12 @@ wintest_expect_pid (DWORD pid)
 
 // Mark pid, and everything in the launch tree that holds it, with flags saying
 // how its exit came to be expected (see WINTEST_EXP_*).
+//
+//NOTE: the _locked forms are for a caller that already holds wsession_cs; the
+//NOTE: public one takes it (the server thread calls it from a tool, the agent
+//NOTE: thread from the reaper, which holds nothing at those points).
 static void
-wintest_mark_pid (DWORD pid, unsigned flags)
+wintest_mark_pid_locked (DWORD pid, unsigned flags)
 {
 	for (size_t i = 0; i < wintest_nprocs; i++)
 		if (wintest_procs[i] == pid) wintest_exit_state[i] |= flags;
@@ -434,9 +483,19 @@ wintest_mark_pid (DWORD pid, unsigned flags)
 
 
 static void
+wintest_mark_pid (DWORD pid, unsigned flags)
+{
+	wintest_session_lock ();
+	wintest_mark_pid_locked (pid, flags);
+	wintest_session_unlock ();
+}
+
+
+static void
 wintest_mark_tree (DWORD pid, unsigned flags)
 {
-	wintest_mark_pid (pid, flags);
+	wintest_session_lock ();
+	wintest_mark_pid_locked (pid, flags);
 	DWORD pids[WINTEST_MAX_TREE];
 	HANDLE job = wintest_launch_of (pid);
 	size_t n = job ? wintest_job_pids (job, pids, WINTEST_MAX_TREE) : 0;
@@ -447,6 +506,7 @@ wintest_mark_tree (DWORD pid, unsigned flags)
 				break;
 			}
 	}
+	wintest_session_unlock ();
 }
 
 
@@ -538,13 +598,17 @@ wintest_watch (void)
 				      exn, (unsigned long) wintest_procs[i]);
 		}
 		CloseHandle (wintest_phnd[i]);
-		//NOTE: drop it from the tracked set and keep watching the rest.
+		//NOTE: drop it from the tracked set and keep watching the rest. The
+		//NOTE: shift moves whole entries under the session lock (see wsession_cs);
+		//NOTE: the handle is closed once it is out of the table.
+		wintest_session_lock ();
 		for (size_t j = i; j + 1 < wintest_nprocs; j++) {
 			wintest_procs[j] = wintest_procs[j + 1];
 			wintest_phnd[j] = wintest_phnd[j + 1];
 			wintest_exit_state[j] = wintest_exit_state[j + 1];
 		}
 		wintest_nprocs--;
+		wintest_session_unlock ();
 		if (wintest_nprocs == 0) {
 			//NOTE: before calling the session over, look once more for
 			//NOTE: what the exiting process left behind: a launcher that
@@ -626,10 +690,16 @@ wintest_reap_idle (void)
 			if (alive) pids[live++] = pids[j];
 		}
 		if (!live) {
-			//NOTE: nothing left of it: forget the launch and its job.
-			CloseHandle (t->job);
+			//NOTE: nothing left of it: forget the launch and its job. The
+			//NOTE: shift moves whole entries, so it happens under the session
+			//NOTE: lock (see wsession_cs); the job handle is closed once it is
+			//NOTE: out of the table.
+			HANDLE job = t->job;
+			wintest_session_lock ();
 			for (size_t j = i; j + 1 < wlaunch_n; j++) wlaunch[j] = wlaunch[j + 1];
 			wlaunch_n--;
+			wintest_session_unlock ();
+			CloseHandle (job);
 			i--;
 			continue;
 		}
@@ -690,6 +760,9 @@ wintest_session_reset (void)
 {
 	fprintf (stderr, "wintest: session over (its last app exited); the desktop "
 		 "stays and the next launch starts a new session\n");
+	//NOTE: under the session lock: a tool call already on the server thread can
+	//NOTE still be naming one of these windows (see wsession_cs).
+	wintest_session_lock ();
 	for (size_t i = 0; i < wintest_nprocs; i++) {
 		if (wintest_phnd[i]) {
 			CloseHandle (wintest_phnd[i]);
@@ -705,6 +778,7 @@ wintest_session_reset (void)
 		wlaunch[i].root = 0;
 	}
 	wlaunch_n = 0;
+	wintest_session_unlock ();
 	//NOTE: the next session's first window is a first again.
 	wfront_last = NULL;
 }
@@ -1528,6 +1602,9 @@ wintest_launch_job (void* arg)
 		fprintf (stderr, "wintest: cannot put pid=%lu in the job (err %lu)\n",
 			 (unsigned long) pi.dwProcessId, (unsigned long) GetLastError ());
 	if (ljob && wlaunch_n < WINTEST_MAX_TREE) {
+		//NOTE: under the session lock (see wsession_cs): a tool on the server
+		//NOTE thread reads this table between jobs.
+		wintest_session_lock ();
 		wlaunch[wlaunch_n].job = ljob;
 		wlaunch[wlaunch_n].root = pi.dwProcessId;
 		//NOTE: the idle clock starts now: an app nothing ever touches is closed
@@ -1536,6 +1613,7 @@ wintest_launch_job (void* arg)
 		wlaunch[wlaunch_n].reaped = false;
 		wlaunch[wlaunch_n].closing = 0;
 		wlaunch_n++;
+		wintest_session_unlock ();
 	} else if (ljob) {
 		fprintf (stderr, "wintest: the launch list reached the %d-entry cap; pid=%lu "
 			 "spawns will not be tracked\n", WINTEST_MAX_TREE,

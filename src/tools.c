@@ -390,10 +390,20 @@ run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, 
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
+	if (rc == -102) {
+		//NOTE: abandoned at the deadline: the copy stays with the wedged job.
+		wedge_failure (ucbr, what, rc);
+		return -1;
+	}
+	//NOTE: the copy comes back even when the op failed: an op that explains what
+	//NOTE it could not do — a UIA action's line naming the HRESULT — writes that
+	//NOTE into its own block, and dropping it here left the agent with a bare
+	//NOTE "failed (status -1)" and nothing about why.
+	if (copy && home) memcpy (home, copy, arg_size);
+	free (copy);
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) hwnd);
-		free (copy);
 		return 0;
 	}
 	if (rc == -101) {
@@ -403,21 +413,12 @@ run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, 
 		errf (ucbr, "%s: the app's UI thread is not answering, so UI Automation "
 			      "was refused rather than waited on (describe_window reports "
 			      "the thread state; kill ends the app)", what);
-		free (copy);
 		return 0;
-	}
-	if (rc == -102) {
-		//NOTE: abandoned at the deadline: the copy stays with the wedged job.
-		wedge_failure (ucbr, what, rc);
-		return -1;
 	}
 	if (rc) {
 		errf (ucbr, "%s failed (status %d)", what, rc);
-		free (copy);
 		return 0;
 	}
-	if (copy && home) memcpy (home, copy, arg_size);
-	free (copy);
 	return 1;
 }
 
@@ -1103,7 +1104,12 @@ wintest_shot_run (void* a)
 			scale /= 2.0;
 			j->scaled_down = true;
 		}
-		if (scale < 1.0) wintest_bmp_scale (&bmp, scale);
+		if (scale < 1.0 && wintest_bmp_scale (&bmp, scale)) {
+			//NOTE: out of memory for the scaled buffer: keep the frame at its
+			//NOTE real size rather than report one the pixels do not have.
+			scale = 1.0;
+			j->scaled_down = false;
+		}
 		uint8_t* png = NULL;
 		size_t len = 0;
 		int rc = wintest_bmp_png (&bmp, &png, &len);
@@ -1123,8 +1129,14 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	int fps = fps_default ? fps_default : get_i32 (tool, ucbr, "fps", 5);
-	int frames = frames_default ? frames_default : get_i32 (tool, ucbr, "frames", 5);
+	//NOTE: only a caller that can ask for a slideshow reads fps and frames. The
+	//NOTE one that cannot (screenshot: one frame, and no fps or frames in its
+	//NOTE schema) must not have them read at all: a client sending an fps it
+	//NOTE cannot use used to fail the whole call on that parameter.
+	bool slideshow = !frames_default;
+	int fps = fps_default ? fps_default : (slideshow ? get_i32 (tool, ucbr, "fps", 5) : 1);
+	int frames = frames_default ? frames_default
+				   : (slideshow ? get_i32 (tool, ucbr, "frames", 5) : 1);
 	if (fps == INT32_MIN || frames == INT32_MIN) return;
 	if (fps < 1) fps = 1;
 	if (fps > WINTEST_CAPTURE_FPS_CAP) fps = WINTEST_CAPTURE_FPS_CAP;
@@ -1673,13 +1685,23 @@ kill_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		wintest_rec_set_rc (seq, krc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
+	if (wedge_failure (ucbr, "kill", krc)) return;
+	if (krc == WINTEST_KILL_SURVIVED) {
+		//NOTE: the signal went through and the process is still running. The
+		//NOTE: agent asked for this one to end, so its later exit is not news,
+		//NOTE: but while it lives its windows are still there — say so.
+		errf (ucbr, "kill: pid=%d is still alive after the termination signal "
+		      "(it did not go away)", (int) pid);
+		return;
+	}
+	if (krc) {
+		errf (ucbr, "kill failed: no such process or access denied");
+		return;
+	}
 	//NOTE: the agent asked for this one to end, so its exit is not news; a crash
 	//NOTE on the way out still is (wintest_watch decides).
-	if (!krc) wintest_expect_pid ((DWORD) pid);
-	if (krc)
-		errf (ucbr, "kill failed: no such process or access denied");
-	else
-		textf (ucbr, "killed pid=%d", (int) pid);
+	wintest_expect_pid ((DWORD) pid);
+	textf (ucbr, "killed pid=%d", (int) pid);
 }
 
 
