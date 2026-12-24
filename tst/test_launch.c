@@ -74,10 +74,15 @@ test_lpdesktop (void)
 	small[0] = L'X';
 	CHECK (wintest_make_lpdesktop (small, 8, L"WinSta0", L"wintest-1234") == -1);
 	CHECK (small[0] == L'X');
-	//NOTE: exactly fits (7 + 1 + 0 + 1 == 9): the qualified form, no truncation.
-	wchar_t exact[9];
-	CHECK (wintest_make_lpdesktop (exact, 9, L"WinSta0", L"") == 0);
-	CHECK (wcscmp (exact, L"WinSta0\\") == 0);
+	//NOTE: the boundary is need == cap: 7 station + 1 separator + 12 name + 1
+	//NOTE: NUL, so cap 21 writes all of it and cap 20 refuses.
+	wchar_t exact[21];
+	CHECK (wintest_make_lpdesktop (exact, 21, L"WinSta0", L"wintest-1234") == 0);
+	CHECK (wcscmp (exact, L"WinSta0\\wintest-1234") == 0);
+	wchar_t just_over[20];
+	just_over[0] = L'X';
+	CHECK (wintest_make_lpdesktop (just_over, 20, L"WinSta0", L"wintest-1234") == -1);
+	CHECK (just_over[0] == L'X');
 }
 
 int

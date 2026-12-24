@@ -1036,6 +1036,13 @@ wintest_agent_dead_reason (void)
 //
 //	bounded calls: a hung app must not take the server with it
 //
+//NOTE: the point is not speed, it is that some Win32 calls into an app that has
+//NOTE stopped pumping never return at all: PrintWindow and the UI Automation
+//NOTE client both wait for an answer that is not coming (measured 2026-12-23
+//NOTE against a window whose thread stopped pumping). The agent thread *is* the
+//NOTE server, so one hung app must not be able to take the session down with
+//NOTE it, and the only way to bound a call is to stop waiting for it.
+//
 
 struct wintest_bounded {
 	void* (*fn) (void*);
@@ -1081,7 +1088,9 @@ wintest_run_bounded (void* (*fn) (void*), void* arg, DWORD deadline_ms, void** r
 		return attached;
 	}
 	//NOTE: ran out: the thread is still in the call, still pointing at b. Leak
-	//NOTE: both rather than free under it.
+	//NOTE: both rather than free under it — the price of not being able to kill
+	//NOTE a thread, and bounded: the app dies with the session and takes the
+	//NOTE thread with it.
 	fprintf (stderr, "wintest: a call did not finish in %lums and was abandoned "
 			 "(its app is not answering)\n", (unsigned long) deadline_ms);
 	return 0;

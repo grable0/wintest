@@ -314,19 +314,13 @@ wintest_post_key (HWND target, WORD vk, bool down)
 			     down ? "WM_KEYDOWN" : "WM_KEYUP");
 }
 
-//NOTE: a typed character is posted as WM_CHAR alone, and that is deliberate —
-//NOTE: but not for the reason this used to give. The real reason: the target
-//NOTE: translates its own WM_KEYDOWN. Post the key and the character and every
-//NOTE: character arrives twice, because TranslateMessage makes a WM_CHAR of the
-//NOTE: WM_KEYDOWN on top of ours (measured 2026-12-23 with smoke/msglog: type_text
-//NOTE: "ab" put "aabb" in the edit). So the character stands for the key here,
-//NOTE: and the keys that have no character — arrows, function keys, Home/End —
-//NOTE: go as WM_KEYDOWN/WM_KEYUP pairs through wintest_post_key.
-//
-//NOTE: what that costs is the key state: an app tracking GetAsyncKeyState sees no
-//NOTE: key down while text is typed, and an app that never calls TranslateMessage
-//NOTE: gets the character with no key behind it. Both are the price of text that
-//NOTE: survives the target's keyboard layout, which is the point of posting it.
+//NOTE: a typed character is posted as WM_CHAR alone, and that is deliberate: the
+//NOTE target translates its own WM_KEYDOWN, so posting the key as well makes
+//NOTE every character arrive twice (measured 2026-12-23 with smoke/msglog:
+//NOTE type_text "ab" put "aabb" in the edit). The character stands for the key
+//NOTE here, and the keys that have no character — arrows, function keys,
+//NOTE Home/End — go as WM_KEYDOWN/WM_KEYUP pairs through wintest_post_key. What
+//NOTE that costs is the key state, which the file header's LIMITATION covers.
 
 
 //

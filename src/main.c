@@ -54,7 +54,7 @@ main (int argc, char** argv)
 	};
 	int c;
 	bool desktop_given = false;
-	while ((c = getopt_long (argc, argv, "-s:d:h", longopts, NULL)) != -1) {
+	while ((c = getopt_long (argc, argv, "s:d:h", longopts, NULL)) != -1) {
 		switch (c) {
 			case 'd': {
 				//NOTE: converted first and checked: the limit is on the
@@ -94,7 +94,7 @@ main (int argc, char** argv)
 			case 's': {
 				char* end = NULL;
 				double v = strtod (optarg, &end);
-				if (!end || *end || !(v > 0.0 && v <= 1.0)) {
+				if (*end || !(v > 0.0 && v <= 1.0)) {
 					fprintf (stderr, "wintest: --scale wants a number in (0, 1]: '%s'\n",
 						 optarg);
 					return 2;

@@ -34,7 +34,6 @@ test_identity (void)
 	wintest_scale = 1.0;
 	CHECK (wintest_real_coord (100.0) == 100);
 	CHECK (wintest_scaled_coord (100) == 100);
-	CHECK (wintest_scaled_coord (0) == 0);
 }
 
 static void
@@ -43,6 +42,8 @@ test_half (void)
 	wintest_scale = 0.5;
 	CHECK (wintest_real_coord (246.0) == 492);
 	CHECK (wintest_scaled_coord (492) == 246);
+	//NOTE: 0 is the boundary of the multiply path, not of the identity one.
+	CHECK (wintest_scaled_coord (0) == 0);
 	//NOTE: 491 * 0.5 = 245.5: llround rounds away from zero. The reports and
 	//NOTE: the capture scaler must agree (the smoke test caught them diverging).
 	CHECK (wintest_scaled_coord (491) == 246);

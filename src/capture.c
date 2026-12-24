@@ -272,7 +272,8 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	//NOTE: RGBA on the fly.
 	row = malloc (bmp->w * 4);
 	if (!row) {
-		png_write_end (png, NULL);
+		//NOTE: no write_end: the bytes in wr.buf are going back to malloc
+		//NOTE either way, and a half-written PNG is not a shorter one.
 		png_destroy_write_struct (&png, &info);
 		free (wr.buf);
 		return -1;

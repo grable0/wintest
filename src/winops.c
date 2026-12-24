@@ -49,9 +49,6 @@ wintest_window_restore (HWND hwnd)
 }
 
 
-// Attach our input state to the window's input thread without changing
-// foreground. Returns the attached thread id, or 0 when nothing was attached
-// (pass the result to wintest_detach).
 DWORD
 wintest_attach_input (HWND hwnd)
 {
@@ -61,9 +58,6 @@ wintest_attach_input (HWND hwnd)
 }
 
 
-// Attach our input state to the window's input thread and make it foreground on
-// the agent desktop. Returns the attached thread id, or 0 when nothing was
-// attached (pass the result to wintest_detach).
 DWORD
 wintest_attach_foreground (HWND hwnd)
 {
@@ -329,9 +323,9 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 			    "z-index=%d (1 = topmost of the desktop's top-level windows)\n",
 			    wintest_z_index (hwnd));
 
+	//NOTE: a failure leaves the attribute alone, and it starts FALSE.
 	BOOL cloaked = FALSE;
-	if (FAILED (DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)))
-		cloaked = FALSE;
+	(void) DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
 	n = wintest_append (out, cap, n,
 			    "visible=%d minimized=%d zoomed=%d cloaked=%d\n",
 			    (int) IsWindowVisible (hwnd), (int) IsIconic (hwnd),

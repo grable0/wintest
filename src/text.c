@@ -604,7 +604,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 				const char* vs = value ? value : "";
 				char* end = NULL;
 				double d = strtod (vs, &end);
-				if (!end || end == vs || *end) {
+				if (end == vs || *end) {
 					hr = E_INVALIDARG;
 					how = "value is not a number";
 				} else {

@@ -68,15 +68,16 @@ wintest_bmp_scale (struct wintest_bmp* bmp, double factor)
 
 	size_t sw = bmp->w;
 	size_t sh = bmp->h;
+	//NOTE: every box below holds at least one source pixel: a capture is never
+	//NOTE zero-sized (wintest_grab refuses one) and factor < 1, so sw >= nw and
+	//NOTE sh >= nh and each step covers at least a whole row or column.
 	for (size_t y = 0; y < nh; y++) {
 		// Source rows covered by this destination row.
 		size_t y0 = y * sh / nh;
 		size_t y1 = (y + 1) * sh / nh;
-		if (y1 <= y0) y1 = y0 + 1;
 		for (size_t x = 0; x < nw; x++) {
 			size_t x0 = x * sw / nw;
 			size_t x1 = (x + 1) * sw / nw;
-			if (x1 <= x0) x1 = x0 + 1;
 			for (size_t ch = 0; ch < WINTEST_BMP_BPP; ch++)
 				px[(y * nw + x) * WINTEST_BMP_BPP + ch] =
 				    wintest_box_avg (bmp->px, sw * WINTEST_BMP_BPP, x0, x1, y0, y1, ch);

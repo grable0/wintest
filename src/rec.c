@@ -23,7 +23,7 @@ struct wintest_rec {
 	bool cap_after;		// capture after each action
 	int max_frames;
 	ULONGLONG t0;
-	ULONGLONG last_shot;		// last frame or note attempt, for every_ms
+	ULONGLONG last_shot;		// last capture attempt, kept or duplicate, for every_ms
 	ULONGLONG next_seq;		// event sequence, server thread only
 	struct wintest_rec_frame* frames;
 	size_t nframes;
@@ -541,7 +541,7 @@ wintest_rec_get_frame (size_t n, struct wintest_rec_frame_ref* out)
 		cnt = kept.nframes;
 	}
 	int rc = -1;
-	if (src && n <= cnt) {
+	if (n <= cnt) {
 		const struct wintest_rec_frame* f = &src[n - 1];
 		//NOTE: a duplicate stores no pixels: the image (and its sizes, which
 		//NOTE: the copy carries) is the one it duplicates.

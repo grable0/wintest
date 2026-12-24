@@ -183,7 +183,7 @@ get_hwnd (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	char* end = NULL;
 	unsigned long long v = strtoull (buf, &end, 10);
-	if (!end || *end || !v) {
+	if (*end || !v) {
 		errf (ucbr, "'hwnd' is not a number: %s", buf);
 		return NULL;
 	}
@@ -228,7 +228,7 @@ get_str (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, char* buf
 		//NOTE: empty string so callers fall through to their defaults. Once
 		//NOTE: this returned false here, an omitted 'button' silently killed
 		//NOTE: the whole click call with an empty result.
-		if (cap) buf[0] = '\0';
+		buf[0] = '\0';
 		return true;
 	}
 	size_t len = 0;
@@ -740,7 +740,7 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	if (wedge_failure (ucbr, "launch", rc)) {
 		//NOTE: abandoned at the deadline: the wedged job still points at the
-		//NOTE: argument strings, the path and the cwd, so they are leaked with it.
+		//NOTE: argument strings, the path and the cwd.
 		return;
 	}
 	agent_failure_text (j.text, sizeof j.text, rc);
@@ -1120,8 +1120,7 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	int rc = run_input (&j, ucbr, "press_keys");
-	//NOTE: abandoned: the wedged job is still walking j.keys, so they are leaked
-	//NOTE with it rather than freed under it.
+	//NOTE: abandoned: the wedged job is still walking j.keys.
 	if (rc != -1) {
 		for (size_t i = 0; i < j.keys.n; i++) free (j.keys.v[i]);
 		free (j.keys.v);
@@ -1226,8 +1225,7 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 	}
 	int rc = wintest_agent_run (wintest_shot_run, &j, sizeof j);
 	int v = report_job_rc (ucbr, "screenshot", rc, hwnd);
-	//NOTE: abandoned at the deadline: the wedged capture still writes into
-	//NOTE: j.pngs, so the frame buffers are leaked with it.
+	//NOTE: abandoned at the deadline: the wedged capture still writes into j.pngs.
 	if (v == 1) return;
 	if (v == 0) goto done;
 	if (rc) {
@@ -1488,7 +1486,7 @@ get_json_u64 (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, ULON
 	}
 	char* end = NULL;
 	unsigned long long v = strtoull (buf, &end, 10);
-	if (!end || *end) {
+	if (*end) {
 		errf (ucbr, "'%s' is not a number: %s", name, buf);
 		return false;
 	}
@@ -1666,7 +1664,7 @@ uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	//NOTE: the explanatory line (what happened, the HRESULT) goes out even
 	//NOTE: when the action itself failed — run_validated already errored.
 	//NOTE: an abandoned action owns j.buf and j.value still: the wedged job
-	//NOTE: points at both, so they are leaked with it rather than freed.
+	//NOTE points at both.
 	if (vrc == -1) return;
 	if (j.len) textf (ucbr, "%s", j.buf);
 	free (j.buf);
@@ -2235,18 +2233,16 @@ static const struct wintest_toolent wintest_tooltable[] = {
 
 
 //NOTE: the amalgamated mcpc/mcpc/tool.h does not declare this one (the source
-//NOTE tree's tool.h does, and the symbol is in the library). The dispatcher
-//NOTE needs the tool's name to find its handler again, and mcpc_tool_t is an
-//NOTE opaque anydata with no other public name.
+//NOTE tree's tool.h does, and the symbol is in the library), so the dispatcher
+//NOTE declares it here.
 mcpc_errcode_t mcpc_tool_getref_name (const mcpc_tool_t* tool, const char8_t** ret,
 				      size_t* ret_len);
 
 
-// Every tool goes through here. What it is for: an app can end while the agent
-// is away — a crash, an exit of its own, a close for idleness — and MCP has no
+// Every tool goes through here. An app can end while the agent is away — a
+// crash, an exit of its own, a close for idleness — and MCP has no
 // server-initiated message a client is obliged to read, so the news waits and
-// goes out at the top of the next response instead. Nothing is queued most of
-// the time, and then this costs one check.
+// goes out at the top of the next response instead.
 static void
 wintest_tool_dispatch (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {

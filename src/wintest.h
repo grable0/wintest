@@ -320,18 +320,9 @@ extern const char* wintest_agent_dead_reason (void);
 
 // Run fn on a thread of its own and wait at most deadline_ms for it. 1 when it
 // finished in time (fn's return value lands in *result, when given), 0 when the
-// wait ran out and the call was abandoned.
-//
-//NOTE: the point is not speed, it is that some Win32 calls into an app that has
-//stopped pumping never return at all: PrintWindow and the UI Automation client
-//both wait for an answer that is not coming (measured 2026-12-23 with a window
-//whose thread stopped pumping). The agent thread *is* the server, so one hung
-//app must not be able to take the whole session down with it.
-//
-//NOTE: an abandoned call is leaked along with whatever it allocated: its thread
-//is still running and still points at the arguments. That is the price of not
-//being able to kill a thread, and it is bounded — the app dies with the session
-//and takes the thread with it.
+// wait ran out and the call was abandoned: the thread is still running and
+// still points at arg, so it and its arguments are leaked rather than freed
+// under it (see desktop.c).
 extern int wintest_run_bounded (void* (*fn) (void*), void* arg, DWORD deadline_ms,
 				void** result);
 
@@ -360,9 +351,12 @@ extern void wintest_desktop_cleanup (void);
 // server. The kill-on-close job still makes the server's death end the app.
 extern void wintest_session_reset (void);
 
-// The agent desktop's name: WINTEST_DESKTOP_NAME unless --desktop= overrode
-// it. A name another security context already owns cannot be opened (err 5),
-// so a second server can pick its own. Wide, like the Win32 desktop API.
+// The agent desktop's name. main() always sets it: a pid-suffixed default when
+// --desktop= was not given (two servers on one desktop would fight over its
+// foreground and tear down each other's windows), or the name asked for, which
+// is reused on purpose. A name another security context already owns cannot be
+// opened (err 5), so a second server picks its own. Wide, like the Win32
+// desktop API.
 extern const wchar_t* wintest_desktop_name;
 
 // True when hwnd is a top-level window of the agent desktop.
@@ -571,14 +565,9 @@ extern int wintest_bmp_scale (struct wintest_bmp* bmp, double factor);
 
 // Grab hwnd's full frame (DWM extended bounds) at real pixels. 0 success,
 // -1 the capture failed (too large, gone), -2 the window's thread did not
-// answer within the deadline and the grab was abandoned — that one is the app,
-// not the window.
-//
-//NOTE: the deadline is what makes the grab safe to attempt at all: PrintWindow
-//NOTE waits for an answer a blocked app never gives, and the grab runs on a
-//NOTE: thread of its own precisely so the agent thread — the server — survives
-//NOTE: it. Three seconds is long enough for a busy window and short enough that
-//NOTE: a client does not sit through a hang.
+// answer within WINTEST_CAPTURE_DEADLINE_MS and the grab was abandoned — that
+// one is the app, not the window. It runs on a thread of its own precisely so
+// the agent thread survives that (see capture.c).
 #ifndef WINTEST_CAPTURE_DEADLINE_MS
 	#define WINTEST_CAPTURE_DEADLINE_MS	3000
 #endif
@@ -594,9 +583,10 @@ extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, si
 //	arrive from a time trigger (the agent thread's 200 ms idle tick) and/or
 //	action triggers (before/after every state-changing tool call), target the
 //	front window of the scoped set, and every frame is deduplicated by a
-//	hash of its real pixels — only unique frames are kept, identical ones
-//	become "no change" notes. Frames live on the agent thread; the server
-//	thread reads them at stop under one critical section.
+//	hash of its real pixels — a frame identical to one already kept becomes a
+//	duplicate: it keeps its slot, time and trigger and stores no pixels.
+//	Frames live on the agent thread; the server thread reads them at stop
+//	under one critical section.
 //
 
 #ifndef WINTEST_REC_DEFAULT_FRAMES
@@ -718,8 +708,9 @@ struct wintest_rec_frame_ref {
 	enum wintest_rec_trigger trigger;
 	ULONGLONG action_seq;
 	bool before;
-	bool dup;			// the image is a copy of frame dup_of + 1
-	size_t dup_of;
+	bool dup;			// a duplicate: no pixels, a copy of dup_of's image
+	size_t dup_of;			// 0-based index of the unique frame it duplicates
+				      // (the reports print it 1-based, as dup_of + 1)
 };
 
 // Hand a stopped session's frames to the recorder, which keeps them for

@@ -119,8 +119,12 @@ keyboard and screen are never touched.
   costs is the key state: an app tracking `GetAsyncKeyState` sees no key down
   while text is typed, which is the price of text that survives the target's
   keyboard layout.
-- **Text extraction** reads the window title, child-control texts
-  (`EnumChildWindows` + `WM_GETTEXT`) and a UI Automation name/value peek.
+- **Text extraction** reads the window title and the child-control texts
+  (`EnumChildWindows` + `WM_GETTEXT`), and marks a control whose thread did not
+  answer (`text=<no answer in 300 ms>`) rather than showing it as blank — an
+  unreadable label is not an empty one. With `texts=1` it ends with a one-level
+  UI Automation tree: control type, Name, Value and the patterns `uia_action`
+  can drive, which is what `WM_GETTEXT` cannot say about a control.
 - **A hung app cannot take the server down.** The agent thread *is* the server:
   every tool call runs on it, so one call that never returns stops every later
   one. Measured 2026-12-23 against a window whose thread stopped pumping
@@ -132,8 +136,8 @@ keyboard and screen are never touched.
     the window's thread did not answer, which is a different thing from a
     window that is too large or gone;
   - **UI Automation** is only reached when `WM_NULL` was just answered, so
-    `describe_window` skips its peek and `uia_tree`/`uia_action` are refused
-    with an explanation instead of hanging;
+    `describe_window` leaves its UI Automation tree out and `uia_tree`/
+    `uia_action` are refused with an explanation instead of hanging;
   - a **job** that outlives `WINTEST_JOB_DEADLINE_MS` (30 s) — `SetWindowPos`
     and `ShowWindow` can block too — has its agent thread retired and a
     replacement started, so the next call works; the abandoned call is leaked
@@ -200,27 +204,28 @@ queued most of the time.
 | `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space) |
 | `mouse_click` | `hwnd*`, `x*`, `y*` (image point), `button` (left/right/middle), `clicks` (1 or 2) |
 | `mouse_drag` | `hwnd*`, `x1*`, `y1*`, `x2*`, `y2*` (image points), `button`, `duration_ms` (default 300) |
-| `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up; lands on the control under the last point touched in that window) |
-| `type_text` | `hwnd*`, `text*` (UTF-8; one `WM_CHAR` per character, with the scan code of the key that made it) |
-| `press_keys` | `keys*` (array of key names, pressed in order, released in reverse) |
+| `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up; lands on the control under the last point touched in that window. One message carries at most 273 notches and more is clamped, said out loud in the reply) |
+| `type_text` | `hwnd*`, `text*` (UTF-8; one `WM_CHAR` per character, with the scan code of the key that made it. 4095 characters at most per call — a longer text is refused, not truncated) |
+| `press_keys` | `keys*` (array of key names, pressed in order, released in reverse; a single letter keeps its case, so `"A"` types `A`) |
 | `set_window_rect` | `hwnd*`, `x`, `y` (new top-left, screen space, scaled — both or neither), `width`, `height` (scaled pixels — both or neither); at least one pair |
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`; front switches the desktop's active window, a z-order reorder may not commit) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
-| `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also the title, child-control texts and a UIA name/value peek) |
+| `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also the title, the child-control texts and a one-level UI Automation tree) |
 | `hit_test` | `hwnd*`, `x*`, `y*` (image point; which control a click there would hit) |
 | `get_pixel` | `hwnd*`, `x*`, `y*` (image point; R/G/B/#RRGGBB from a real capture) |
 | `send_message` | `hwnd*`, `msg*` (decimal), `wparam`, `lparam`, `text` (UTF-8 → UTF-16 lparam buffer), `timeout_ms` (default 2000, max 30000) |
 | `uia_tree` | `hwnd*`, `max_depth` (default 6, max 12), `max_elements` (default 256, max 1024), `bounds` (1: each element's screen rect) |
-| `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus), `name` (target a descendant by UIA Name), `value` (for set_value) |
+| `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus — anything else is refused by name, before any COM call), `name` (target a descendant by UIA Name), `value` (for set_value) |
 | `shutdown` | — |
 
 Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
 `win`/`meta`/`super`, `enter`/`return`, `esc`/`escape`, `tab`, `space`,
 `backspace`/`bs`, `delete`/`del`, `insert`/`ins`, `home`, `end`,
 `pgup`/`pageup`, `pgdn`/`pagedown`, `up`, `down`, `left`, `right`, `f1`..`f24`,
-or a single letter/digit (sent as `WM_CHAR`, immune to keyboard layout).
+or a single letter/digit (sent as `WM_CHAR`, immune to keyboard layout, and
+kept as written: `"A"` types `A`, `"a"` types `a`).
 
 ## Inspecting and driving an app
 
@@ -368,7 +373,10 @@ One wintest process owns one agent desktop, named `wintest-<pid>` by default
 (`--desktop=NAME` to reuse a name on purpose); run one server per desktop you
 want isolated. A desktop name already owned by a process in another security
 context cannot be opened, so two servers at different integrity levels need
-different names.
+different names. The name is 1..63 characters — Windows' own limit, counted in
+UTF-16 code units, so a CJK name of 30 characters is fine — and it must be
+valid UTF-8: a name that is not is refused rather than quietly repaired, since
+two different names must never become one desktop.
 
 The server logs its lifecycle to stderr: the pid and desktop at startup, the
 window station and session it runs on, the front window it is keeping active,
@@ -465,7 +473,7 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   ```
 
   Launch it, then `screenshot` (fails in 3 s, saying the thread did not answer),
-  `describe_window texts=1` (skips the UIA peek), `uia_tree` (refused),
+  `describe_window texts=1` (no UI Automation tree), `uia_tree` (refused),
   `set_window_rect` (blocks for 30 s, the agent thread is retired and replaced —
   the *next* call still works), and leave it alone for `WINTEST_IDLE_MS` (closed,
   then terminated). Its source lists each of those at the top.
