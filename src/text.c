@@ -1,5 +1,5 @@
 // wintest text extraction: window title, child-control texts via WM_GETTEXT,
-// and a UI Automation peek (name/value of the window and its direct children).
+// and a one-level UI Automation tree (what uia_tree walks, one depth down).
 // Runs as a job on the agent thread; COM is initialized once, there.
 
 //NOTE: instantiate the UIA CLSID/IID data in this TU (the only user of them).
@@ -51,8 +51,11 @@ wintest_com_init (void)
 }
 
 
-// Append one control/text line, bounded. Returns bytes written so far.
-static size_t
+// Append formatted text to out at n, bounded: never writes past cap - 1 and
+// never wraps, so a buffer that fills stops growing instead of corrupting.
+// Returns the new n (cap - 1 when the text did not fit whole). Both the text
+// extraction below and winops.c's inspection reads append through this.
+size_t
 wintest_append (char* out, size_t cap, size_t n, const char* fmt, ...)
 {
 	if (n >= cap - 1) return n;
@@ -87,7 +90,7 @@ wintest_child_cb (HWND hwnd, LPARAM lp)
 	//NOTE: WM_GETTEXT copies ANSI text (the system marshals the window's
 	//NOTE: UTF-16 text down for us), so read it into a char buffer; reading the
 	//NOTE: bytes back as UTF-16 garbled every control label into CJK mojibake.
-	//NOTE: Non-ANSI characters come through as '?'; the UIA peek below carries
+	//NOTE: Non-ANSI characters come through as '?'; the UIA tree below carries
 	//NOTE: the Unicode names.
 	char text[1024] = { 0 };
 	DWORD_PTR result = 0;
@@ -133,67 +136,9 @@ wintest_uia_string (IUIAutomationElement* el, int property_id)
 }
 
 
-static void
-wintest_uia_peek (HWND hwnd, char* out, size_t cap, size_t* n)
-{
-	wintest_com_init ();
-	if (!wintest_uia) {
-		*n = wintest_append (out, cap, *n, "  (UIA unavailable)\n");
-		return;
-	}
-	IUIAutomationElement* el = NULL;
-	if (FAILED (IUIAutomation_ElementFromHandle (wintest_uia, hwnd, &el)) || !el) {
-		*n = wintest_append (out, cap, *n, "  (UIA: no element)\n");
-		return;
-	}
-
-	char* name = wintest_uia_string (el, UIA_NamePropertyId);
-	char* value = wintest_uia_string (el, UIA_ValueValuePropertyId);
-	*n = wintest_append (out, cap, *n, "  uia name=\"%s\" value=\"%s\"\n",
-			     name ? name : "", value ? value : "");
-	free (name);
-	free (value);
-
-	// One level of children, capped.
-	IUIAutomationCondition* cond = NULL;
-	IUIAutomationElementArray* kids = NULL;
-	if (SUCCEEDED (IUIAutomation_CreateTrueCondition (wintest_uia, &cond)) && cond &&
-	    SUCCEEDED (IUIAutomationElement_FindAll (el, TreeScope_Children, cond, &kids))) {
-		int nk = 0;
-		IUIAutomationElementArray_get_Length (kids, &nk);
-		//NOTE: capped, and the cap said: a window with more children than this
-		//NOTE: would otherwise report as if it had only this many.
-		if (nk > WINTEST_PEEK_CHILD_CAP) {
-			*n = wintest_append (out, cap, *n, "  uia ... %d more children not listed"
-					     " (the peek lists %d)\n",
-					     nk - WINTEST_PEEK_CHILD_CAP, WINTEST_PEEK_CHILD_CAP);
-			nk = WINTEST_PEEK_CHILD_CAP;
-		}
-		for (int i = 0; i < nk; i++) {
-			IUIAutomationElement* k = NULL;
-			if (FAILED (IUIAutomationElementArray_GetElement (kids, i, &k)) || !k)
-				continue;
-			char* kn = wintest_uia_string (k, UIA_NamePropertyId);
-			char* kv = wintest_uia_string (k, UIA_ValueValuePropertyId);
-			if (kn || kv)
-				*n = wintest_append (out, cap, *n, "  uia child name=\"%s\" value=\"%s\"\n",
-						     kn ? kn : "", kv ? kv : "");
-			free (kn);
-			free (kv);
-			IUIAutomationElement_Release (k);
-		}
-		IUIAutomationElementArray_Release (kids);
-	}
-	if (cond) IUIAutomationCondition_Release (cond);
-	IUIAutomationElement_Release (el);
-}
-
-
 //
 //	UIA tree and actions
 //
-
-#define countof(a) (sizeof(a) / sizeof *(a))
 
 struct wintest_idname {
 	long id;
@@ -244,12 +189,18 @@ static const struct wintest_idname wintest_ctypes[] = {
 	{ UIA_SemanticZoomControlTypeId, "semantic_zoom" },
 };
 
-static const char*
-wintest_ctype_name (long id)
+// The control type's name, or "type#N" for an id we do not name. Both the tree
+// walk and uia_action print it, so the fallback lives here once.
+static void
+wintest_ctype_name (long id, char* buf, size_t cap)
 {
-	for (size_t i = 0; i < countof (wintest_ctypes); i++)
-		if (wintest_ctypes[i].id == id) return wintest_ctypes[i].name;
-	return NULL;
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_ctypes); i++) {
+		if (wintest_ctypes[i].id == id) {
+			snprintf (buf, cap, "%s", wintest_ctypes[i].name);
+			return;
+		}
+	}
+	snprintf (buf, cap, "type#%d", (int) id);
 }
 
 // The patterns uia_tree reports: the ones uia_action can drive, plus a few
@@ -298,12 +249,8 @@ wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx*
 
 	int ctype = 0;
 	IUIAutomationElement_get_CurrentControlType (el, &ctype);
-	const char* tname = wintest_ctype_name (ctype);
-	char tbuf[32];
-	if (!tname) {
-		snprintf (tbuf, sizeof tbuf, "type#%d", ctype);
-		tname = tbuf;
-	}
+	char tname[32];
+	wintest_ctype_name (ctype, tname, sizeof tname);
 
 	char* name = wintest_uia_string (el, UIA_NamePropertyId);
 	char* value = wintest_uia_string (el, UIA_ValueValuePropertyId);
@@ -326,7 +273,7 @@ wintest_tree_walk (IUIAutomationElement* el, int depth, struct wintest_tree_ctx*
 
 	char pats[512] = { 0 };
 	size_t off = 0;
-	for (size_t i = 0; i < countof (wintest_patterns); i++) {
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_patterns); i++) {
 		IUnknown* unk = NULL;
 		HRESULT hr = IUIAutomationElement_GetCurrentPattern (el, wintest_patterns[i].id,
 								     (IUnknown**) &unk);
@@ -484,7 +431,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 	//NOTE trip: a typo would otherwise be reported as an element that could not
 	//NOTE be acted on, which is a different problem from a mistyped pattern.
 	bool known = false;
-	for (size_t i = 0; i < countof (wintest_patterns_ok); i++)
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_patterns_ok); i++)
 		if (!strcmp (pattern, wintest_patterns_ok[i])) { known = true; break; }
 	if (!known) {
 		n = wintest_append (out, cap, n, "unknown pattern \"%s\" (use invoke, toggle, "
@@ -562,12 +509,8 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 
 	int ctype = 0;
 	IUIAutomationElement_get_CurrentControlType (el, &ctype);
-	const char* tname = wintest_ctype_name (ctype);
-	char tbuf[32];
-	if (!tname) {
-		snprintf (tbuf, sizeof tbuf, "type#%d", ctype);
-		tname = tbuf;
-	}
+	char tname[32];
+	wintest_ctype_name (ctype, tname, sizeof tname);
 	char* ename = wintest_uia_string (el, UIA_NamePropertyId);
 
 	HRESULT hr = E_NOTIMPL;
@@ -708,14 +651,19 @@ wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out)
 		n = wintest_append (out, cap, n, "... stopped at the %d child cap\n",
 				   WINTEST_TEXT_CHILD_CAP);
 
-	//NOTE: UI Automation waits for an answer the app may never give; see
-	//NOTE: wintest_thread_answers. A hung app gets the skip, not the block.
-	if (wintest_thread_answers (hwnd))
-		wintest_uia_peek (hwnd, out, cap, &n);
-	else
+	//NOTE: one level of the tree uia_tree walks — the same lines, control types
+	//NOTE: included, so an agent sees what it can address rather than a name and
+	//NOTE: nothing else. The budget is the old peek's child cap, and the walk says
+	//NOTE: out loud when it bit. A hung app is refused by the walk itself (it asks
+	//NOTE: wintest_thread_answers first, see there); the skip is said here.
+	size_t added = 0;
+	if (wintest_uia_tree (hwnd, 1, WINTEST_PEEK_CHILD_CAP, false, out + n, cap - n, &added)
+	    == WT_EH_UIA_REFUSED)
 		n = wintest_append (out, cap, n,
 				     "  (UIA skipped: the app's UI thread is not answering;"
 				     " UI Automation would block)\n");
+	else
+		n += added;
 
 	if (len_out) *len_out = n;
 	return 0;

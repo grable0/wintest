@@ -34,12 +34,10 @@ static int
 wintest_grab (HWND hwnd, struct wintest_bmp* bmp, bool use_printwindow)
 {
 	RECT r = { 0 };
-	//NOTE: DWM extended frame bounds exclude the invisible resize border that
-	//NOTE: GetWindowRect includes on Win10+, so they are preferred; input.c
-	//NOTE: maps image-space click coordinates through the same rect (keep the
-	//NOTE: two in step or clicks land off the pixels the agent sees).
-	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r))
-		GetWindowRect (hwnd, &r);
+	//NOTE: the same frame rect input maps image-space clicks through
+	//NOTE (wintest_frame_rect): DWM extended frame bounds exclude the invisible
+	//NOTE resize border that GetWindowRect includes on Win10+.
+	if (!wintest_frame_rect (hwnd, &r)) return -1;
 	if (r.right <= r.left || r.bottom <= r.top) return -1;
 
 	size_t w = (size_t) (r.right - r.left);
@@ -198,7 +196,6 @@ struct wintest_png_wr {
 	uint8_t* buf;
 	size_t len;
 	size_t cap;
-	bool err;
 };
 
 
@@ -207,7 +204,9 @@ wintest_png_write_cb (png_structp png, png_bytep data, png_size_t length)
 {
 	struct wintest_png_wr* wr = (struct wintest_png_wr*) png_get_io_ptr (png);
 	if (wr->len + length > wr->cap) {
-		wr->err = true;
+		//NOTE: png_error longjmps to wintest_bmp_png's handler, which frees
+		//NOTE: the buffer: nothing here has to record the failure and be read
+		//NOTE: back later.
 		png_error (png, "output buffer overflow");
 		return;
 	}
@@ -235,7 +234,7 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	//NOTE normally smaller than the bitmap, and the write callback grows the buffer
 	//NOTE if it is not (see WINTEST_PNG_SLACK).
 	struct wintest_png_wr wr = { NULL, 0,
-				     bmp->w * bmp->h * WINTEST_BMP_BPP + WINTEST_PNG_SLACK, false };
+				     bmp->w * bmp->h * WINTEST_BMP_BPP + WINTEST_PNG_SLACK };
 	wr.buf = malloc (wr.cap);
 	if (!wr.buf) return -1;
 	//NOTE: declared before the setjmp below: a longjmp from anywhere in the
@@ -289,7 +288,6 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 
 	png_write_end (png, NULL);
 	png_destroy_write_struct (&png, &info);
-	if (wr.err) { free (wr.buf); return -1; }
 
 	*png_out = wr.buf;
 	if (len_out) *len_out = wr.len;

@@ -8,13 +8,11 @@
 
 #include <mcpc/mcpc.h>
 
-#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define countof(a) (sizeof(a) / sizeof *(a))
 
 
 static mcpc_server_t* wintest_sv;	// kept for the shutdown tool
@@ -64,6 +62,10 @@ agent_failure_text (char* text, size_t cap, int rc)
 // WT_EH_ABANDONED is wintest_agent_run's "the job outlived its deadline": the
 // agent thread was wedged inside a Win32 call into an app that stopped answering,
 // and a replacement took the queue over. True when rc was that, having said so.
+//
+//NOTE: report_job_rc below says this too, for the tools that work on a window;
+//NOTE the ones that do not (launch, list_windows, wait_for_window, kill) have no
+//NOTE hwnd to name and call this directly.
 static bool
 wedge_failure (mcpc_ucbr_t* ucbr, const char* what, int rc)
 {
@@ -73,6 +75,48 @@ wedge_failure (mcpc_ucbr_t* ucbr, const char* what, int rc)
 		    "(whatever it had already done still stands)",
 	      what, (unsigned) WINTEST_JOB_DEADLINE_MS);
 	return true;
+}
+
+
+// The one place a job's status becomes a sentence, so every tool says the same
+// thing about the same failure.
+//
+// Returns 1 when the job was abandoned at the deadline: the caller frees
+// nothing, because the wedged job still points at every buffer it was given and
+// freeing one from under it is a use-after-free on the agent thread. Returns 0
+// when a shared status was reported here, so the caller cleans up and stops.
+// Returns -1 for anything else, success included: the caller reports its own
+// piece (an op's status line, a job's text buffer) and decides what to free.
+static int
+report_job_rc (mcpc_ucbr_t* ucbr, const char* what, int rc, HWND hwnd)
+{
+	if (rc == WT_EH_ABANDONED) {
+		wedge_failure (ucbr, what, rc);
+		return 1;
+	}
+	if (rc == WT_EH_NOT_ON_DESKTOP) {
+		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
+		      (unsigned long long) (intptr_t) hwnd);
+		return 0;
+	}
+	if (rc == WT_EH_UIA_REFUSED) {
+		//NOTE: the app's UI thread stopped pumping. UI Automation would wait
+		//NOTE for an answer that is not coming, so it is refused; describe_window
+		//NOTE reports the thread state, and kill ends the app.
+		errf (ucbr, "%s: the app's UI thread is not answering, so UI Automation "
+			      "was refused rather than waited on (describe_window reports "
+			      "the thread state; kill ends the app)", what);
+		return 0;
+	}
+	if (rc == WT_EH_CAPTURE_ABANDONED) {
+		//NOTE: not "too large, or gone": the window is fine, its thread is not.
+		errf (ucbr, "%s: the window's thread did not answer within %d ms, so the "
+			      "capture was abandoned (describe_window reports the thread "
+			      "state; kill ends the app)",
+		      what, (int) WINTEST_CAPTURE_DEADLINE_MS);
+		return 0;
+	}
+	return -1;
 }
 
 
@@ -403,31 +447,16 @@ run_validated (HWND hwnd, mcpc_ucbr_t* ucbr, const char* what, int (*fn) (HWND, 
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
-	if (rc == WT_EH_ABANDONED) {
-		//NOTE: abandoned at the deadline: the copy stays with the wedged job.
-		wedge_failure (ucbr, what, rc);
-		return -1;
-	}
+	int v = report_job_rc (ucbr, what, rc, hwnd);
+	//NOTE: abandoned at the deadline: the copy stays with the wedged job.
+	if (v == 1) return -1;
+	if (v == 0) return 0;
 	//NOTE: the copy comes back even when the op failed: an op that explains what
 	//NOTE it could not do — a UIA action's line naming the HRESULT — writes that
 	//NOTE into its own block, and dropping it here left the agent with a bare
 	//NOTE "failed (status -1)" and nothing about why.
 	if (copy && home) memcpy (home, copy, arg_size);
 	free (copy);
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
-		      (unsigned long long) (intptr_t) hwnd);
-		return 0;
-	}
-	if (rc == WT_EH_UIA_REFUSED) {
-		//NOTE: the app's UI thread stopped pumping. UI Automation would wait
-		//NOTE for an answer that is not coming, so it is refused; describe_window
-		//NOTE reports the thread state, and kill ends the app.
-		errf (ucbr, "%s: the app's UI thread is not answering, so UI Automation "
-			      "was refused rather than waited on (describe_window reports "
-			      "the thread state; kill ends the app)", what);
-		return 0;
-	}
 	if (rc) {
 		errf (ucbr, "%s failed (status %d)", what, rc);
 		return 0;
@@ -933,12 +962,10 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
-	if (wedge_failure (ucbr, what, rc)) return -1;
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
-		      (unsigned long long) (intptr_t) j->hwnd);
-		return 0;
-	}
+	int v = report_job_rc (ucbr, what, rc, j->hwnd);
+	//NOTE: abandoned at the deadline: the job struct stays with the wedged job.
+	if (v == 1) return -1;
+	if (v == 0) return 0;
 	if (rc == -2) {
 		//NOTE: refused, not cut: saying "ok" here would hide that nothing
 		//NOTE was typed, and "failed (status -2)" would hide why.
@@ -1185,25 +1212,11 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 		return;
 	}
 	int rc = wintest_agent_run (wintest_shot_run, &j, sizeof j);
-	if (rc == WT_EH_CAPTURE_ABANDONED) {
-		//NOTE: not "too large, or gone": the window is fine, its thread is not.
-		errf (ucbr, "screenshot: the window's thread did not answer within %d ms, "
-			    "so the capture was abandoned (describe_window reports the "
-			    "thread state; kill ends the app)",
-		      (int) WINTEST_CAPTURE_DEADLINE_MS);
-		return;
-	}
-	if (rc == WT_EH_ABANDONED) {
-		//NOTE: abandoned at the deadline: the wedged capture still writes into
-		//NOTE: j.pngs, so the frame buffers are leaked with it.
-		wedge_failure (ucbr, "screenshot", rc);
-		return;
-	}
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-		goto done;
-	}
+	int v = report_job_rc (ucbr, "screenshot", rc, hwnd);
+	//NOTE: abandoned at the deadline: the wedged capture still writes into
+	//NOTE: j.pngs, so the frame buffers are leaked with it.
+	if (v == 1) return;
+	if (v == 0) goto done;
 	if (rc) {
 		errf (ucbr, "capture failed (window too large, or gone?)");
 		goto done;
@@ -1275,19 +1288,17 @@ describe_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	j.cap = WINTEST_DESC_BUF;
 	int rc = wintest_agent_run (wintest_desc_run, &j, sizeof j);
-	if (rc == WT_EH_ABANDONED) {
-		//NOTE: abandoned at the deadline: the wedged job still points at j.buf,
-		//NOTE: so it is leaked with the call rather than freed under it.
-		wedge_failure (ucbr, "describe_window", rc);
+	int v = report_job_rc (ucbr, "describe_window", rc, hwnd);
+	//NOTE: abandoned at the deadline: the wedged job still points at j.buf, so
+	//NOTE it is leaked with the call rather than freed under it.
+	if (v == 1) return;
+	if (v < 0 && rc)
+		errf (ucbr, "describe_window failed");
+	if (rc) {
+		free (j.buf);
 		return;
 	}
-	if (rc == WT_EH_NOT_ON_DESKTOP)
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-	else if (rc)
-		errf (ucbr, "describe_window failed");
-	else
-		textf (ucbr, "%s", j.buf);
+	textf (ucbr, "%s", j.buf);
 	free (j.buf);
 }
 
@@ -1365,11 +1376,7 @@ hit_test_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_hit_job j = { hwnd, x, y, { 0 } };
 	int rc = wintest_agent_run (wintest_hit_run, &j, sizeof j);
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-		return;
-	}
+	if (report_job_rc (ucbr, "hit_test", rc, hwnd) >= 0) return;
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(hit test failed)");
@@ -1433,11 +1440,7 @@ get_pixel_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_pixel_job j = { hwnd, x, y, { 0 } };
 	int rc = wintest_agent_run (wintest_pixel_run, &j, sizeof j);
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-		return;
-	}
+	if (report_job_rc (ucbr, "get_pixel", rc, hwnd) >= 0) return;
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
 	if (rc) errf (ucbr, "(pixel read failed)");
@@ -1567,24 +1570,17 @@ uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	j.cap = WINTEST_UA_BUF;
 	int rc = wintest_agent_run (wintest_utree_run, &j, sizeof j);
-	if (rc == WT_EH_ABANDONED) {
-		//NOTE: abandoned at the deadline: the wedged walk still writes into
-		//NOTE: j.buf, so it is leaked with the call rather than freed under it.
-		wedge_failure (ucbr, "uia_tree", rc);
+	int v = report_job_rc (ucbr, "uia_tree", rc, hwnd);
+	//NOTE: abandoned at the deadline: the wedged walk still writes into j.buf,
+	//NOTE so it is leaked with the call rather than freed under it.
+	if (v == 1) return;
+	if (v < 0 && rc)
+		errf (ucbr, "uia_tree failed");
+	if (rc) {
+		free (j.buf);
 		return;
 	}
-	if (rc == WT_EH_NOT_ON_DESKTOP) {
-		errf (ucbr, "hwnd %llu is not a window on the agent desktop",
-		      (unsigned long long) (intptr_t) hwnd);
-	} else if (rc == WT_EH_UIA_REFUSED) {
-		errf (ucbr, "uia_tree: the app's UI thread is not answering, so the tree "
-			    "was refused rather than waited on (describe_window reports the "
-			    "thread state; kill ends the app)");
-	} else if (rc) {
-		errf (ucbr, "uia_tree failed");
-	} else {
-		textf (ucbr, "%s", j.buf);
-	}
+	textf (ucbr, "%s", j.buf);
 	free (j.buf);
 }
 
@@ -2043,8 +2039,8 @@ static const struct wintest_tprop wstate_props[] = {
 
 static const struct wintest_tprop desc_props[] = {
 	HWND_PROP,
-	P_IO ("texts", "Append the window title, its child controls' texts (WM_GETTEXT) and a "
-		       "UIA name/value peek (default 0)."),
+	P_IO ("texts", "Append the window title, its child controls' texts (WM_GETTEXT) and "
+		       "a one-level UI Automation tree (default 0)."),
 };
 
 static const struct wintest_tprop close_props[] = {
@@ -2116,7 +2112,7 @@ struct wintest_toolent {
 	size_t nprops;
 };
 
-#define T(name, desc, cb, props)	{ name, desc, cb, props, countof (props) }
+#define T(name, desc, cb, props)	{ name, desc, cb, props, WINTEST_COUNTOF (props) }
 
 static const struct wintest_toolent wintest_tooltable[] = {
 	T ("launch",
@@ -2185,7 +2181,7 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "(scaled + real), state flags (visible, minimized, cloaked, zoomed), thread "
 	  "responsiveness and the thread's focus chain plus the capture window. With "
 	  "texts=1 it also appends the title, the child controls' texts (WM_GETTEXT) and "
-	  "a UI Automation name/value peek.",
+	  "a one-level UI Automation tree.",
 	  describe_window_call, desc_props),
 	T ("hit_test",
 	  "Which window an image point lands on, through the same mapping a click uses: the "
@@ -2271,7 +2267,7 @@ wintest_tool_dispatch (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		memcpy (name, tname, tnlen);
 		name[tnlen] = '\0';
 	}
-	for (size_t i = 0; i < countof (wintest_tooltable); i++) {
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_tooltable); i++) {
 		if (strcmp (wintest_tooltable[i].name, name)) continue;
 		wintest_tooltable[i].cb (tool, ucbr);
 		return;
@@ -2317,7 +2313,7 @@ wintest_tools_register (struct mcpc_server* sv_)
 		"call — a crash, an exit of its own, an idle close — is reported in a leading "
 		"'note:' line of the next response.");
 
-	for (size_t i = 0; i < countof (wintest_tooltable); i++)
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_tooltable); i++)
 		if (!add_tool (sv, &wintest_tooltable[i])) return -1;
 	return 0;
 }

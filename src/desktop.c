@@ -1723,25 +1723,6 @@ wintest_launch_job (void* arg)
 
 
 int
-wintest_launch (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
-		DWORD* window_pid_out, DWORD* desc_pid_out)
-{
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0, 0, 0 };
-	int rc = wintest_agent_run (wintest_launch_job, &la, sizeof la);
-	if (pid_out) *pid_out = la.pid;
-	if (exit_code_out) *exit_code_out = la.exit_code;
-	if (window_pid_out) *window_pid_out = la.window_pid;
-	if (desc_pid_out) *desc_pid_out = la.desc_pid;
-	return rc;	// 0 a window of the app or a process it spawned is up,
-			//NOTE: 1 timed out, 2 exited with nothing alive behind it,
-			//NOTE: negative: -Win32Error from CreateProcess.
-}
-
-
-//NOTE: same as wintest_launch but for callers already running ON the agent
-//NOTE: thread (the job queue is single-slot, so nesting would deadlock-fail).
-int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
 		      int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
 		      DWORD* window_pid_out, DWORD* desc_pid_out)

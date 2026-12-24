@@ -7,7 +7,6 @@
 
 #include "wintest.h"
 
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,20 +209,6 @@ wintest_wait_for_window (DWORD pid, const char* title_contains, const char* cls,
 //	inspection: describe_window
 //
 
-// Bounded append, same contract as text.c's (a second copy so the inspection
-// reads do not have to reach into the text TU's statics).
-static size_t
-wintest_apf (char* out, size_t cap, size_t n, const char* fmt, ...)
-{
-	if (n >= cap - 1) return n;
-	va_list ap;
-	va_start (ap, fmt);
-	int k = vsnprintf (out + n, cap - n, fmt, ap);
-	va_end (ap);
-	if (k < 0) return n;
-	return n + (size_t) k < cap - 1 ? n + (size_t) k : cap - 1;
-}
-
 // One rect line, dual geometry like fmt_window: scaled-space first, real
 // pixels in parentheses below scale 1.0.
 static size_t
@@ -232,12 +217,12 @@ wintest_apf_rect (char* out, size_t cap, size_t n, const char* label, const RECT
 	int w = (int) (r->right - r->left);
 	int h = (int) (r->bottom - r->top);
 	if (wintest_scale >= 1.0)
-		return wintest_apf (out, cap, n, "%s=%d,%d %dx%d\n", label, (int) r->left,
-				    (int) r->top, w, h);
-	return wintest_apf (out, cap, n, "%s=%d,%d %dx%d (real %d,%d %dx%d)\n", label,
-			    wintest_scaled_coord (r->left), wintest_scaled_coord (r->top),
-			    wintest_scaled_coord (w), wintest_scaled_coord (h),
-			    (int) r->left, (int) r->top, w, h);
+		return wintest_append (out, cap, n, "%s=%d,%d %dx%d\n", label, (int) r->left,
+				       (int) r->top, w, h);
+	return wintest_append (out, cap, n, "%s=%d,%d %dx%d (real %d,%d %dx%d)\n", label,
+			       wintest_scaled_coord (r->left), wintest_scaled_coord (r->top),
+			       wintest_scaled_coord (w), wintest_scaled_coord (h),
+			       (int) r->left, (int) r->top, w, h);
 }
 
 // One window's class/title as "class \"title\"", bounded, into buf.
@@ -282,6 +267,15 @@ wintest_thread_answers (HWND hwnd)
 				    SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_ANSWER_PROBE_MS, &res) != 0;
 }
 
+bool
+wintest_frame_rect (HWND hwnd, RECT* out)
+{
+	if (!out) return false;
+	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out, sizeof *out))
+		return GetWindowRect (hwnd, out) != FALSE;
+	return true;
+}
+
 
 int
 wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
@@ -296,14 +290,14 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	GetWindowTextA (hwnd, title, (int) sizeof title);
 	GetClassNameA (hwnd, cls, (int) sizeof cls);
 
-	n = wintest_apf (out, cap, n, "hwnd=%llu pid=%u tid=%u\n",
-			 (unsigned long long) (intptr_t) hwnd, (unsigned) pid, (unsigned) tid);
-	n = wintest_apf (out, cap, n, "title=\"%s\" class=%s\n", title, cls);
+	n = wintest_append (out, cap, n, "hwnd=%llu pid=%u tid=%u\n",
+			    (unsigned long long) (intptr_t) hwnd, (unsigned) pid, (unsigned) tid);
+	n = wintest_append (out, cap, n, "title=\"%s\" class=%s\n", title, cls);
 
 	LONG style = GetWindowLongA (hwnd, GWL_STYLE);
 	LONG exstyle = GetWindowLongA (hwnd, GWL_EXSTYLE);
-	n = wintest_apf (out, cap, n, "style=0x%08lx exstyle=0x%08lx\n",
-			 (unsigned long) style, (unsigned long) exstyle);
+	n = wintest_append (out, cap, n, "style=0x%08lx exstyle=0x%08lx\n",
+			    (unsigned long) style, (unsigned long) exstyle);
 
 	HWND owner = GetWindow (hwnd, GW_OWNER);
 	HWND parent = GetParent (hwnd);
@@ -311,14 +305,16 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	char pname[768] = { 0 };
 	if (owner) wintest_id_of (owner, oname, sizeof oname);
 	if (parent) wintest_id_of (parent, pname, sizeof pname);
-	n = wintest_apf (out, cap, n, "owner=%s parent=%s\n",
-			 owner ? oname : "-", parent ? pname : "-");
+	n = wintest_append (out, cap, n, "owner=%s parent=%s\n",
+			    owner ? oname : "-", parent ? pname : "-");
 
-	// Frame rect: the exact bounds capture grabs; the client rect follows it.
-	RECT frame;
-	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame))
-		GetWindowRect (hwnd, &frame);
-	n = wintest_apf_rect (out, cap, n, "frame", &frame);
+	//NOTE: the exact bounds capture grabs as an image, and the bounds input
+	//NOTE maps image-space clicks through (wintest_frame_rect).
+	RECT frame = { 0 };
+	if (!wintest_frame_rect (hwnd, &frame))
+		n = wintest_append (out, cap, n, "frame=<unavailable>\n");
+	else
+		n = wintest_apf_rect (out, cap, n, "frame", &frame);
 	RECT client = { 0 };
 	GetClientRect (hwnd, &client);
 	POINT org = { 0, 0 };
@@ -329,26 +325,25 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	client.bottom += org.y;
 	n = wintest_apf_rect (out, cap, n, "client", &client);
 
-	n = wintest_apf (out, cap, n, "z-index=%d (1 = topmost of the desktop's top-level windows)\n",
-			 wintest_z_index (hwnd));
+	n = wintest_append (out, cap, n,
+			    "z-index=%d (1 = topmost of the desktop's top-level windows)\n",
+			    wintest_z_index (hwnd));
 
 	BOOL cloaked = FALSE;
 	if (FAILED (DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)))
 		cloaked = FALSE;
-	n = wintest_apf (out, cap, n,
-			 "visible=%d minimized=%d zoomed=%d cloaked=%d\n",
-			 (int) IsWindowVisible (hwnd), (int) IsIconic (hwnd),
-			 (int) IsZoomed (hwnd), (int) cloaked);
+	n = wintest_append (out, cap, n,
+			    "visible=%d minimized=%d zoomed=%d cloaked=%d\n",
+			    (int) IsWindowVisible (hwnd), (int) IsIconic (hwnd),
+			    (int) IsZoomed (hwnd), (int) cloaked);
 
-	// Thread responsiveness: a WM_NULL that a hung UI thread never answers.
-	DWORD_PTR nul = 0;
-	DWORD_PTR sr = SendMessageTimeoutW (hwnd, WM_NULL, 0, 0,
-					    SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_ANSWER_PROBE_MS, &nul);
-	if (sr)
-		n = wintest_apf (out, cap, n, "thread: responsive (WM_NULL answered)\n");
+	//NOTE: the same probe every UIA entry point runs first (wintest_thread_answers):
+	//NOTE a WM_NULL that a hung UI thread never answers.
+	if (wintest_thread_answers (hwnd))
+		n = wintest_append (out, cap, n, "thread: responsive (WM_NULL answered)\n");
 	else
-		n = wintest_apf (out, cap, n, "thread: NO ANSWER to WM_NULL within %d ms "
-				 "(hung or blocked)\n", WINTEST_ANSWER_PROBE_MS);
+		n = wintest_append (out, cap, n, "thread: NO ANSWER to WM_NULL within %d ms "
+				     "(hung or blocked)\n", WINTEST_ANSWER_PROBE_MS);
 
 	// Focus chain: the thread's own active/focused windows, and the capture.
 	GUITHREADINFO gi = { 0 };
@@ -358,23 +353,23 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 		char abuf[768] = { 0 };
 		if (gi.hwndFocus) wintest_id_of (gi.hwndFocus, fbuf, sizeof fbuf);
 		if (gi.hwndActive) wintest_id_of (gi.hwndActive, abuf, sizeof abuf);
-		n = wintest_apf (out, cap, n, "focus hwnd=%llu %s\n",
-				 gi.hwndFocus ? (unsigned long long) (intptr_t) gi.hwndFocus : 0ull,
-				 gi.hwndFocus ? fbuf : "(none)");
-		n = wintest_apf (out, cap, n, "active hwnd=%llu %s\n",
-				 gi.hwndActive ? (unsigned long long) (intptr_t) gi.hwndActive : 0ull,
-				 gi.hwndActive ? abuf : "(none)");
+		n = wintest_append (out, cap, n, "focus hwnd=%llu %s\n",
+				    gi.hwndFocus ? (unsigned long long) (intptr_t) gi.hwndFocus : 0ull,
+				    gi.hwndFocus ? fbuf : "(none)");
+		n = wintest_append (out, cap, n, "active hwnd=%llu %s\n",
+				    gi.hwndActive ? (unsigned long long) (intptr_t) gi.hwndActive : 0ull,
+				    gi.hwndActive ? abuf : "(none)");
 	} else {
-		n = wintest_apf (out, cap, n, "focus: thread state unreadable\n");
+		n = wintest_append (out, cap, n, "focus: thread state unreadable\n");
 	}
 	HWND grab = GetCapture ();
 	if (grab) {
 		char cbuf[768] = { 0 };
 		wintest_id_of (grab, cbuf, sizeof cbuf);
-		n = wintest_apf (out, cap, n, "capture hwnd=%llu %s\n",
-				 (unsigned long long) (intptr_t) grab, cbuf);
+		n = wintest_append (out, cap, n, "capture hwnd=%llu %s\n",
+				    (unsigned long long) (intptr_t) grab, cbuf);
 	} else {
-		n = wintest_apf (out, cap, n, "capture: none\n");
+		n = wintest_append (out, cap, n, "capture: none\n");
 	}
 
 	if (len_out) *len_out = n;

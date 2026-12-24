@@ -31,7 +31,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define countof(a) (sizeof(a) / sizeof *(a))
 
 
 //
@@ -94,7 +93,7 @@ wintest_key_lookup (const char* name, bool* unicode)
 		}
 		return 0;
 	}
-	for (size_t i = 0; i < countof (wintest_keys); i++)
+	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_keys); i++)
 		if (strcmp (wintest_keys[i].name, name) == 0)
 			return wintest_keys[i].vk;
 	return 0;
@@ -132,18 +131,6 @@ wintest_post (HWND target, UINT msg, WPARAM w, LPARAM l, const char* what)
 		return -1;
 	}
 	return 0;
-}
-
-// The window's frame rect: the exact bounds capture.c grabs as an image (DWM
-// extended frame bounds, GetWindowRect fallback). Image point (0,0) is the
-// frame's top-left, so input must map through the same rect or clicks land
-// offset by the title bar and borders.
-static bool
-wintest_frame_rect (HWND hwnd, RECT* out)
-{
-	if (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out, sizeof *out))
-		return GetWindowRect (hwnd, out) != FALSE;
-	return true;
 }
 
 // Screenshot-pixel-space point of `hwnd` (image space: 0,0 = top-left of the
@@ -243,7 +230,7 @@ wintest_find_edit_cb (HWND h, LPARAM arg)
 	HWND* out = (HWND*) arg;
 	wchar_t cls[64];
 	cls[0] = 0;
-	GetClassNameW (h, cls, (int) (countof (cls) - 1));
+	GetClassNameW (h, cls, (int) (WINTEST_COUNTOF (cls) - 1));
 	if (!wcscmp (cls, L"Edit") || !wcscmp (cls, L"ComboBox")
 	    || !wcscmp (cls, L"RichEdit20W") || !wcscmp (cls, L"RICHEDIT50W")
 	    || !wcscmp (cls, L"DirectTextboxNotifyW")) {
@@ -368,7 +355,7 @@ static const struct wintest_mouseent*
 wintest_mouse_lookup (const char* button)
 {
 	if (!button || !*button || strcmp (button, "left") == 0) return &wintest_mice[0];
-	for (size_t i = 1; i < countof (wintest_mice); i++)
+	for (size_t i = 1; i < WINTEST_COUNTOF (wintest_mice); i++)
 		if (strcmp (wintest_mice[i].name, button) == 0)
 			return &wintest_mice[i];
 	return NULL;
@@ -770,12 +757,12 @@ wintest_input_type_text (HWND hwnd, const char* text)
 	//NOTE one that fits.
 	int need = MultiByteToWideChar (CP_UTF8, 0, text, -1, NULL, 0);
 	if (need <= 0) return -1;		//NOTE: invalid UTF-8; nothing was typed.
-	if (need > (int) countof (wbuf)) return -2;	//NOTE: too long; nothing typed.
+	if (need > (int) WINTEST_COUNTOF (wbuf)) return -2;	//NOTE: too long; nothing typed.
 	//NOTE: -1 makes MultiByteToWideChar return the length *with* the terminator,
 	//NOTE: so the loop stops at wn - 1: posting the NUL sent a WM_CHAR 0x0000
 	//NOTE: after the text (measured with smoke/msglog), which a control that
 	//NOTE: appends what it is given puts in the middle of its string.
-	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf, (int) countof (wbuf));
+	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf, (int) WINTEST_COUNTOF (wbuf));
 	if (wn <= 0) return -1;
 	HWND target = wintest_key_target (hwnd);
 	for (int i = 0; i < wn - 1; i++) {

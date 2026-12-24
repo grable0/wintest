@@ -329,7 +329,8 @@ wintest_rec_init (void)
 	if (rec_inited) return;
 	InitializeCriticalSection (&rec_cs);
 	memset (&rec, 0, sizeof rec);
-	rec.scale = 1.0;	//NOTE: updated to the session scale at begin
+	//NOTE: the scale is set at begin and read only while a recording is active,
+	//NOTE so a zeroed one here is never seen.
 	rec_inited = true;
 }
 
@@ -456,7 +457,6 @@ wintest_rec_stop (struct wintest_rec_result* out)
 	out->duplicates = rec.duplicates;
 	out->t0 = rec.t0;
 	memset (&rec, 0, sizeof rec);
-	rec.scale = 1.0;
 	LeaveCriticalSection (&rec_cs);
 	return 0;
 }

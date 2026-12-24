@@ -168,8 +168,8 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 	#define WINTEST_NOTE_LEN		192
 #endif
 
-// How many children a control walk reports (describe_window's texts block) and
-// how many a UIA peek looks at before giving up on a window.
+// How many children a control walk reports (describe_window's texts block), and
+// how many elements the one-level UIA walk of that block looks at.
 #ifndef WINTEST_TEXT_CHILD_CAP
 	#define WINTEST_TEXT_CHILD_CAP		200
 #endif
@@ -198,6 +198,10 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 // buffer if the guess is short anyway.
 #define WINTEST_BMP_BPP		4
 #define WINTEST_PNG_SLACK	(64u * 1024)
+
+// The number of elements in an array. One spelling: it used to be three
+// identical #defines, one per .c file that needed it.
+#define WINTEST_COUNTOF(a) (sizeof (a) / sizeof *(a))
 
 // The NT status codes the launch path reads a child's exit code with. w64devkit's
 // headers carry neither, so they are named here; a header that does define them
@@ -357,7 +361,7 @@ extern bool wintest_window_on_desktop (HWND hwnd);
 // window the agent may see and address.
 extern bool wintest_window_shows (HWND hwnd);
 
-// Launch path (with args and optional cwd) from the agent thread so the child
+// Launch path (with args and optional cwd) on the agent thread so the child
 // inherits the desktop, then poll up to wait_ms for the first visible window of
 // the child OR of any process it spawns (launcher, bootstrapper, IFEO shim and
 // Store-stub pattern: the created process may show its window through a child).
@@ -372,11 +376,9 @@ extern bool wintest_window_shows (HWND hwnd);
 // 0xC0000142 there means the child could not initialize on the desktop
 // (window-station/desktop access or desktop-heap exhaustion, MS KB 184802),
 // negative = -Win32Error from CreateProcess.
-extern int wintest_launch (const char* path, const char* const* args, size_t nargs,
-			   const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
-			   DWORD* window_pid_out, DWORD* desc_pid_out);
-
-// Same, for callers already running on the agent thread (no job post).
+//NOTE: there is no off-thread wrapper: every caller is already on the agent
+//NOTE thread (inside its own job), and the job queue is single-slot, so a
+//NOTE second hop would only deadlock-fail.
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
 				 const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
 				 DWORD* window_pid_out, DWORD* desc_pid_out);
@@ -444,6 +446,12 @@ extern int wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* le
 // blocks forever on an app that has stopped pumping, so the UIA entry points
 // ask this first and refuse instead of waiting.
 extern bool wintest_thread_answers (HWND hwnd);
+
+// The window's frame rect: DWM extended frame bounds, GetWindowRect as the
+// fallback, false when neither answers. The bounds capture grabs as an image
+// and the bounds input maps image-space clicks through, so all three live on
+// one rect or clicks land off the pixels the agent sees.
+extern bool wintest_frame_rect (HWND hwnd, RECT* out);
 
 //
 //	what happened to the apps, and their idle clocks (desktop.c)
@@ -723,8 +731,14 @@ extern int wintest_rec_get_frame (size_t n, struct wintest_rec_frame_ref* out);
 //	text extraction (text.c)
 //
 
-// Window title plus child-control texts (WM_GETTEXT) plus a UIA peek, formatted
-// as a text block into out; 0 success, negative failure.
+// Append formatted text to out at n, bounded: never writes past cap - 1 and
+// never wraps, so a buffer that fills stops growing instead of corrupting.
+// Returns the new n (cap - 1 when the text did not fit whole). The inspection
+// reads in winops.c append through this too.
+extern size_t wintest_append (char* out, size_t cap, size_t n, const char* fmt, ...);
+
+// Window title plus child-control texts (WM_GETTEXT) plus a one-level UIA tree,
+// formatted as a text block into out; 0 success, negative failure.
 extern int wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out);
 
 // UI Automation tree under hwnd: per element, indent by depth, control type,
