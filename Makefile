@@ -22,6 +22,17 @@ CPPFLAGS += -Isrc -I$(MCPC_ROOT) -I$(MCPC_ROOT)/src
 CPPFLAGS += -DMCPC_NO_NET -DMCPC_C23PTCH_KW1 -DMCPC_C23PTCH_CKD1
 CPPFLAGS += -DMCPC_C23PTCH_UCHAR1 -DMCPC_C23GIVUP_FIXENUM -Dis_win -Dis_mingw
 CPPFLAGS += -I$(PNGROOT)/include
+#NOTE: hand the printf family to the CRT instead of mingw's own ANSI stdio
+#NOTE implementation: 11.8 KiB off the release build (1,156,096 -> 1,144,320),
+#NOTE 10.4 KiB off the dev one. A compile-time switch, not a link one — it
+#NOTE changes which symbols the objects reference (mingw's own snprintf versus
+#NOTE the CRT's __ms_vsnprintf) — so it lives in CPPFLAGS, which every object
+#NOTE rule carries, and the probe recipes below append it themselves.
+#NOTE: the CRT prints %llu and %z correctly here; gcc's format checker stops
+#NOTE accepting %z once the headers declare the CRT's functions, so the direct
+#NOTE snprintf sites in tools.c print size_t as %llu (note at the top of it).
+STDIO := -D__USE_MINGW_ANSI_STDIO=0
+CPPFLAGS += $(STDIO)
 CFLAGS += $(CSTD) $(WARN) $(OPT)
 
 #NOTE: the .a archives are named explicitly: plain -lpng16 -lz would pull the
@@ -97,19 +108,19 @@ smoke: $(SMOKE_BIN) $(BIN)
 
 $(SMOKE_BIN): $(SMOKE_SRC)
 	@mkdir -p smoke
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $<
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $<
 
 anim: $(ANIM_BIN)
 
 $(ANIM_BIN): $(ANIM_SRC)
 	@mkdir -p smoke
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lgdi32 -luser32
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32 -luser32
 
 pad: $(PAD_BIN)
 
 $(PAD_BIN): $(PAD_SRC)
 	@mkdir -p smoke
-	$(CC) $(CSTD) $(WARN) $(OPT) -I$(PNGROOT)/include -o $@ $< \
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(PNGROOT)/include -o $@ $< \
 	    -L$(PNGROOT)/lib -lSDL2 -lSDL2_ttf -lm
 	cp $(PNGROOT)/bin/SDL2.dll $(PNGROOT)/bin/SDL2_ttf.dll smoke/
 
@@ -121,7 +132,7 @@ vpad: $(VPAD_BIN)
 
 $(VPAD_BIN): $(VPAD_SRC)
 	@mkdir -p smoke/gfx
-	$(CC) $(CSTD) $(WARN) $(OPT) -I$(PNGROOT)/include -o $@ $< \
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(PNGROOT)/include -o $@ $< \
 	    -L$(PNGROOT)/lib -lSDL2 -lole32
 
 #NOTE: the graphics-capture probes (Part 4): one animated window each,
@@ -144,20 +155,20 @@ gfx: $(GFX_BINS) smoke/gfx/clip.mp4
 
 smoke/gfx/d2d.exe: smoke/gfx/d2d.c
 	@mkdir -p smoke/gfx
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -ld2d1 -ldxgi -lgdi32 -luser32 -lm
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -ld2d1 -ldxgi -lgdi32 -luser32 -lm
 
 smoke/gfx/d3d11.exe: smoke/gfx/d3d11.c
 	@mkdir -p smoke/gfx
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -ld3d11 -ldxgi -lgdi32 -luser32 -lm
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -ld3d11 -ldxgi -lgdi32 -luser32 -lm
 
 smoke/gfx/gl.exe: smoke/gfx/gl.c
 	@mkdir -p smoke/gfx
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lopengl32 -lgdi32 -luser32
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lopengl32 -lgdi32 -luser32
 
 smoke/gfx/vk.exe: smoke/gfx/vk.c
 	@mkdir -p smoke/gfx
 ifneq ($(VKS),)
-	$(CC) $(CSTD) $(WARN) $(OPT) -I$(VKS)/Include -I$(PNGROOT)/include \
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(VKS)/Include -I$(PNGROOT)/include \
 	    -o $@ $< -L$(VKS)/Lib -lvulkan-1 -L$(PNGROOT)/lib -lSDL2
 	cp $(PNGROOT)/bin/SDL2.dll smoke/gfx/
 else
@@ -167,7 +178,8 @@ endif
 
 smoke/gfx/vid.exe: smoke/gfx/vid.c
 	@mkdir -p smoke/gfx
-	$(CC) $(CSTD) $(WARN) $(OPT) -o $@ $< -lmfplat -lmfreadwrite -lmfuuid -luuid -lole32 -lgdi32 -luser32
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< \
+	    -lmfplat -lmfreadwrite -lmfuuid -luuid -lole32 -lgdi32 -luser32
 
 #NOTE: the test clip for the video probe: 10 s of ffmpeg's testsrc2 pattern
 #NOTE: at the probe's native size, H.264 so the reader exercises a real

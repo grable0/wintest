@@ -14,6 +14,12 @@
 #include <string.h>
 
 
+//NOTE: the build defines __USE_MINGW_ANSI_STDIO=0 (see the Makefile), so the
+//NOTE printf family is the CRT's and gcc's format checker no longer accepts %z
+//NOTE in a direct snprintf. The CRT prints %z and %llu correctly; the checker
+//NOTE is what is wrong, and size_t counts go out as %llu with a cast to keep
+//NOTE the build warning-free. The textf/errf/wintest_append helpers keep their
+//NOTE own format attribute and still take %zu.
 
 static mcpc_server_t* wintest_sv;	// kept for the shutdown tool
 
@@ -769,7 +775,8 @@ wintest_list_run (void* a)
 		return -1;
 	}
 	size_t off = 0;
-	off += (size_t) snprintf (j->text, sizeof j->text, "%zd window(s) on the agent desktop", n);
+	off += (size_t) snprintf (j->text, sizeof j->text,
+				  "%lld window(s) on the agent desktop", (long long) n);
 	for (ssize_t i = 0; i < n; i++) {
 		char line[1024];
 		fmt_window (line, sizeof line, &wins[i]);
@@ -1235,9 +1242,10 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 	for (int i = 0; i < frames; i++) {
 		char head[256];
 		snprintf (head, sizeof head,
-			  "frame %d/%d: %dx%d image, %zu bytes (window %dx%d real, scale %g%s)",
+			  "frame %d/%d: %dx%d image, %llu bytes (window %dx%d real, scale %g%s)",
 			  i + 1, frames, wintest_scaled_coord (j.real_w), wintest_scaled_coord (j.real_h),
-			  j.lens[i], j.real_w, j.real_h, j.scale, j.scaled_down ? ", auto-halved" : "");
+			  (unsigned long long) j.lens[i], j.real_w, j.real_h, j.scale,
+			  j.scaled_down ? ", auto-halved" : "");
 		textf (ucbr, "%s", head);
 		mcpc_ucbr_toolcall_add_image (ucbr, j.pngs[i], j.lens[i], "image/png");
 	}
@@ -1421,11 +1429,14 @@ wintest_pixel_run (void* a)
 	if (px >= (int) bmp.w) px = (int) bmp.w - 1;
 	if (py >= (int) bmp.h) py = (int) bmp.h - 1;
 	const uint8_t* p = bmp.px + ((size_t) py * bmp.w + (size_t) px) * 4;
+	//NOTE: the x between the two counts is literal text, split into its own
+	//NOTE literal so it cannot be read as the tail of a conversion.
 	snprintf (j->text, sizeof j->text,
 		  "pixel at image point (%d,%d): R=%u G=%u B=%u #%02X%02X%02X "
-		  "(bmp %zux%zu real, scale %g; sampled at bmp %d,%d)",
+		  "(bmp %llu" "x" "%llu real, scale %g; sampled at bmp %d,%d)",
 		  j->x, j->y, p[2], p[1], p[0], p[2], p[1], p[0],
-		  bmp.w, bmp.h, wintest_scale, px, py);
+		  (unsigned long long) bmp.w, (unsigned long long) bmp.h,
+		  wintest_scale, px, py);
 	free (bmp.px);
 	return 0;
 }
@@ -1845,8 +1856,9 @@ capture_stop_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		for (size_t k = 0; k < res.nframes; k++) {
 			const struct wintest_rec_frame* f = &res.frames[k];
 			if (f->trigger != REC_ACTION || f->action_seq != e->seq) continue;
-			int n = snprintf (corr + off, sizeof corr - off, "%s%zu(%s)",
-					  any ? " " : "", k + 1, f->before ? "before" : "after");
+			int n = snprintf (corr + off, sizeof corr - off, "%s%llu(%s)",
+					  any ? " " : "", (unsigned long long) (k + 1),
+					  f->before ? "before" : "after");
 			if (n < 0 || (size_t) n >= sizeof corr - off) break;
 			off += (size_t) n;
 			any = true;
@@ -1916,8 +1928,8 @@ capture_frame_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	char dup[64] = "";
 	if (f.dup)
-		snprintf (dup, sizeof dup, ", duplicate of frame %zu (a copy of its image)",
-			  f.dup_of + 1);
+		snprintf (dup, sizeof dup, ", duplicate of frame %llu (a copy of its image)",
+			  (unsigned long long) (f.dup_of + 1));
 	textf (ucbr, "frame %zu/%zu: t=+%llu ms, %s, hwnd=%llu title=\"%s\", real %dx%d, "
 	       "image %dx%d, %zu bytes, scale %g%s%s",
 	       n, total, (unsigned long long) f.t,
