@@ -336,7 +336,11 @@ wintest_rec_free (void)
 	rec_keep_free ();
 	memset (&rec, 0, sizeof rec);
 	LeaveCriticalSection (&rec_cs);
-	DeleteCriticalSection (&rec_cs);
+	//NOTE: the critical section is never deleted. Every entry point tests
+	//NOTE rec_inited *outside* the lock and then enters it, so a thread that
+	//NOTE read it a moment ago can still be on its way in — and entering a
+	//NOTE deleted section is undefined. Freeing the state is enough: with
+	//NOTE rec.active false nothing else touches the arrays.
 	rec_inited = false;
 }
 

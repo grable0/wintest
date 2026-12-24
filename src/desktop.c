@@ -926,6 +926,7 @@ struct wintest_bounded {
 	void* (*fn) (void*);
 	void* arg;
 	void* result;
+	bool attached;
 };
 
 static DWORD WINAPI
@@ -935,9 +936,12 @@ wintest_bounded_thread (LPVOID p)
 	//NOTE: a new thread starts on the process *default* desktop — the user's.
 	//NOTE: Attach to the agent desktop before touching anything: a grab run
 	//NOTE: from there would render against the wrong screen, and a message
-	//NOTE: posted from there would land on the wrong desktop.
-	if (wintest_desktop) SetThreadDesktop (wintest_desktop);
-	b->result = b->fn (b->arg);
+	//NOTE: posted from there would land on the wrong desktop. When the attach
+	//NOTE: fails the call is not run at all: reaching at the user's desktop is
+	//NOTE: the one thing this server may never do, so a failed attach is a
+	//NOTE: failed capture, not a capture of the wrong screen.
+	b->attached = wintest_desktop && SetThreadDesktop (wintest_desktop);
+	if (b->attached) b->result = b->fn (b->arg);
 	return 0;
 }
 
@@ -955,10 +959,11 @@ wintest_run_bounded (void* (*fn) (void*), void* arg, DWORD deadline_ms, void** r
 		return 0;
 	}
 	if (WaitForSingleObject (th, deadline_ms) == WAIT_OBJECT_0) {
-		if (result) *result = b->result;
+		bool attached = b->attached;
+		if (result && attached) *result = b->result;
 		CloseHandle (th);
 		free (b);
-		return 1;
+		return attached;
 	}
 	//NOTE: ran out: the thread is still in the call, still pointing at b. Leak
 	//NOTE: both rather than free under it.

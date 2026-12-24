@@ -146,9 +146,14 @@ wintest_grab_thread (void* p)
 	//NOTE: keep whichever capture has content.
 	if (wintest_bmp_is_black (&a->bmp)) {
 		struct wintest_bmp alt = { 0 };
-		if (!wintest_grab (a->hwnd, &alt, false) && !wintest_bmp_is_black (&alt)) {
+		bool got = !wintest_grab (a->hwnd, &alt, false);
+		//NOTE: the fallback that comes back black too is dropped, not kept:
+		//NOTE its pixels are the caller's failure, not a second capture.
+		if (got && !wintest_bmp_is_black (&alt)) {
 			free (a->bmp.px);
 			a->bmp = alt;
+		} else {
+			free (alt.px);
 		}
 	}
 	//NOTE: PrintWindow leaves alpha untouched (often 0); force opaque so
@@ -229,6 +234,10 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	struct wintest_png_wr wr = { NULL, 0, bmp->w * bmp->h * 4 + 65536, false };
 	wr.buf = malloc (wr.cap);
 	if (!wr.buf) return -1;
+	//NOTE: declared before the setjmp below: a longjmp from anywhere in the
+	//NOTE: writes (the write callback's own png_error included) lands in that
+	//NOTE: handler, which has to free both buffers.
+	uint8_t* row = NULL;
 
 	png_structp png = png_create_write_struct (PNG_LIBPNG_VER_STRING, NULL, wintest_png_err_cb, NULL);
 	if (!png) { free (wr.buf); return -1; }
@@ -241,6 +250,7 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	if (setjmp (png_jmpbuf (png))) {
 		png_destroy_write_struct (&png, &info);
 		free (wr.buf);
+		free (row);
 		return -1;
 	}
 
@@ -254,7 +264,7 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	//NOTE: file is the top row, so feed the rows in order (an earlier revision
 	//NOTE: reversed them and shipped every capture upside down). Swap BGRA to
 	//NOTE: RGBA on the fly.
-	uint8_t* row = malloc (bmp->w * 4);
+	row = malloc (bmp->w * 4);
 	if (!row) {
 		png_write_end (png, NULL);
 		png_destroy_write_struct (&png, &info);

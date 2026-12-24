@@ -183,6 +183,24 @@ get_str (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, char* buf
 }
 
 
+// A heap copy of s, or NULL when s is empty or the memory is gone.
+//
+//NOTE: a job runs on a copy of its own struct, and one abandoned at the deadline
+//NOTE: keeps running against that copy (see wintest_agent_run) — so any string a
+//NOTE: job reads has to outlive the frame that filled it. This is how those
+//NOTE: strings are made: the copy belongs to the job, and a call that was
+//NOTE: abandoned leaves it to be leaked with the thread that still points at it.
+static char*
+dup_str (const char* s)
+{
+	if (!s || !*s) return NULL;
+	size_t n = strlen (s) + 1;
+	char* d = malloc (n);
+	if (d) memcpy (d, s, n);
+	return d;
+}
+
+
 // A JSON array of strings argument, parsed into malloc'd UTF-8 strings.
 struct wintest_strs {
 	char** v;
@@ -526,9 +544,9 @@ close_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 //
 
 struct wintest_launch_job {
-	const char* path;
+	char* path;			// heap: see dup_str
 	struct wintest_strs args;
-	const char* cwd;
+	char* cwd;			// heap: see dup_str
 	int wait_ms;
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
@@ -628,19 +646,24 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (wait_ms == INT32_MIN) return;
 	if (wait_ms < 0) wait_ms = 0;
 	if (wait_ms > 20000) wait_ms = 20000;
-
-	struct wintest_launch_job j = { path, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, 0, 0, { 0 } };
-	if (mcpc_tool_has_tpropval (tool, "args")) {
-		if (!parse_str_array (tool, ucbr, "args", &j.args)) return;
-	}
 	char cwd[32768] = { 0 };
-	if (mcpc_tool_has_tpropval (tool, "cwd")) {
-		if (!get_str (tool, ucbr, "cwd", cwd, sizeof cwd, false)) {
-			for (size_t i = 0; i < j.args.n; i++) free (j.args.v[i]);
-			free (j.args.v);
-			return;
-		}
-		j.cwd = cwd;
+	if (mcpc_tool_has_tpropval (tool, "cwd") &&
+	    !get_str (tool, ucbr, "cwd", cwd, sizeof cwd, false))
+		return;
+
+	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, 0, 0, { 0 } };
+	j.path = dup_str (path);
+	j.cwd = dup_str (cwd);
+	if ((path[0] && !j.path) || (cwd[0] && !j.cwd)) {
+		errf (ucbr, "out of memory");
+		free (j.path);
+		free (j.cwd);
+		return;
+	}
+	if (mcpc_tool_has_tpropval (tool, "args") && !parse_str_array (tool, ucbr, "args", &j.args)) {
+		free (j.path);
+		free (j.cwd);
+		return;
 	}
 	//NOTE: recorder hook: launch is a state-changing tool.
 	ULONGLONG seq = 0;
@@ -658,11 +681,13 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	if (wedge_failure (ucbr, "launch", rc)) {
 		//NOTE: abandoned at the deadline: the wedged job still points at the
-		//NOTE: argument strings, so they are leaked with it.
+		//NOTE: argument strings, the path and the cwd, so they are leaked with it.
 		return;
 	}
 	agent_failure_text (j.text, sizeof j.text, rc);
 	textf (ucbr, "%s", j.text);
+	free (j.path);
+	free (j.cwd);
 	for (size_t i = 0; i < j.args.n; i++) free (j.args.v[i]);
 	free (j.args.v);
 	if (rc) errf (ucbr, "(launch reported a problem)");
@@ -711,8 +736,10 @@ list_windows_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 struct wintest_wait_job {
 	DWORD pid;
-	const char* title_contains;
-	const char* cls;
+	//NOTE: inline, not pointers into this frame: a job abandoned at the deadline
+	//NOTE: keeps reading them (see dup_str).
+	char title_contains[512];
+	char cls[256];
 	int timeout_ms;
 	struct wintest_window win;
 	bool found;
@@ -724,7 +751,8 @@ static int
 wintest_wait_run (void* a)
 {
 	struct wintest_wait_job* j = (struct wintest_wait_job*) a;
-	if (wintest_wait_for_window (j->pid, j->title_contains, j->cls, j->timeout_ms, &j->win)) {
+	if (wintest_wait_for_window (j->pid, j->title_contains[0] ? j->title_contains : NULL,
+				     j->cls[0] ? j->cls : NULL, j->timeout_ms, &j->win)) {
 		snprintf (j->text, sizeof j->text,
 			  "no matching window within %d ms", j->timeout_ms);
 		return -1;
@@ -753,14 +781,14 @@ wait_for_window_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	char cls[256] = { 0 };
 	if (!get_str (tool, ucbr, "title_contains", title, sizeof title, false)) return;
 	if (!get_str (tool, ucbr, "class", cls, sizeof cls, false)) return;
-	j.title_contains = title[0] ? title : NULL;
-	j.cls = cls[0] ? cls : NULL;
+	snprintf (j.title_contains, sizeof j.title_contains, "%s", title);
+	snprintf (j.cls, sizeof j.cls, "%s", cls);
 	int timeout_ms = get_i32 (tool, ucbr, "timeout_ms", 10000);
 	if (timeout_ms == INT32_MIN) return;
 	if (timeout_ms < 0) timeout_ms = 0;
 	if (timeout_ms > 120000) timeout_ms = 120000;
 	j.timeout_ms = timeout_ms;
-	if (!j.pid && !j.title_contains && !j.cls) {
+	if (!j.pid && !j.title_contains[0] && !j.cls[0]) {
 		errf (ucbr, "give at least one of pid, title_contains, class");
 		return;
 	}
@@ -782,12 +810,12 @@ struct wintest_input_job {
 	int y;
 	int x2;
 	int y2;
-	const char* button;
+	char button[32];	// inline: a job abandoned at the deadline keeps reading it
 	int clicks;
 	int duration_ms;
 	int delta;
-	const char* text;
-	struct wintest_strs keys;
+	char* text;			// heap (dup_str) for TYPE; freed unless abandoned
+	struct wintest_strs keys;	// heap, malloc'd per key
 	//NOTE: what a click on the frame turned out to be (the command posted, or
 	//NOTE: the gesture it was); filled by wintest_input_click, read by
 	//NOTE: run_input so the agent is told instead of getting a bare "ok".
@@ -834,14 +862,13 @@ rec_input_detail (const struct wintest_input_job* j, char* buf, size_t cap)
 		case CLICK:
 			//NOTE: an omitted 'button' arrives as "" (get_str's optional
 			//NOTE: default); the manifest should say what was clicked.
-			snprintf (buf, cap, "x=%d y=%d button=%s clicks=%d",
-				  j->x, j->y, j->button && *j->button ? j->button : "left",
-				  j->clicks);
+			snprintf (buf, cap, "x=%d y=%d button=%s clicks=%d", j->x, j->y,
+				  *j->button ? j->button : "left", j->clicks);
 			break;
 		case DRAG:
 			snprintf (buf, cap, "x1=%d y1=%d x2=%d y2=%d button=%s duration_ms=%d",
-				  j->x, j->y, j->x2, j->y2,
-				  j->button && *j->button ? j->button : "left", j->duration_ms);
+				  j->x, j->y, j->x2, j->y2, *j->button ? j->button : "left",
+				  j->duration_ms);
 			break;
 		case SCROLL:
 			snprintf (buf, cap, "delta=%d", j->delta);
@@ -869,7 +896,11 @@ rec_input_detail (const struct wintest_input_job* j, char* buf, size_t cap)
 
 // Run the input job on the agent thread; while a recording runs, an event
 // plus configured before/after frames wrap it.
-static bool
+//
+//NOTE: returns 1 when it ran and succeeded, 0 when it failed, and -1 when the
+//NOTE: call was abandoned at the deadline — then nothing the caller owns may be
+//NOTE: freed: the wedged job still points at all of it (see dup_str).
+static int
 run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 {
 	ULONGLONG seq = 0;
@@ -885,15 +916,15 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		wintest_rec_set_rc (seq, rc);
 		wintest_rec_shot (REC_ACTION, seq, false);
 	}
-	if (wedge_failure (ucbr, what, rc)) return false;
+	if (wedge_failure (ucbr, what, rc)) return -1;
 	if (rc == -100) {
 		errf (ucbr, "%s: hwnd %llu is not a window on the agent desktop", what,
 		      (unsigned long long) (intptr_t) j->hwnd);
-		return false;
+		return 0;
 	}
 	if (rc) {
 		errf (ucbr, "%s failed (status %d)", what, rc);
-		return false;
+		return 0;
 	}
 	//NOTE: a click on the frame is not a click on a control: say what happened
 	//NOTE to it, so an agent that meant to close a window or move one is not
@@ -901,10 +932,10 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 	if (j->frame) {
 		textf (ucbr, "%s: the point is on the window frame, not a control — %s",
 		       what, j->frame);
-		return true;
+		return 1;
 	}
 	textf (ucbr, "%s: ok", what);
-	return true;
+	return 1;
 }
 
 
@@ -916,7 +947,8 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL, MOVE };
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+				       MOVE };
 	run_input (&j, ucbr, "mouse_move");
 }
 
@@ -933,8 +965,9 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int clicks = get_i32 (tool, ucbr, "clicks", 1);
 	if (clicks == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, button, clicks, 0, 0, NULL, { NULL, 0, 0 }, NULL,
-				       CLICK };
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, NULL, { NULL, 0, 0 },
+				       NULL, CLICK };
+	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_click");
 }
 
@@ -953,8 +986,9 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int duration_ms = get_i32 (tool, ucbr, "duration_ms", 300);
 	if (duration_ms == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, button, 1, duration_ms, 0, NULL,
+	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, NULL,
 				       { NULL, 0, 0 }, NULL, DRAG };
+	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_drag");
 }
 
@@ -970,8 +1004,8 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "'delta' is required and must be non-zero");
 		return;
 	}
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, delta, NULL, { NULL, 0, 0 }, NULL,
-				       SCROLL };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, delta, NULL, { NULL, 0, 0 },
+				       NULL, SCROLL };
 	run_input (&j, ucbr, "mouse_scroll");
 }
 
@@ -981,11 +1015,22 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	//NOTE: 64 KiB of typed text per call is far beyond any realistic input.
-	static char buf[65536];
+	char buf[65536];
+	//NOTE: 64 KiB of typed text per call is far beyond any realistic input, so
+	//NOTE this is a stack buffer copied into the job rather than a static one:
+	//NOTE a call abandoned at the deadline keeps typing from its own copy
+	//NOTE (see dup_str), and two static buffers would mix two calls' text.
 	if (!get_str (tool, ucbr, "text", buf, sizeof buf, true)) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, buf, { NULL, 0, 0 }, NULL, TYPE };
-	run_input (&j, ucbr, "type_text");
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+				       TYPE };
+	j.text = dup_str (buf);
+	if (!j.text) {
+		errf (ucbr, "out of memory");
+		return;
+	}
+	int rc = run_input (&j, ucbr, "type_text");
+	//NOTE: abandoned: the wedged job still types from j.text.
+	if (rc != -1) free (j.text);
 }
 
 
@@ -994,16 +1039,21 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, NULL, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL, KEYS };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+				       KEYS };
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
 	if (!j.keys.n) {
 		errf (ucbr, "'keys' is empty");
 		return;
 	}
-	bool ok = run_input (&j, ucbr, "press_keys");
-	for (size_t i = 0; i < j.keys.n; i++) free (j.keys.v[i]);
-	free (j.keys.v);
-	if (ok) textf (ucbr, "keys released");
+	int rc = run_input (&j, ucbr, "press_keys");
+	//NOTE: abandoned: the wedged job is still walking j.keys, so they are leaked
+	//NOTE with it rather than freed under it.
+	if (rc != -1) {
+		for (size_t i = 0; i < j.keys.n; i++) free (j.keys.v[i]);
+		free (j.keys.v);
+	}
+	if (rc == 1) textf (ucbr, "keys released");
 }
 
 
@@ -1355,7 +1405,7 @@ struct wintest_send_job {
 	ULONGLONG msg;
 	ULONGLONG wp;
 	ULONGLONG lp;
-	const char* text;
+	char text[1024];	// inline: a job abandoned at the deadline keeps reading it
 	int timeout_ms;
 	ULONGLONG ret;
 	bool timed_out;
@@ -1366,7 +1416,8 @@ static int
 op_send (HWND h, void* p)
 {
 	struct wintest_send_job* j = (struct wintest_send_job*) p;
-	return wintest_send_message (h, (UINT) j->msg, j->wp, j->lp, j->text, j->timeout_ms,
+	return wintest_send_message (h, (UINT) j->msg, j->wp, j->lp,
+				     j->text[0] ? j->text : NULL, j->timeout_ms,
 				     &j->ret, &j->timed_out);
 }
 
@@ -1401,7 +1452,7 @@ send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	struct wintest_send_job j = { hwnd, 0, 0, 0, NULL, 2000, 0, false };
+	struct wintest_send_job j = { hwnd, 0, 0, 0, { 0 }, 2000, 0, false };
 	if (!get_json_u64 (tool, ucbr, "msg", &j.msg, 0)) return;
 	if (!j.msg) {
 		errf (ucbr, "'msg' is required");
@@ -1411,7 +1462,7 @@ send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_json_u64 (tool, ucbr, "lparam", &j.lp, 0)) return;
 	char text[1024] = { 0 };
 	if (!get_str (tool, ucbr, "text", text, sizeof text, false)) return;
-	j.text = text[0] ? text : NULL;
+	snprintf (j.text, sizeof j.text, "%s", text);
 	int timeout_ms = get_i32 (tool, ucbr, "timeout_ms", 2000);
 	if (timeout_ms == INT32_MIN) return;
 	j.timeout_ms = timeout_ms;
@@ -1421,7 +1472,7 @@ send_message_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	textf (ucbr, "send_message 0x%llx: return=0x%llx (%lld)%s%s",
 		j.msg, j.ret, (long long) j.ret,
 		j.timed_out ? "; TIMED OUT (the target thread did not answer in time)" : "",
-		j.text ? "; lparam was a UTF-16 buffer of the text" : "");
+		j.text[0] ? "; lparam was a UTF-16 buffer of the text" : "");
 }
 
 
@@ -1496,9 +1547,9 @@ uia_tree_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 struct wintest_uact_job {
 	HWND hwnd;
-	const char* pattern;
-	const char* name;
-	const char* value;
+	char pattern[64];	// inline: a job abandoned at the deadline keeps reading them
+	char name[512];
+	const char* value;	// heap: see dup_str
 	char* buf;
 	size_t cap;
 	size_t len;
@@ -1509,7 +1560,8 @@ static int
 op_uact (HWND h, void* p)
 {
 	struct wintest_uact_job* j = (struct wintest_uact_job*) p;
-	return wintest_uia_action (h, j->pattern, j->name, j->value, j->buf, j->cap, &j->len);
+	return wintest_uia_action (h, j->pattern, j->name[0] ? j->name : NULL, j->value, j->buf,
+				   j->cap, &j->len);
 }
 
 
@@ -1522,7 +1574,9 @@ uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "pattern", pattern, sizeof pattern, true)) return;
 	char name[512] = { 0 };
 	if (!get_str (tool, ucbr, "name", name, sizeof name, false)) return;
-	struct wintest_uact_job j = { hwnd, pattern, name[0] ? name : NULL, NULL, NULL, 0, 0 };
+	struct wintest_uact_job j = { hwnd, { 0 }, { 0 }, NULL, NULL, 0, 0 };
+	snprintf (j.pattern, sizeof j.pattern, "%s", pattern);
+	snprintf (j.name, sizeof j.name, "%s", name);
 	if (mcpc_tool_has_tpropval (tool, "value")) {
 		//NOTE: raw JSON text. A JSON string is unescaped (quotes stripped,
 		//NOTE: \" \\ \/ \b \f \n \r \t decoded, \uXXXX passed through) so
@@ -1572,8 +1626,8 @@ uia_action_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	j.cap = 4096;
 	char detail[128];
-	snprintf (detail, sizeof detail, "pattern=%s%s%s", pattern,
-		  j.name ? " name=" : "", j.name ? j.name : "");
+	snprintf (detail, sizeof detail, "pattern=%s%s%s", j.pattern, j.name[0] ? " name=" : "",
+		  j.name);
 	int vrc = run_validated (hwnd, ucbr, "uia_action", op_uact, &j, sizeof j, detail);
 	//NOTE: the explanatory line (what happened, the HRESULT) goes out even
 	//NOTE: when the action itself failed — run_validated already errored.
