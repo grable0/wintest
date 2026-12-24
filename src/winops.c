@@ -119,7 +119,7 @@ wintest_kill_pid (DWORD pid)
 	//NOTE: checked, because a failure here leaves the process running and the
 	//NOTE: caller reporting a kill that never happened.
 	bool ok = TerminateProcess (proc, 1) != FALSE;
-	DWORD wait = ok ? WaitForSingleObject (proc, 2000) : WAIT_FAILED;
+	DWORD wait = ok ? WaitForSingleObject (proc, WINTEST_KILL_WAIT_MS) : WAIT_FAILED;
 	CloseHandle (proc);
 	if (!ok) return -1;
 	//NOTE: WAIT_OBJECT_0 is the process handle signalled at exit; a timeout
@@ -166,12 +166,12 @@ wintest_wait_cb (HWND hwnd, LPARAM lp)
 	GetWindowThreadProcessId (hwnd, &pid);
 	if (ctx->pid && pid != ctx->pid) return TRUE;
 	if (ctx->title_contains) {
-		char title[512] = { 0 };
+		char title[WINTEST_TITLE_CAP] = { 0 };
 		GetWindowTextA (hwnd, title, (int) sizeof title);
 		if (!strstr (title, ctx->title_contains)) return TRUE;
 	}
 	if (ctx->cls) {
-		char cls[256] = { 0 };
+		char cls[WINTEST_CLASS_CAP] = { 0 };
 		if (!GetClassNameA (hwnd, cls, (int) sizeof cls)) return TRUE;
 		if (strcmp (cls, ctx->cls) != 0) return TRUE;
 	}
@@ -244,8 +244,8 @@ wintest_apf_rect (char* out, size_t cap, size_t n, const char* label, const RECT
 static void
 wintest_id_of (HWND hwnd, char* buf, size_t cap)
 {
-	char cls[256] = { 0 };
-	char title[512] = { 0 };
+	char cls[WINTEST_CLASS_CAP] = { 0 };
+	char title[WINTEST_TITLE_CAP] = { 0 };
 	GetClassNameA (hwnd, cls, (int) sizeof cls);
 	GetWindowTextA (hwnd, title, (int) sizeof title);
 	snprintf (buf, cap, "%s \"%s\"", cls, title);
@@ -279,7 +279,7 @@ wintest_thread_answers (HWND hwnd)
 	if (!hwnd || !IsWindow (hwnd)) return false;
 	DWORD_PTR res = 0;
 	return SendMessageTimeoutW (hwnd, WM_NULL, 0, 0,
-				    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res) != 0;
+				    SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_ANSWER_PROBE_MS, &res) != 0;
 }
 
 
@@ -291,8 +291,8 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 
 	DWORD pid = 0;
 	DWORD tid = GetWindowThreadProcessId (hwnd, &pid);
-	char title[512] = { 0 };
-	char cls[256] = { 0 };
+	char title[WINTEST_TITLE_CAP] = { 0 };
+	char cls[WINTEST_CLASS_CAP] = { 0 };
 	GetWindowTextA (hwnd, title, (int) sizeof title);
 	GetClassNameA (hwnd, cls, (int) sizeof cls);
 
@@ -343,12 +343,12 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	// Thread responsiveness: a WM_NULL that a hung UI thread never answers.
 	DWORD_PTR nul = 0;
 	DWORD_PTR sr = SendMessageTimeoutW (hwnd, WM_NULL, 0, 0,
-					    SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &nul);
+					    SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_ANSWER_PROBE_MS, &nul);
 	if (sr)
 		n = wintest_apf (out, cap, n, "thread: responsive (WM_NULL answered)\n");
 	else
-		n = wintest_apf (out, cap, n,
-				 "thread: NO ANSWER to WM_NULL within 500 ms (hung or blocked)\n");
+		n = wintest_apf (out, cap, n, "thread: NO ANSWER to WM_NULL within %d ms "
+				 "(hung or blocked)\n", WINTEST_ANSWER_PROBE_MS);
 
 	// Focus chain: the thread's own active/focused windows, and the capture.
 	GUITHREADINFO gi = { 0 };
@@ -431,7 +431,7 @@ wintest_send_message (HWND hwnd, UINT msg, ULONGLONG wp, ULONGLONG lp, const cha
 		}
 	}
 	if (timeout_ms < 0) timeout_ms = 0;
-	if (timeout_ms > 30000) timeout_ms = 30000;
+	if (timeout_ms > WINTEST_SEND_TIMEOUT_MS_MAX) timeout_ms = WINTEST_SEND_TIMEOUT_MS_MAX;
 
 	//NOTE: SMTO_BLOCK waits the full timeout instead of returning immediately,
 	//NOTE: so "timed out" means the thread really did not answer in time.

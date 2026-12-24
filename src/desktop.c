@@ -321,7 +321,7 @@ wintest_tree_refresh (bool watch_roots)
 //NOTE: server thread between jobs — hence its own critical section, not the job
 //NOTE: queue's.
 #define WINTEST_NOTES 16
-static char wnotes[WINTEST_NOTES][192];
+static char wnotes[WINTEST_NOTES][WINTEST_NOTE_LEN];
 static size_t wnote_head;		// the oldest queued note
 static size_t wnote_n;
 static CRITICAL_SECTION wnote_cs;
@@ -330,7 +330,7 @@ static bool wnote_cs_ready;
 static void
 wintest_note (const char* fmt, ...)
 {
-	char buf[192];
+	char buf[WINTEST_NOTE_LEN];
 	va_list ap;
 	va_start (ap, fmt);
 	vsnprintf (buf, sizeof buf, fmt, ap);
@@ -818,7 +818,7 @@ wintest_agent_main (void* arg)
 		if (gen != wagent_gen) break;
 		//NOTE: bounded, not INFINITE: idle time watches the launched apps so
 		//NOTE: their exit ends the session state (see wintest_watch).
-		if (WaitForSingleObject (wjob_work, 200) == WAIT_TIMEOUT) {
+		if (WaitForSingleObject (wjob_work, WINTEST_TICK_MS) == WAIT_TIMEOUT) {
 			wintest_watch ();
 			//NOTE: close what the agent has forgotten (see wintest_reap_idle).
 			wintest_reap_idle ();
@@ -981,7 +981,7 @@ wintest_agent_run (wintest_jobfn fn, void* arg, size_t arg_size)
 			fprintf (stderr, "wintest: %u agent threads were wedged; no more "
 				 "are started — restart the server\n",
 				 (unsigned) wagent_replacements);
-		return -102;
+		return WT_EH_ABANDONED;
 	}
 }
 
@@ -1255,12 +1255,12 @@ wintest_enum_cb (HWND hwnd, LPARAM lp)
 	}
 	if (ctx->pid && pid != ctx->pid) return TRUE;
 	if (ctx->title_contains) {
-		char title[512];
+		char title[WINTEST_TITLE_CAP];
 		GetWindowTextA (hwnd, title, (int) sizeof title);
 		if (!strstr (title, ctx->title_contains)) return TRUE;
 	}
 	if (ctx->cls) {
-		char cls[256];
+		char cls[WINTEST_CLASS_CAP];
 		if (!GetClassNameA (hwnd, cls, (int) sizeof cls)) return TRUE;
 		if (strcmp (cls, ctx->cls) != 0) return TRUE;
 	}
@@ -1486,16 +1486,16 @@ wintest_launch_cmdline (const char* path, const char* const* args, size_t nargs)
 {
 	char* fixed = wintest_path_fix (path);
 	if (!fixed) return NULL;
-	char* cmdline = malloc (8192);
+	char* cmdline = malloc (WINTEST_CMDLINE_CAP);
 	if (!cmdline) { free (fixed); return NULL; }
-	ssize_t n = wintest_quote (cmdline, 8192, fixed);
+	ssize_t n = wintest_quote (cmdline, WINTEST_CMDLINE_CAP, fixed);
 	free (fixed);
-	if (n < 0 || (size_t) n >= 8192) { free (cmdline); return NULL; }
+	if (n < 0 || (size_t) n >= WINTEST_CMDLINE_CAP) { free (cmdline); return NULL; }
 	for (size_t i = 0; i < nargs; i++) {
-		if ((size_t) n + 2 >= 8192) break;
+		if ((size_t) n + 2 >= WINTEST_CMDLINE_CAP) break;
 		cmdline[n++] = ' ';
-		ssize_t q = wintest_quote (cmdline + n, 8192 - (size_t) n, args[i]);
-		if (q < 0 || (size_t) n + (size_t) q >= 8192) { free (cmdline); return NULL; }
+		ssize_t q = wintest_quote (cmdline + n, WINTEST_CMDLINE_CAP - (size_t) n, args[i]);
+		if (q < 0 || (size_t) n + (size_t) q >= WINTEST_CMDLINE_CAP) { free (cmdline); return NULL; }
 		n += q;
 	}
 	//NOTE: -1 makes MultiByteToWideChar include the terminator. An explicit
@@ -1775,7 +1775,7 @@ wintest_pid_close (DWORD pid)
 
 	HANDLE proc = OpenProcess (PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
 	if (!proc) return;
-	ULONGLONG deadline = GetTickCount64 () + 2000;
+	ULONGLONG deadline = GetTickCount64 () + WINTEST_KILL_WAIT_MS;
 	while (GetTickCount64 () < deadline) {
 		if (WaitForSingleObject (proc, 100) == WAIT_OBJECT_0) break;
 	}

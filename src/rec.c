@@ -213,7 +213,7 @@ rec_grab (enum wintest_rec_trigger trig, ULONGLONG seq, bool before)
 
 	//NOTE: past the soft cap, keep halving so a long recording stays
 	//NOTE: deliverable (capture's policy); the manifest reports it.
-	if (rec.total_bytes >= WINTEST_REC_SOFT_BYTES && scale > 0.125) {
+	if (rec.total_bytes >= WINTEST_REC_SOFT_BYTES && scale > WINTEST_MIN_SCALE) {
 		scale /= 2.0;
 		rec.scale = scale;
 	}

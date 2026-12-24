@@ -402,7 +402,7 @@ wintest_nc_hit (HWND hwnd, POINT screen)
 	DWORD_PTR res = 0;
 	if (!SendMessageTimeoutW (hwnd, WM_NCHITTEST, 0,
 				  MAKELPARAM (screen.x, screen.y),
-				  SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &res))
+				  SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_HITTEST_TIMEOUT_MS, &res))
 		return 0;
 	return (int) res;
 }
@@ -418,31 +418,33 @@ wintest_nc_hit (HWND hwnd, POINT screen)
 //until it was killed. The window never moved either. So the buttons post their
 //command and the gestures are left alone, said out loud rather than half-done.
 //
-// The names of the hit codes an agent acts on; anything else by number.
+// The names of the hit codes an agent acts on; anything else by number. The
+// cases are the SDK's own macros, so the table cannot drift from the codes
+// WM_NCHITTEST answers with.
 const char*
 wintest_hit_name (int code)
 {
 	switch (code) {
-	case 0:  return "HTNOWHERE";
-	case 1:  return "HTCLIENT";
-	case 2:  return "HTCAPTION";
-	case 3:  return "HTSYSMENU";
-	case 4:  return "HTGROWBOX";
-	case 5:  return "HTMENU";
-	case 6:  return "HTHSCROLL";
-	case 7:  return "HTVSCROLL";
-	case 8:  return "HTMINBUTTON";
-	case 9:  return "HTMAXBUTTON";
-	case 10: return "HTLEFT";
-	case 11: return "HTRIGHT";
-	case 12: return "HTTOP";
-	case 13: return "HTTOPLEFT";
-	case 14: return "HTTOPRIGHT";
-	case 15: return "HTBOTTOM";
-	case 16: return "HTBOTTOMLEFT";
-	case 17: return "HTBOTTOMRIGHT";
-	case 18: return "HTBORDER";
-	case 20: return "HTCLOSE";
+	case HTNOWHERE:	return "HTNOWHERE";
+	case HTCLIENT:	return "HTCLIENT";
+	case HTCAPTION:	return "HTCAPTION";
+	case HTSYSMENU:	return "HTSYSMENU";
+	case HTGROWBOX:	return "HTGROWBOX";
+	case HTMENU:	return "HTMENU";
+	case HTHSCROLL:	return "HTHSCROLL";
+	case HTVSCROLL:	return "HTVSCROLL";
+	case HTMINBUTTON: return "HTMINBUTTON";
+	case HTMAXBUTTON: return "HTMAXBUTTON";
+	case HTLEFT:	return "HTLEFT";
+	case HTRIGHT:	return "HTRIGHT";
+	case HTTOP:	return "HTTOP";
+	case HTTOPLEFT:	return "HTTOPLEFT";
+	case HTTOPRIGHT: return "HTTOPRIGHT";
+	case HTBOTTOM:	return "HTBOTTOM";
+	case HTBOTTOMLEFT: return "HTBOTTOMLEFT";
+	case HTBOTTOMRIGHT: return "HTBOTTOMRIGHT";
+	case HTBORDER:	return "HTBORDER";
+	case HTCLOSE:	return "HTCLOSE";
 	default: return "an unlisted hit code";
 	}
 }
@@ -461,7 +463,7 @@ wintest_nc_click (HWND hwnd, POINT screen, const char** what)
 			 (long) screen.x, (long) screen.y);
 		return -1;
 	}
-	static char phrase[192];
+	static char phrase[WINTEST_NOTE_LEN];
 	switch (hit) {
 	case HTCLOSE:
 		*what = "posted WM_CLOSE";
@@ -616,9 +618,9 @@ wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
 		int rc = wintest_post (t, WM_MOUSEMOVE, 0, lp, "WM_MOUSEMOVE");
 		if (rc) return rc;
 		if ((rc = wintest_post (t, m->down_msg, m->mk, lp, "mouse down"))) return rc;
-		Sleep (30);
+		Sleep (WINTEST_CLICK_DOWN_MS);
 		if ((rc = wintest_post (t, m->up_msg, 0, lp, "mouse up"))) return rc;
-		if (i + 1 < clicks) Sleep (40);
+		if (i + 1 < clicks) Sleep (WINTEST_CLICK_GAP_MS);
 	}
 	//NOTE: a right click also asks for the context menu; apps that draw one
 	//NOTE: themselves ignore WM_CONTEXTMENU, the rest get it for free.
@@ -649,7 +651,7 @@ wintest_drag_act (void* arg)
 	if (rc) return rc;
 	if ((rc = wintest_post (src, a->m->down_msg, a->m->mk, flp, "mouse down")))
 		return rc;
-	Sleep (30);
+	Sleep (WINTEST_CLICK_DOWN_MS);
 
 	//NOTE: capture semantics: once pressed, the gesture belongs to the child
 	//NOTE: that took the press, exactly like SetCapture in a real drag. Every
@@ -657,7 +659,7 @@ wintest_drag_act (void* arg)
 	//NOTE: when the path passes over other children or leaves the window: a
 	//NOTE: control that grabbed the thumb then always sees the release, at
 	//NOTE: the release point.
-	int steps = a->duration_ms / 16;
+	int steps = a->duration_ms / WINTEST_DRAG_STEP_MS;
 	if (steps < 4) steps = 4;
 	if (steps > 64) steps = 64;
 	for (int i = 1; i <= steps && !rc; i++) {
@@ -667,10 +669,10 @@ wintest_drag_act (void* arg)
 		ScreenToClient (src, &screen);
 		rc = wintest_post (src, WM_MOUSEMOVE, a->m->mk,
 				   MAKELPARAM (screen.x, screen.y), "WM_MOUSEMOVE");
-		Sleep (16);
+		Sleep (WINTEST_DRAG_STEP_MS);
 	}
 	if (rc) return rc;
-	Sleep (30);
+	Sleep (WINTEST_CLICK_DOWN_MS);
 
 	POINT end = a->to_screen;
 	ScreenToClient (src, &end);
@@ -786,13 +788,13 @@ wintest_input_type_text (HWND hwnd, const char* text)
 		//NOTE WM_CHAR's wParam is a 16-bit character code.
 		int rc = wintest_post_char (target, wbuf[i]);
 		if (rc) return rc;
-		Sleep (5);	//NOTE: let text controls interleave naturally.
+		Sleep (WINTEST_CHAR_GAP_MS);	//NOTE: let text controls interleave naturally.
 	}
 	return 0;
 }
 
 
-struct wintest_keys_args { WORD vk[32]; bool unicode[32]; size_t n; };
+struct wintest_keys_args { WORD vk[WINTEST_MAX_CHORD_KEYS]; bool unicode[WINTEST_MAX_CHORD_KEYS]; size_t n; };
 
 static int
 wintest_keys_act (HWND target, const struct wintest_keys_args* a)
@@ -804,7 +806,7 @@ wintest_keys_act (HWND target, const struct wintest_keys_args* a)
 		else
 			rc = wintest_post_key (target, a->vk[i], true);
 	}
-	Sleep (20);
+	Sleep (WINTEST_CHORD_GAP_MS);
 	for (ssize_t i = (ssize_t) a->n - 1; i >= 0 && !rc; i--) {	// release in reverse
 		if (!a->unicode[i])
 			rc = wintest_post_key (target, a->vk[i], false);
@@ -816,7 +818,7 @@ int
 wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys)
 {
 	if (!keys || !nkeys) return -1;
-	if (nkeys > 32) nkeys = 32;
+	if (nkeys > WINTEST_MAX_CHORD_KEYS) nkeys = WINTEST_MAX_CHORD_KEYS;
 	struct wintest_keys_args a = { { 0 }, { false }, 0 };
 	for (size_t i = 0; i < nkeys; i++) {
 		bool unicode = false;

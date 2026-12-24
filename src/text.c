@@ -77,10 +77,10 @@ static BOOL CALLBACK
 wintest_child_cb (HWND hwnd, LPARAM lp)
 {
 	struct wintest_child_ctx* ctx = (struct wintest_child_ctx*) lp;
-	if (ctx->count >= 200) return FALSE;
+	if (ctx->count >= WINTEST_TEXT_CHILD_CAP) return FALSE;
 	ctx->count++;
 
-	char cls[256] = { 0 };
+	char cls[WINTEST_CLASS_CAP] = { 0 };
 	GetClassNameA (hwnd, cls, (int) sizeof cls);
 
 	//NOTE: WM_GETTEXT to another process can hang on a wedged app; bound it.
@@ -161,7 +161,14 @@ wintest_uia_peek (HWND hwnd, char* out, size_t cap, size_t* n)
 	    SUCCEEDED (IUIAutomationElement_FindAll (el, TreeScope_Children, cond, &kids))) {
 		int nk = 0;
 		IUIAutomationElementArray_get_Length (kids, &nk);
-		if (nk > 30) nk = 30;
+		//NOTE: capped, and the cap said: a window with more children than this
+		//NOTE: would otherwise report as if it had only this many.
+		if (nk > WINTEST_PEEK_CHILD_CAP) {
+			*n = wintest_append (out, cap, *n, "  uia ... %d more children not listed"
+					     " (the peek lists %d)\n",
+					     nk - WINTEST_PEEK_CHILD_CAP, WINTEST_PEEK_CHILD_CAP);
+			nk = WINTEST_PEEK_CHILD_CAP;
+		}
 		for (int i = 0; i < nk; i++) {
 			IUIAutomationElement* k = NULL;
 			if (FAILED (IUIAutomationElementArray_GetElement (kids, i, &k)) || !k)
@@ -370,7 +377,7 @@ wintest_uia_tree (HWND hwnd, int max_depth, size_t max_elems, bool bounds, char*
 
 	//NOTE: refuse rather than block on an app that has stopped pumping: the
 	//NOTE: tree walk asks the app for every element, one COM round trip each.
-	if (!wintest_thread_answers (hwnd)) return -101;
+	if (!wintest_thread_answers (hwnd)) return WT_EH_UIA_REFUSED;
 
 	size_t n = 0;
 	wintest_com_init ();
@@ -488,7 +495,7 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 	}
 	//NOTE: as for the tree: an action is a COM round trip into the app, and an
 	//NOTE: app that has stopped pumping never answers it.
-	if (!wintest_thread_answers (hwnd)) return -101;
+	if (!wintest_thread_answers (hwnd)) return WT_EH_UIA_REFUSED;
 	wintest_com_init ();
 	if (!wintest_uia) {
 		n = wintest_append (out, cap, n, "(UIA unavailable)\n");
@@ -686,15 +693,20 @@ wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	if (!out || cap < 2) return -1;
 	size_t n = 0;
 
-	char title[512] = { 0 };
+	char title[WINTEST_TITLE_CAP] = { 0 };
 	GetWindowTextA (hwnd, title, (int) sizeof title);
-	char cls[256] = { 0 };
+	char cls[WINTEST_CLASS_CAP] = { 0 };
 	GetClassNameA (hwnd, cls, (int) sizeof cls);
 	n = wintest_append (out, cap, n, "window title=\"%s\" class=%s\n", title, cls);
 
 	struct wintest_child_ctx ctx = { out, cap, n, 0 };
 	EnumChildWindows (hwnd, wintest_child_cb, (LPARAM) &ctx);
 	n = ctx.n;
+	//NOTE: the cap said out loud, like the tree walk's: a window with more
+	//NOTE: children than this would otherwise look like one with exactly this many.
+	if (ctx.count >= WINTEST_TEXT_CHILD_CAP)
+		n = wintest_append (out, cap, n, "... stopped at the %d child cap\n",
+				   WINTEST_TEXT_CHILD_CAP);
 
 	//NOTE: UI Automation waits for an answer the app may never give; see
 	//NOTE: wintest_thread_answers. A hung app gets the skip, not the block.

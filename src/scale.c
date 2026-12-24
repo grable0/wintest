@@ -35,7 +35,7 @@ wintest_box_avg (const uint8_t* px, size_t stride, size_t x0, size_t x1, size_t 
 	for (size_t y = y0; y < y1; y++) {
 		const uint8_t* row = px + y * stride;
 		for (size_t x = x0; x < x1; x++) {
-			sum += row[x * 4 + ch];
+			sum += row[x * WINTEST_BMP_BPP + ch];
 			n++;
 		}
 	}
@@ -59,7 +59,7 @@ wintest_bmp_scale (struct wintest_bmp* bmp, double factor)
 	if (nh < 1) nh = 1;
 	if (nw == bmp->w && nh == bmp->h) return 0;
 
-	uint8_t* px = malloc (nw * nh * 4);
+	uint8_t* px = malloc (nw * nh * WINTEST_BMP_BPP);
 	if (!px) return -1;
 
 	size_t sw = bmp->w;
@@ -73,9 +73,9 @@ wintest_bmp_scale (struct wintest_bmp* bmp, double factor)
 			size_t x0 = x * sw / nw;
 			size_t x1 = (x + 1) * sw / nw;
 			if (x1 <= x0) x1 = x0 + 1;
-			for (size_t ch = 0; ch < 4; ch++)
-				px[(y * nw + x) * 4 + ch] =
-				    wintest_box_avg (bmp->px, sw * 4, x0, x1, y0, y1, ch);
+			for (size_t ch = 0; ch < WINTEST_BMP_BPP; ch++)
+				px[(y * nw + x) * WINTEST_BMP_BPP + ch] =
+				    wintest_box_avg (bmp->px, sw * WINTEST_BMP_BPP, x0, x1, y0, y1, ch);
 		}
 	}
 

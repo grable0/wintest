@@ -115,7 +115,7 @@ static void
 wintest_capture_active (HWND hwnd, bool on)
 {
 	SendMessageTimeoutW (hwnd, WM_NCACTIVATE, on ? TRUE : FALSE, 0,
-			     SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, NULL);
+			     SMTO_ABORTIFHUNG | SMTO_BLOCK, WINTEST_NCACTIVATE_TIMEOUT_MS, NULL);
 }
 
 
@@ -231,7 +231,11 @@ wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_o
 	*png_out = NULL;
 	if (len_out) *len_out = 0;
 
-	struct wintest_png_wr wr = { NULL, 0, bmp->w * bmp->h * 4 + 65536, false };
+	//NOTE: the guess is the raw pixels plus slack: a PNG of a 32bpp bitmap is
+	//NOTE normally smaller than the bitmap, and the write callback grows the buffer
+	//NOTE if it is not (see WINTEST_PNG_SLACK).
+	struct wintest_png_wr wr = { NULL, 0,
+				     bmp->w * bmp->h * WINTEST_BMP_BPP + WINTEST_PNG_SLACK, false };
 	wr.buf = malloc (wr.cap);
 	if (!wr.buf) return -1;
 	//NOTE: declared before the setjmp below: a longjmp from anywhere in the

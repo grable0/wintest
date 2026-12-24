@@ -70,6 +70,149 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 
 
 //
+//	timings, sizes and limits
+//
+//	The numbers the code acts on, gathered in one place: a literal at a call
+//	site is a policy decision that cannot be read, compared or changed from
+//	where the policy lives. Each says what it is for, and the ones a build may
+//	want to tune are overridable like the config above.
+//
+
+// The agent thread's idle tick: how often it looks at the session's apps and
+// services a queued job. The recorder's time trigger rides this tick, which is
+// why WINTEST_REC_MIN_INTERVAL is it and not a number of its own.
+#ifndef WINTEST_TICK_MS
+	#define WINTEST_TICK_MS		200
+#endif
+
+// How long a message that only asks "are you answering?" may take: WM_NULL from
+// describe_window's liveness probe. Long enough for a busy thread, short enough
+// that a hung app does not stall the agent for long.
+#ifndef WINTEST_ANSWER_PROBE_MS
+	#define WINTEST_ANSWER_PROBE_MS	500
+#endif
+
+// How long the frame probes may take before the action that needs their answer
+// is dropped: WM_NCACTIVATE before a capture (an inactive window prints its
+// client area wrong) and WM_NCHITTEST before a frame click (its code is what
+// says whether the point is a caption button, a caption or a border).
+#ifndef WINTEST_NCACTIVATE_TIMEOUT_MS
+	#define WINTEST_NCACTIVATE_TIMEOUT_MS	250
+#endif
+#ifndef WINTEST_HITTEST_TIMEOUT_MS
+	#define WINTEST_HITTEST_TIMEOUT_MS	250
+#endif
+
+// How long a process is given to go away once it has been asked to: after
+// TerminateProcess, and at session shutdown after the WM_CLOSE round.
+#ifndef WINTEST_KILL_WAIT_MS
+	#define WINTEST_KILL_WAIT_MS		2000
+#endif
+
+// How long a send_message may wait for the target thread: the cap on the
+// caller's own timeout_ms, and the most a single message send can block the
+// agent thread for.
+#ifndef WINTEST_SEND_TIMEOUT_MS_MAX
+	#define WINTEST_SEND_TIMEOUT_MS_MAX	30000
+#endif
+// The timeout send_message waits with when the caller does not name one.
+#ifndef WINTEST_SEND_TIMEOUT_MS_DEFAULT
+	#define WINTEST_SEND_TIMEOUT_MS_DEFAULT	2000
+#endif
+
+// The click, drag and chord timings: the gaps that let a control see a press
+// before its release, and the steps a drag is cut into. A press and a release
+// posted in the same millisecond arrive as one gesture to some controls, and a
+// drag posted as one message is a jump, not a drag.
+#ifndef WINTEST_CLICK_DOWN_MS
+	#define WINTEST_CLICK_DOWN_MS		30
+#endif
+#ifndef WINTEST_CLICK_GAP_MS
+	#define WINTEST_CLICK_GAP_MS		40
+#endif
+#ifndef WINTEST_DRAG_STEP_MS
+	#define WINTEST_DRAG_STEP_MS		16
+#endif
+#ifndef WINTEST_CHAR_GAP_MS
+	#define WINTEST_CHAR_GAP_MS		5
+#endif
+#ifndef WINTEST_CHORD_GAP_MS
+	#define WINTEST_CHORD_GAP_MS		20
+#endif
+
+// The text buffers: the two job ones are what a walk of a deep or wide tree
+// writes into, the value buffer holds one uia_action argument and the act buffer
+// the line that action reports back.
+#ifndef WINTEST_DESC_BUF
+	#define WINTEST_DESC_BUF		(256 * 1024)
+#endif
+#ifndef WINTEST_UA_BUF
+	#define WINTEST_UA_BUF		(512 * 1024)
+#endif
+#ifndef WINTEST_VALUE_BUF
+	#define WINTEST_VALUE_BUF		1024
+#endif
+#ifndef WINTEST_ACT_BUF
+	#define WINTEST_ACT_BUF		4096
+#endif
+
+// A window title and a class name, as long as the tools will quote, and the
+// length of one sentence of explanation (the session notes, the tool replies).
+#ifndef WINTEST_TITLE_CAP
+	#define WINTEST_TITLE_CAP		512
+#endif
+#ifndef WINTEST_CLASS_CAP
+	#define WINTEST_CLASS_CAP		256
+#endif
+#ifndef WINTEST_NOTE_LEN
+	#define WINTEST_NOTE_LEN		192
+#endif
+
+// How many children a control walk reports (describe_window's texts block) and
+// how many a UIA peek looks at before giving up on a window.
+#ifndef WINTEST_TEXT_CHILD_CAP
+	#define WINTEST_TEXT_CHILD_CAP		200
+#endif
+#ifndef WINTEST_PEEK_CHILD_CAP
+	#define WINTEST_PEEK_CHILD_CAP		30
+#endif
+
+// The longest command line wintest builds for CreateProcess, and the most keys
+// one press_keys chord may hold.
+#ifndef WINTEST_CMDLINE_CAP
+	#define WINTEST_CMDLINE_CAP		8192
+#endif
+#ifndef WINTEST_MAX_CHORD_KEYS
+	#define WINTEST_MAX_CHORD_KEYS		32
+#endif
+
+// The smallest scale a recording halves to: below this a frame is not worth its
+// bytes.
+#ifndef WINTEST_MIN_SCALE
+	#define WINTEST_MIN_SCALE		0.125
+#endif
+
+// A 32bpp bitmap's bytes per pixel, and the slack added to the raw size when
+// guessing how much room its PNG needs: libpng's header and filters fit well
+// inside 64 KiB for any image wintest captures, and the write callback grows the
+// buffer if the guess is short anyway.
+#define WINTEST_BMP_BPP		4
+#define WINTEST_PNG_SLACK	(64u * 1024)
+
+// The NT status codes the launch path reads a child's exit code with. w64devkit's
+// headers carry neither, so they are named here; a header that does define them
+// wins.
+#ifndef STATUS_DLL_INIT_FAILED
+	#define STATUS_DLL_INIT_FAILED	0xC0000142L
+#endif
+// The severity bit of an NTSTATUS: set when the code is a failure. A failure from
+// a process wintest started is a fault inside that process, not a desktop problem.
+#ifndef WT_STATUS_SEVERITY_BIT
+	#define WT_STATUS_SEVERITY_BIT	0x80000000L
+#endif
+
+
+//
 //	session state (desktop.c)
 //
 
@@ -95,8 +238,8 @@ struct wintest_bmp {
 struct wintest_window {
 	HWND hwnd;
 	DWORD pid;
-	char title[512];
-	char cls[256];
+	char title[WINTEST_TITLE_CAP];
+	char cls[WINTEST_CLASS_CAP];
 	RECT rect;			// real screen pixels on the agent desktop
 	bool minimized;
 	bool front;			// frontmost of its set: the desktop's active window
@@ -110,11 +253,16 @@ struct wintest_window {
 // A job runs on the agent thread, whose current desktop is the agent desktop.
 // Returns the job's status: 0 success, negative failure.
 //
-//NOTE: the codes the tool layer answers with something better than a bare
-//NOTE: status: -100 "not a window on the agent desktop", -101 "the app's UI
-//NOTE: thread is not answering, so UI Automation was refused", -102 "the job
-//NOTE: outlived the deadline: the agent thread was wedged and retired", -103
-//NOTE: "the window's thread did not answer within the capture deadline".
+//NOTE: the codes below are the ones the tool layer answers with something better
+//NOTE than a bare "failed (status N)". They are names, not literals, so an
+//NOTE omitted case is a compile error at the switch and not a silent fallthrough
+//NOTE to the generic message.
+enum wintest_job_err {
+	WT_EH_NOT_ON_DESKTOP	= -100,	// not a window on the agent desktop
+	WT_EH_UIA_REFUSED	= -101,	// the app's UI thread is not answering, so UI Automation was refused
+	WT_EH_ABANDONED		= -102,	// the job outlived the deadline: the agent thread was wedged and retired
+	WT_EH_CAPTURE_ABANDONED	= -103	// the window's thread did not answer within the capture deadline
+};
 typedef int (*wintest_jobfn) (void* arg);
 
 // Start the agent thread on wintest_desktop. 0 success, negative failure.
@@ -441,7 +589,9 @@ extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, si
 #endif
 
 #ifndef WINTEST_REC_MIN_INTERVAL
-	#define WINTEST_REC_MIN_INTERVAL	200		// the tick is 200 ms
+	//NOTE: the time trigger cannot run faster than the agent thread's idle tick:
+	//NOTE a frame asked for every 50 ms is taken every WINTEST_TICK_MS anyway.
+	#define WINTEST_REC_MIN_INTERVAL	WINTEST_TICK_MS
 #endif
 
 #ifndef WINTEST_REC_SOFT_BYTES
@@ -464,7 +614,7 @@ struct wintest_rec_frame {
 	size_t len;
 	ULONGLONG t;			// GetTickCount64 at capture
 	HWND hwnd;
-	char title[512];		//NOTE: as wide as a window title, no truncation
+	char title[WINTEST_TITLE_CAP];		//NOTE: as wide as a window title, no truncation
 	int real_w;
 	int real_h;
 	int img_w;			// delivered image size (real pixels after scaling)
@@ -539,7 +689,7 @@ struct wintest_rec_frame_ref {
 	size_t len;
 	ULONGLONG t;
 	HWND hwnd;
-	char title[512];
+	char title[WINTEST_TITLE_CAP];
 	int real_w;
 	int real_h;
 	int img_w;
