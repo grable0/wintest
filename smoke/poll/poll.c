@@ -88,6 +88,24 @@ poll_raw (HRAWINPUT h)
 	//NOTE reads, that a delta reached the app and it consumed it.
 	logline ("raw dx=%ld dy=%ld buttons=0x%04x", (long) ri.data.mouse.lLastX,
 		 (long) ri.data.mouse.lLastY, (unsigned) ri.data.mouse.usButtonFlags);
+	//NOTE: and the cursor's own state, read from inside the app: whether this desktop
+	//NOTE has a cursor position at all, and what clip is in force. An app in relative
+	//NOTE mouse mode asks for both — ClipCursor to hold the cursor, SetCursorPos to warp
+	//NOTE it — and the clip rectangle is session state, so an app here could otherwise
+	//NOTE hold the cursor the user is moving. The hook swallows those calls. Note the
+	//NOTE rectangle and not a yes/no: the session can already have a clip of its own
+	//NOTE (measured 2026-12-29: the whole screen, set by something outside wintest), and
+	//NOTE a yes/no would call that the app's doing.
+	{
+		RECT cr;
+		POINT p = { 0, 0 };
+		GetCursorPos (&p);
+		if (GetClipCursor (&cr))
+			logline ("cursor %ld,%ld clip=%ld,%ld-%ld,%ld", (long) p.x, (long) p.y,
+				 (long) cr.left, (long) cr.top, (long) cr.right, (long) cr.bottom);
+		else
+			logline ("cursor %ld,%ld clip=none", (long) p.x, (long) p.y);
+	}
 	cross_x += ri.data.mouse.lLastX;
 	cross_y += ri.data.mouse.lLastY;
 	if (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)

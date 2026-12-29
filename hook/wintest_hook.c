@@ -65,6 +65,9 @@ static const char* const wintest_hook_apis[WINTEST_HOOK_NCOUNTS] = {
 	//NOTE wait, and an app that calls the Ex form is the same app waiting.
 	"MsgWaitForMultipleObjectsEx",
 	"GetForegroundWindow",
+	"ClipCursor",
+	"SetCursorPos",
+	"ShowCursor",
 };
 
 static void
@@ -546,6 +549,54 @@ wintest_hook_getforeground (void)
 	return pid == (DWORD) GetCurrentProcessId () ? gi.hwndActive : NULL;
 }
 
+// The three cursor calls, and the only three the hook answers instead of passing
+// on. Measured 2026-12-29: the clip rectangle ClipCursor sets is session state, so
+// an app on the agent desktop clips the cursor the user is moving — a process on
+// the user's own desktop, calling nothing itself, read a 1x1 rectangle at the
+// cursor's position while an SDL app here was in relative mouse mode. SetCursorPos
+// is the same story for the warp half: it moves the user's cursor to where an app
+// on a desktop with no cursor thinks the cursor is. ShowCursor would hide it.
+//
+// None of the three is worth anything to the app here: the agent desktop shows no
+// cursor, GetCursorPos reads whatever that desktop keeps, and the app is fed
+// deltas through the raw path. So they are counted — describe_window says what an
+// app asked for — and stopped.
+typedef BOOL (WINAPI *wintest_hook_clipcursor_t) (const RECT*);
+
+static BOOL WINAPI
+wintest_hook_clipcursor (const RECT* rc)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	(void) rc;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPCURSOR]);
+	return TRUE;
+}
+
+typedef BOOL (WINAPI *wintest_hook_setcursorpos_t) (int, int);
+
+static BOOL WINAPI
+wintest_hook_setcursorpos (int x, int y)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	(void) x;
+	(void) y;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SETCURSORPOS]);
+	return TRUE;
+}
+
+typedef int (WINAPI *wintest_hook_showcursor_t) (BOOL);
+
+static int WINAPI
+wintest_hook_showcursor (BOOL bShow)
+{
+	struct wintest_hook_abi* block = (struct wintest_hook_abi*) wintest_blk;
+	(void) bShow;
+	if (block) InterlockedIncrement ((LONG*) &block->counts[WINTEST_HOOK_SHOWCURSOR]);
+	//NOTE: 1, the count ShowCursor returns when the cursor is shown: the honest
+	//NOTE answer for a desktop that never hid it.
+	return 1;
+}
+
 
 //
 //	the pump: delivering raw input
@@ -677,6 +728,9 @@ wintest_hook_stub (int id)
 	case WINTEST_HOOK_MSGWAIT:		return (void*) wintest_hook_msgwait_plain;
 	case WINTEST_HOOK_MSGWAITEMS:		return (void*) wintest_hook_msgwait_ex;
 	case WINTEST_HOOK_FOREGROUND:		return (void*) wintest_hook_getforeground;
+	case WINTEST_HOOK_CLIPCURSOR:		return (void*) wintest_hook_clipcursor;
+	case WINTEST_HOOK_SETCURSORPOS:		return (void*) wintest_hook_setcursorpos;
+	case WINTEST_HOOK_SHOWCURSOR:		return (void*) wintest_hook_showcursor;
 	default:				return NULL;
 	}
 }

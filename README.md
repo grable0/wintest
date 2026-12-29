@@ -338,10 +338,11 @@ reach them:
 
 So `launch` **injects a hook** into the app once its window is up:
 `hook/wintest_hook.dll` walks every loaded module's import table and patches the
-slots of nine user32 APIs — `GetAsyncKeyState`, `GetKeyState`,
+slots of twelve user32 APIs — `GetAsyncKeyState`, `GetKeyState`,
 `GetRawInputData`, `RegisterRawInputDevices`, `GetRawInputBuffer`,
 `GetQueueStatus`, `MsgWaitForMultipleObjects`, `MsgWaitForMultipleObjectsEx`,
-`GetForegroundWindow` — to wintest's stubs. The stubs
+`GetForegroundWindow`, `ClipCursor`, `SetCursorPos`,
+`ShowCursor` — to wintest's stubs. The stubs
 answer from a shared state block (`Local\wintest_hook_<pid>`, mapped into the
 app) and fall through to the real API when there is nothing synthetic pending, so
 an idle hook is invisible. Input tools feed that block:
@@ -371,6 +372,19 @@ it, and each was found by measuring an app that would not move:
   thread's own active window when the desktop has none, which is what such an app
   would see on a visible desktop; when there is a real foreground window the call
   passes straight through.
+- **`ClipCursor`, `SetCursorPos`, `ShowCursor`** — the three calls that are *not*
+  passed on but **swallowed**, because focus is what an app acts on and an app
+  that believes it has focus in relative mouse mode takes control of the cursor.
+  The clip rectangle `ClipCursor` sets is **session** state, not desktop state:
+  measured 2026-12-29, a process on the user's own desktop — calling nothing
+  itself — read a 1x1 rectangle at the cursor's position while an SDL app on the
+  agent desktop was in relative mode. The user's real mouse was theirs no longer.
+  `SetCursorPos` is the warp half of the same trick and `ShowCursor` hides it.
+  None of the three is worth anything to an app here (the agent desktop shows no
+  cursor and `GetCursorPos` reads 0,0 from inside it — the probe logs both), so
+  they are counted, shown in `describe_window`, and stopped. **Hooking an app is
+  therefore also what keeps a hooked app from capturing the user's cursor**; an
+  app launched with `hook: 0` is not protected.
 
 The injection is **on by default** and never fails a launch: an app that cannot
 be hooked (32-bit, access denied, a DLL that will not load) keeps running and is
@@ -385,7 +399,7 @@ with:
 
 ```
 input: apis=SDL_GetKeyboardState GetAsyncKeyState GetKeyState GetRawInputData RegisterRawInputDevices SetWindowsHookExW SDL2.dll
-input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 rawbuf=0 qstatus=0 msgwait=0 msgwaitex=0 foreground=57
+input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 rawbuf=0 qstatus=0 msgwait=0 msgwaitex=0 foreground=57 clip=50 curpos=0 show=0
 ```
 
 `apis=` is read out of the app's own images (it says something even for an app
@@ -393,7 +407,8 @@ wintest could not hook, and names the DLLs that say how it takes input: `SDL2`,
 `xinput`, `dinput8`); `hook=` is the hook's own state — whether the patches are
 in, what the app registered for through them (`registered=mk`), and how many
 times each stub has been called (`async`, `keystate`, `raw`, `reg`, `rawbuf`,
-`qstatus`, `msgwait`, `msgwaitex`, `foreground`). The counts are the point: patches
+`qstatus`, `msgwait`, `msgwaitex`, `foreground`, `clip`, `curpos`, `show`). The
+counts are the point: patches
 in, the app plainly polls, nothing fired means an API the app resolved once through
 `GetProcAddress`, which no import-table patch can reach, and the line says so.
 
@@ -574,7 +589,8 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   leg requires both halves and both controls: a held `w` moves the marker and
   the probe logs the walks; two mouse moves turn the crosshair and the probe
   logs the raw reports it read; the probe logs the foreground window it now sees
-  (on this desktop there is none until the hook answers the call); `mode: 1`
+  (on this desktop there is none until the hook answers the call) and the cursor
+  state it sees from inside the app — position and any clip in force; `mode: 1`
   changes nothing; and the same app
   relaunched with `hook: 0` runs, is listed, captured, driven and closed while
   `describe_window` says `hook=none` and still names its APIs. A pixel change
@@ -645,10 +661,22 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   app is refused by name), an API the app resolved once through `GetProcAddress`
   is out of reach of an import-table patch (`describe_window`'s counts say so),
   a slot whose page protection cannot be changed is skipped, XInput/DirectInput/
-  COM controllers are not hooked (only the nine user32 APIs above), and nothing
+  COM controllers are not hooked (only the twelve user32 APIs above), and nothing
   wintest did not launch is hooked. An app that registers for raw input *before*
   the hook lands never says so through it, so the pump posts to the window wintest
   is driving instead.
+- The cursor calls are swallowed, so an app that warps or clips the cursor sees a
+  success and no movement — which costs nothing here (the agent desktop has no
+  cursor and `GetCursorPos` reads 0,0 inside it) but is a difference from a visible
+  desktop, and an app that resolved `ClipCursor` once through `GetProcAddress` is
+  past an import-table patch like every other hooked API. An app launched with
+  `hook: 0` is **not** protected: a relative-mouse app there can still clip the
+  cursor the user is moving, which is what the swallow exists to prevent.
+- Nothing in wintest touches the cursor itself — no `SetCursorPos`, `ClipCursor`,
+  `ShowCursor`, `SendInput` or `mouse_event` anywhere in it, input being posted
+  messages and hook-fed state only — so there is no cursor state of wintest's to
+  release when an app exits. What an app asked the cursor for is stopped at the
+  call, in the app's own process, and dies with it.
 - The `GetForegroundWindow` patch only answers when the desktop has no foreground
   window at all, so an app still sees the real one everywhere else — but an app
   that gates input on it gets a window of its own process rather than NULL, which

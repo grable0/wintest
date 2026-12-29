@@ -409,6 +409,37 @@ count_hits (const char* path, const char* needle)
 	return hits;
 }
 
+//NOTE: the first line containing a needle, as a heap copy the caller frees, or NULL.
+//NOTE For reporting what the app said rather than counting it: a line with numbers in
+//NOTE it is worth showing, and the numbers mean different things on different machines
+//NOTE (the session's own clip rectangle, for one).
+static char*
+find_line (const char* path, const char* needle)
+{
+	FILE* f = fopen (path, "rb");
+	if (!f) return NULL;
+	char line[512];
+	char* hit = NULL;
+	size_t nn = strlen (needle);
+	while (!hit && fgets (line, (int) sizeof line, f)) {
+		size_t nl = strlen (line);
+		for (size_t i = 0; i + nn <= nl; i++) {
+			if (memcmp (line + i, needle, nn)) continue;
+			size_t len = nl - i;
+			while (len && (line[i + len - 1] == '\n' || line[i + len - 1] == '\r'))
+				len--;
+			hit = malloc (len + 1);
+			if (hit) {
+				memcpy (hit, line + i, len);
+				hit[len] = '\0';
+			}
+			break;
+		}
+	}
+	fclose (f);
+	return hit;
+}
+
 //NOTE: drive the window through every input primitive, then prove it had a
 //NOTE visible effect: the pixels before and after must differ. Byte equality
 //NOTE is the test, not a hard-coded colour — this box's graphics stack is
@@ -613,6 +644,15 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 			die ("hook leg: the probe never saw the foreground window it owns — "
 			     "the GetForegroundWindow patch is not in");
 		note ("hook leg: the probe saw a foreground window it owns");
+		//NOTE: the cursor half, as information rather than a verdict: the app is fed
+		//NOTE deltas through the raw path and never needs the cursor, and the clip
+		//NOTE rectangle ClipCursor sets is session state, so an app here could otherwise
+		//NOTE hold the cursor the user is moving. What the app *asked* for is in
+		//NOTE describe_window's clip=/curpos=/show= counts; this is what the session
+		//NOTE looks like from inside the app, which is not the same question — the
+		//NOTE session can have a clip of its own.
+		const char* cur = find_line (applog, "poll: cursor ");
+		if (cur) note ("hook leg: %s", cur);
 	}
 	free (base);
 	free (moved);

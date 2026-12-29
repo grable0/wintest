@@ -619,7 +619,7 @@ wintest_hook_report (DWORD pid, char* out, size_t cap, size_t* n)
 	//NOTE of them for the same reason (no link between the two binaries).
 	static const char* const shortnames[WINTEST_HOOK_NCOUNTS] = {
 		"async", "keystate", "raw", "reg", "rawbuf", "qstatus", "msgwait", "msgwaitex",
-		"foreground",
+		"foreground", "clip", "curpos", "show",
 	};
 	k = wintest_append (out, cap, k,
 			    "input: hook=alive modules=%u registered=%s counts",

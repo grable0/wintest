@@ -579,14 +579,17 @@ extern const char* wintest_hit_name (int code);
 //	wintest injects hook/wintest_hook.dll into the apps it launches; the DLL
 //	patches the user32 input imports it knows (GetAsyncKeyState, GetKeyState,
 //	GetRawInputData, RegisterRawInputDevices, GetRawInputBuffer, GetQueueStatus,
-//	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow) in every loaded module
-//	and reads this process's synthetic state from a shared block named after the
-//	app's pid.
+//	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow) and the three cursor
+//	calls (ClipCursor, SetCursorPos, ShowCursor) in every loaded module, and reads
+//	this process's synthetic state from a shared block named after the app's pid.
 //	That reaches the paths a posted message cannot: apps that poll key state, apps
 //	that read raw mouse deltas (an FPS in relative mouse mode), apps whose raw
 //	input thread waits on a queue flag nothing posts, and apps that gate raw input
 //	on being the desktop's foreground window — which on a private desktop it never
 //	is.
+//	The three cursor calls are the exception to falling through: they are counted and
+//	stopped, because the clip rectangle ClipCursor sets is session state and an app
+//	here would otherwise hold the cursor the user is moving.
 //
 
 // How long the injected LoadLibraryW may take before wintest stops waiting for

@@ -26,6 +26,19 @@
 // GetForegroundWindow is patched to answer with the calling thread's own active
 // window when the desktop has none.
 //
+// That third patch has a consequence that has to be handled, because focus is
+// what an app acts on. An app that believes it has focus in relative mouse mode
+// takes control of the cursor: SDL clips it (ClipCursor) and warps it
+// (SetCursorPos), and the clip rectangle is *session* state, not desktop state —
+// measured 2026-12-29: a process on the user's own desktop, which never calls
+// ClipCursor itself, read a 1x1 rectangle at the cursor's position while an app
+// on the agent desktop was in relative mode. The user's real mouse was theirs no
+// longer. So the three cursor calls an app has no use for here are answered
+// without reaching the session: ClipCursor, SetCursorPos and ShowCursor are
+// counted and swallowed, never passed on. The agent desktop shows no cursor, the
+// app is fed deltas through the raw path, and nothing it asks for the cursor can
+// reach the machine the user is sitting at.
+//
 // So wintest injects this DLL into the apps it launches, patches the user32
 // imports above in every loaded module, and feeds synthetic state through one
 // shared-memory block. The stubs fall through to the real API whenever there is
@@ -53,11 +66,12 @@
 // Bumped on any change a reader must know about; the DLL refuses a block whose
 // abi it does not speak rather than misreading it.
 //
-//NOTE: 2 grew the counter set (the queue-status and wait APIs, and
-//NOTE GetForegroundWindow) and added the wake budget; 1 was the first layout,
-//NOTE with the four input APIs.
+//NOTE: 3 added the cursor calls (ClipCursor, SetCursorPos, ShowCursor), which are
+//NOTE swallowed rather than passed on; 2 grew the counter set (the queue-status and
+//NOTE wait APIs, and GetForegroundWindow) and added the wake budget; 1 was the first
+//NOTE layout, with the four input APIs.
 #ifndef WINTEST_HOOK_ABI
-	#define WINTEST_HOOK_ABI	2
+	#define WINTEST_HOOK_ABI	3
 #endif
 
 // Which of the hooked APIs a counter belongs to.
@@ -71,6 +85,9 @@ enum {
 	WINTEST_HOOK_MSGWAIT,		// MsgWaitForMultipleObjects
 	WINTEST_HOOK_MSGWAITEMS,	// MsgWaitForMultipleObjectsEx
 	WINTEST_HOOK_FOREGROUND,	// GetForegroundWindow
+	WINTEST_HOOK_CLIPCURSOR,	// ClipCursor
+	WINTEST_HOOK_SETCURSORPOS,	// SetCursorPos
+	WINTEST_HOOK_SHOWCURSOR,	// ShowCursor
 	WINTEST_HOOK_NCOUNTS
 };
 
