@@ -879,6 +879,7 @@ struct wintest_input_job {
 	char button[32];	// inline: a job abandoned at the deadline keeps reading it
 	int clicks;
 	int duration_ms;
+	int hold_ms;
 	int delta;
 	char* text;			// heap (dup_str) for TYPE; freed unless abandoned
 	struct wintest_strs keys;	// heap, malloc'd per key
@@ -911,7 +912,7 @@ wintest_input_run (void* a)
 		case SCROLL: return wintest_input_scroll (j->hwnd, j->delta);
 		case TYPE:   return wintest_input_type_text (j->hwnd, j->text);
 		case KEYS:   return wintest_input_press_keys (j->hwnd, (const char* const*) j->keys.v,
-							      j->keys.n);
+							      j->keys.n, j->hold_ms);
 	}
 	return -1;
 }
@@ -1018,7 +1019,7 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
 				       MOVE };
 	run_input (&j, ucbr, "mouse_move");
 }
@@ -1036,7 +1037,7 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int clicks = get_i32 (tool, ucbr, "clicks", 1);
 	if (clicks == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, NULL, { NULL, 0, 0 },
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, 0, NULL, { NULL, 0, 0 },
 				       NULL, CLICK };
 	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_click");
@@ -1057,7 +1058,7 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int duration_ms = get_i32 (tool, ucbr, "duration_ms", 300);
 	if (duration_ms == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, NULL,
+	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, 0, NULL,
 				       { NULL, 0, 0 }, NULL, DRAG };
 	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_drag");
@@ -1084,7 +1085,7 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (clipped)
 		textf (ucbr, "mouse_scroll: delta was clamped to %d notches — one wheel "
 		      "message carries no more", WINTEST_WHEEL_MAX);
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, delta, NULL, { NULL, 0, 0 },
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, delta, NULL, { NULL, 0, 0 },
 				       NULL, SCROLL };
 	run_input (&j, ucbr, "mouse_scroll");
 }
@@ -1101,7 +1102,7 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	//NOTE a call abandoned at the deadline keeps typing from its own copy
 	//NOTE (see dup_str), and two static buffers would mix two calls' text.
 	if (!get_str (tool, ucbr, "text", buf, sizeof buf, true)) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
 				       TYPE };
 	j.text = dup_str (buf);
 	if (!j.text) {
@@ -1119,13 +1120,15 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, NULL, { NULL, 0, 0 }, NULL,
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
 				       KEYS };
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
 	if (!j.keys.n) {
 		errf (ucbr, "'keys' is empty");
 		return;
 	}
+	j.hold_ms = get_i32 (tool, ucbr, "hold_ms", 0);
+	if (j.hold_ms < 0) return;
 	int rc = run_input (&j, ucbr, "press_keys");
 	//NOTE: abandoned: the wedged job is still walking j.keys.
 	if (rc != -1) {
@@ -2025,6 +2028,13 @@ static const struct wintest_tprop type_props[] = {
 static const struct wintest_tprop keys_props[] = {
 	HWND_PROP,
 	P_J ("keys", "Key names in press order, e.g. [\"ctrl\",\"shift\",\"s\"]."),
+	P_IO ("hold_ms", "How long the keys stay down before the releases, in ms (0 or "
+			"omitted = 20). Pass a larger value to drive an app that reads "
+			"held-key state (SDL_GetKeyboardState, GetAsyncKeyState, "
+			"DirectInput) — a game polling at 60 Hz needs the key down for "
+			"at least one of its frames, and a 20ms tap is invisible to it. "
+			"Use 150-400 for walking, or send_message WM_KEYDOWN on its own "
+			"to hold a key until you post WM_KEYUP."),
 };
 
 static const struct wintest_tprop rect_props[] = {
@@ -2154,11 +2164,15 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  mouse_scroll_call, scroll_props),
 	T ("type_text", "Type a UTF-8 string into the window as keystrokes.", type_text_call, type_props),
 	T ("press_keys",
-	  "Press a key chord in order and release in reverse. Keys go to the focused "
-	  "control, or to the control last clicked on this window when the app "
+	  "Press a key chord in order, hold it, and release in reverse. Keys go to the "
+	  "focused control, or to the control last clicked on this window when the app "
 	  "reports no focus. Key names: ctrl, alt, shift, "
 	  "win, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, "
-	  "up, down, left, right, f1..f24, or single letters/digits.",
+	  "up, down, left, right, f1..f24, or single letters/digits. hold_ms says how long "
+	  "the keys stay down (default 20): an app that reads held-key state rather than "
+	  "events — SDL_GetKeyboardState, GetAsyncKeyState, DirectInput, most games — sees "
+	  "nothing of a 20ms tap, so pass 150-400 to walk, or post WM_KEYDOWN with "
+	  "send_message and WM_KEYUP when you let go.",
 	  press_keys_call, keys_props),
 	T ("set_window_rect",
 	  "Move and/or resize the window. Give the x/y pair for a new top-left corner "

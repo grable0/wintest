@@ -775,39 +775,62 @@ wintest_input_type_text (HWND hwnd, const char* text)
 }
 
 
-struct wintest_keys_args { WORD vk[WINTEST_MAX_CHORD_KEYS]; bool unicode[WINTEST_MAX_CHORD_KEYS]; size_t n; };
+struct wintest_keys_args {
+	WORD vk[WINTEST_MAX_CHORD_KEYS];
+	size_t n;
+};
 
 static int
-wintest_keys_act (HWND target, const struct wintest_keys_args* a)
+wintest_keys_act (HWND target, const struct wintest_keys_args* a, int hold_ms)
 {
 	int rc = 0;
-	for (size_t i = 0; i < a->n && !rc; i++) {		// press in order
-		if (a->unicode[i])
-			rc = wintest_post_char (target, (wchar_t) a->vk[i]);
-		else
-			rc = wintest_post_key (target, a->vk[i], true);
-	}
-	Sleep (WINTEST_CHORD_GAP_MS);
-	for (ssize_t i = (ssize_t) a->n - 1; i >= 0 && !rc; i--) {	// release in reverse
-		if (!a->unicode[i])
-			rc = wintest_post_key (target, a->vk[i], false);
-	}
+	//NOTE: every key goes as a key — WM_KEYDOWN, the hold, WM_KEYUP. The
+	//NOTE character is what the target's own TranslateMessage makes of the
+	//NOTE WM_KEYDOWN, so posting a WM_CHAR beside it would type every letter
+	//NOTE twice; and an app that reads the keyboard *state* rather than the
+	//NOTE events (SDL_GetKeyboardState, GetAsyncKeyState, DirectInput — most
+	//NOTE games) saw no key at all in a WM_CHAR-only press, because a character
+	//NOTE carries no key state: measured with a raycast game that walked on a
+	//NOTE held WM_KEYDOWN and not once on the old WM_CHAR tap.
+	for (size_t i = 0; i < a->n && !rc; i++)		// press in order
+		rc = wintest_post_key (target, a->vk[i], true);
+	Sleep (hold_ms > 0 ? hold_ms : WINTEST_KEY_HOLD_MS);
+	for (ssize_t i = (ssize_t) a->n - 1; i >= 0 && !rc; i--)	// release in reverse
+		rc = wintest_post_key (target, a->vk[i], false);
 	return rc;
 }
 
 int
-wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys)
+wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys, int hold_ms)
 {
 	if (!keys || !nkeys) return -1;
 	if (nkeys > WINTEST_MAX_CHORD_KEYS) nkeys = WINTEST_MAX_CHORD_KEYS;
-	struct wintest_keys_args a = { { 0 }, { false }, 0 };
+	if (hold_ms > WINTEST_HOLD_MAX_MS) hold_ms = WINTEST_HOLD_MAX_MS;
+	struct wintest_keys_args a = { { 0 }, 0 };
+	HWND target = wintest_key_target (hwnd);
 	for (size_t i = 0; i < nkeys; i++) {
 		bool unicode = false;
 		WORD vk = wintest_key_lookup (keys[i], &unicode);
 		if (!vk) return -1;
-		a.vk[a.n] = vk;
-		a.unicode[a.n] = unicode;
-		a.n++;
+		//NOTE: a letter's VK code is its *uppercase*: 0x77 is a character,
+		//NOTE not a virtual key, and MapVirtualKey on it returns a scan code
+		//NOTE for no key at all — measured 2026-12-29: press_keys ["w"]
+		//NOTE posted scan 0x42 and SDL lit up a different key, so the game
+		//NOTE never saw W. The old WM_CHAR path got away with the lowercase
+		//NOTE value because WM_CHAR's wParam *is* the character.
+		if (unicode && vk >= 'a' && vk <= 'z') vk = (WORD) toupper ((int) vk);
+		//NOTE: a capital letter is the letter under SHIFT: posting VK 'A'
+		//NOTE alone makes the target translate "a", which is the one thing
+		//NOTE the agent could not say with this tool.
+		if (unicode && vk >= 'A' && vk <= 'Z' && a.n + 3 <= WINTEST_MAX_CHORD_KEYS) {
+			a.vk[a.n++] = VK_SHIFT;
+			a.vk[a.n++] = vk;
+			a.vk[a.n++] = VK_SHIFT;
+			continue;
+		}
+		if (a.n >= WINTEST_MAX_CHORD_KEYS) break;
+		a.vk[a.n++] = vk;
 	}
-	return wintest_keys_act (wintest_key_target (hwnd), &a);
+	if (!a.n) return -1;
+	return wintest_keys_act (target, &a, hold_ms);
 }

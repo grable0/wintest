@@ -118,6 +118,14 @@ $(ANIM_BIN): $(ANIM_SRC)
 
 pad: $(PAD_BIN)
 
+#NOTE: the input leg of the graphics tests: the SDL probe is launched with
+#NOTE --log=, driven through every input primitive, and the run fails if the
+#NOTE pixels do not change or a sent message is missing from the probe's log.
+smoke-input: $(SMOKE_BIN) $(BIN) smoke/gfx/sdlinput.exe
+	./$(SMOKE_BIN) -e ./$(BIN) -d smokein$$RANDOM \
+	    -a ./smoke/gfx/sdlinput.exe -i \
+	    --app-log=$(CURDIR)/smoke/gfx/sdlinput.log
+
 $(PAD_BIN): $(PAD_SRC)
 	@mkdir -p smoke
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(PNGROOT)/include -o $@ $< \
@@ -144,7 +152,7 @@ $(VPAD_BIN): $(VPAD_SRC)
 VKS := $(subst \,/,$(VULKAN_SDK))
 FFMPEG := $(PNGROOT)/bin/ffmpeg.exe
 GFX_SRC := smoke/gfx/d2d.c smoke/gfx/d3d11.c smoke/gfx/gl.c \
-	smoke/gfx/vk.c smoke/gfx/vid.c
+	smoke/gfx/vk.c smoke/gfx/vid.c smoke/gfx/sdlinput.c
 ifeq ($(OS),Windows_NT)
 GFX_BINS := $(GFX_SRC:.c=.exe)
 else
@@ -180,6 +188,15 @@ smoke/gfx/vid.exe: smoke/gfx/vid.c
 	@mkdir -p smoke/gfx
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< \
 	    -lmfplat -lmfreadwrite -lmfuuid -luuid -lole32 -lgdi32 -luser32
+
+#NOTE: the SDL input probe: an SDL2 window whose drawing is driven by keyboard
+#NOTE and mouse input, logging every message it receives. It is the input half
+#NOTE of the graphics tests — the other probes render and ignore input.
+smoke/gfx/sdlinput.exe: smoke/gfx/sdlinput.c
+	@mkdir -p smoke/gfx
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(PNGROOT)/include -o $@ $< \
+	    -L$(PNGROOT)/lib -lSDL2 -lm
+	cp $(PNGROOT)/bin/SDL2.dll smoke/gfx/
 
 #NOTE: the test clip for the video probe: 10 s of ffmpeg's testsrc2 pattern
 #NOTE: at the probe's native size, H.264 so the reader exercises a real
@@ -257,13 +274,14 @@ release:
 clean:
 	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) \
-	    smoke/gfx/clip.mp4 smoke/*.dll smoke/gfx/*.dll
+	    smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
 	@echo "wintest targets:"
 	@echo "  all      build $(BIN) (dev, -O2 -g)"
 	@echo "  test     build and run every tst/test*.c unit test"
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
+	@echo "  smoke-input  the same, plus the input leg against the SDL probe (smoke/gfx/sdlinput.exe)"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
 	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
 	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
@@ -282,4 +300,4 @@ help:
 #NOTE list is not known until the first build has run.
 -include $(DEP) $(wildcard obj/tst/*.d)
 
-.PHONY: all test smoke anim pad gfx vpad msglog hangwin huewin release clean help
+.PHONY: all test smoke smoke-input anim pad gfx vpad msglog hangwin huewin release clean help

@@ -11,3 +11,6 @@ smoke/gfx/*.dll
 
 #NOTE: the generated test clip for the video probe (smoke/gfx/vid.c)
 smoke/gfx/clip.mp4
+
+#NOTE: the input probe's message log (smoke/gfx/sdlinput.c --log=), written by make smoke-input
+smoke/gfx/sdlinput.log

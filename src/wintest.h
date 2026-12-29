@@ -144,9 +144,6 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 #ifndef WINTEST_CHAR_GAP_MS
 	#define WINTEST_CHAR_GAP_MS		5
 #endif
-#ifndef WINTEST_CHORD_GAP_MS
-	#define WINTEST_CHORD_GAP_MS		20
-#endif
 
 // The text buffers: the two job ones are what a walk of a deep or wide tree
 // writes into, the value buffer holds one uia_action argument and the act buffer
@@ -195,6 +192,19 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 #endif
 #ifndef WINTEST_MAX_CHORD_KEYS
 	#define WINTEST_MAX_CHORD_KEYS		32
+#endif
+
+// How long a chord's keys stay down before they are released, and the most a
+// caller may ask for. The default is one comfortable frame: an app that reads a
+// key's *state* (SDL_GetKeyboardState, GetAsyncKeyState, DirectInput) rather
+// than its events sees nothing of a key that is up again before its next poll.
+// A game polling at 60 Hz needs the key down for at least one of its frames, so
+// callers driving a game pass hold_ms themselves.
+#ifndef WINTEST_KEY_HOLD_MS
+	#define WINTEST_KEY_HOLD_MS		20
+#endif
+#ifndef WINTEST_HOLD_MAX_MS
+	#define WINTEST_HOLD_MAX_MS		10000
 #endif
 
 // The smallest scale a recording halves to: below this a frame is not worth its
@@ -516,11 +526,15 @@ extern int wintest_input_scroll (HWND hwnd, int delta);	// positive = up, in whe
 // refused whole (wintest_input_type_text returns -2) rather than typed half.
 #define WINTEST_TYPE_CHARS	4096
 extern int wintest_input_type_text (HWND hwnd, const char* text);	// UTF-8
-// Chord: press all keys in order, release in reverse. Key names: modifier and
-// special names (ctrl, alt, shift, win, enter, esc, tab, space, backspace,
-// delete, insert, home, end, pgup, pgdn, arrows, f1..f24) or single letters
-// and digits — in their own case, so "A" types a capital.
-extern int wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys);
+// Chord: press all keys in order, hold them hold_ms, release in reverse. Key
+// names: modifier and special names (ctrl, alt, shift, win, enter, esc, tab,
+// space, backspace, delete, insert, home, end, pgup, pgdn, arrows, f1..f24) or
+// single letters and digits — in their own case, so "A" types a capital.
+// hold_ms 0 means the default (WINTEST_KEY_HOLD_MS). An app that reads a key's
+// state rather than its events needs a hold long enough to span one of its
+// frames; see WINTEST_KEY_HOLD_MS.
+extern int wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys,
+				     int hold_ms);
 
 // Forget the point the wheel is aimed at (the last point the agent touched in a
 // window): the session's apps are gone, and a recycled top-level handle is not

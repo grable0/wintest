@@ -114,11 +114,30 @@ keyboard and screen are never touched.
   every character arrives twice, because `TranslateMessage` makes a `WM_CHAR`
   of the `WM_KEYDOWN` on top of ours (measured: `type_text` "ab" put "aabb" in
   the edit). So the character stands for the key, with the scan code a real
-  translated `WM_CHAR` would carry; the keys that have no character — arrows,
-  function keys, Home/End — go as `WM_KEYDOWN`/`WM_KEYUP` pairs. What that
-  costs is the key state: an app tracking `GetAsyncKeyState` sees no key down
-  while text is typed, which is the price of text that survives the target's
-  keyboard layout.
+  translated `WM_CHAR` would carry. What that costs is the key state: an app
+  tracking `GetAsyncKeyState` sees no key down while text is typed, which is
+  the price of text that survives the target's keyboard layout.
+- **`press_keys` is the key-level tool, and it is what a game needs.** Every
+  key goes as `WM_KEYDOWN`, a hold, `WM_KEYUP` — never as a bare `WM_CHAR`.
+  That split matters: an app that reads the keyboard *state* rather than the
+  events (`SDL_GetKeyboardState`, `GetAsyncKeyState`, DirectInput — most
+  games) sees nothing of a `WM_CHAR`, because a character carries no key
+  state. Measured 2026-12-29 with a raycast game (`C:\Projects\ai\ray3d`):
+  `press_keys ["w"]` moved the player not at all, while the same `WM_KEYDOWN`
+  posted on its own and left down walked it down the corridor. `press_keys`
+  used to post letters as `WM_CHAR` (the `type_text` rule), so a WASD game was
+  undrivable; it now posts the key, and a capital letter as the letter under
+  `SHIFT` so the target translates a capital. `hold_ms` says how long the keys
+  stay down (default 20 ms, at most 10 s): a game polling at 60 Hz needs the
+  key down for at least one of its frames, so walking wants 150–400 ms. To
+  hold a key until you let go, post `WM_KEYDOWN` with `send_message` and
+  `WM_KEYUP` when you do.
+- **Mouse look in relative mode is out of reach.** An FPS locks the cursor
+  (`SDL_SetRelativeMouseMode`) and turns the view by the *delta* of each
+  motion. wintest posts absolute client coordinates, and SDL reads the delta
+  from raw input in relative mode, so `mouse_move` does not turn the view:
+  measured 2026-12-29, `mouse_move` across the window of that same game left
+  the view where it was. The keys, clicks and wheel of such a game do work.
 - **Text extraction** reads the window title and the child-control texts
   (`EnumChildWindows` + `WM_GETTEXT`), and marks a control whose thread did not
   answer (`text=<no answer in 300 ms>`) rather than showing it as blank — an
@@ -439,6 +458,21 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   screenshot → close (verifies the
   window is gone) → shutdown (verifies exit 0). It never touches the user's
   desktop.
+- `make smoke-input` — the same driver with `--check-input` against
+  `smoke/gfx/sdlinput.exe`, the **input probe**: an SDL2 window whose drawing
+  is driven by input (a marker moved by key edges, a dot per click, a status
+  line of counts) and which logs every raw `Win32` message through a subclass
+  chained onto SDL's own window proc, plus every SDL event. The leg presses
+  keys, types, clicks three points, scrolls and drags, then fails if the
+  pixels before and after are byte-identical (input had no visible effect) or
+  if the probe's log is missing a `WM_KEYDOWN`, `WM_CHAR`, `WM_LBUTTONDOWN`
+  or `WM_MOUSEWHEEL` (the message never arrived). The two halves together tell
+  a broken input path from an app that ignores its input; the pixel test is a
+  difference rather than a colour because this box's graphics stack is
+  degraded enough that colours lie. The other graphics probes
+  (`d2d`, `d3d11`, `gl`, `vk`, `vid`) render and handle no input at all, so
+  they are not part of this leg — `smoke/msglog` covers their message
+  conformance.
 - `make msglog` — builds `smoke/msglog/msglog.exe`, the **message-conformance
   probe**. It shows one control of each kind an agent aims at (button, edit,
   slider, list, check, combo) inside a normal frame, subclasses itself and
@@ -489,7 +523,14 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
 ## Limitations
 
 - Message-based input (see above): no raw-input apps, no global hotkeys, no
-  system dialogs.
+  system dialogs. Held-key state *is* reachable — `press_keys` posts real
+  `WM_KEYDOWN`/`WM_KEYUP`, and `hold_ms` keeps a key down for as long as asked —
+  but only for the length of the press: an app that samples the keyboard once
+  per frame sees a key held for `hold_ms`, never one held until further notice,
+  unless the agent posts the `WM_KEYDOWN` with `send_message` and the matching
+  `WM_KEYUP` when it lets go. Relative mouse motion (mouse look under
+  `SDL_SetRelativeMouseMode`, DirectInput's relative axes) is not
+  synthesised: `mouse_move` posts absolute client coordinates.
 - The desktop-wide foreground window cannot be read back from the agent thread
   (`GetForegroundWindow` returns NULL there); per-thread active/focus state is
   checked with `GetGUIThreadInfo` when the tracked front changes, not every

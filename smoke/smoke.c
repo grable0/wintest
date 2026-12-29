@@ -380,6 +380,118 @@ check_png (const uint8_t* p, size_t n, int expw, int exh, const char* what)
 
 
 //
+//	input leg (--check-input)
+//
+
+//NOTE: how many lines of the app's log contain a needle. This is the "did the
+//NOTE message arrive at all" half: a screenshot that changed proves the app
+//NOTE reacted, the log proves the message was delivered even when nothing
+//NOTE visible moves (a probe that ignores input, say).
+static size_t
+count_hits (const char* path, const char* needle)
+{
+	FILE* f = fopen (path, "rb");
+	if (!f)
+		die ("--check-input: cannot open the app log %s", path);
+	size_t hits = 0;
+	char line[512];
+	while (fgets (line, (int) sizeof line, f)) {
+		size_t nl = strlen (line);
+		size_t nn = strlen (needle);
+		for (size_t i = 0; i + nn <= nl; i++) {
+			if (!memcmp (line + i, needle, nn)) {
+				hits++;
+				break;
+			}
+		}
+	}
+	fclose (f);
+	return hits;
+}
+
+//NOTE: drive the window through every input primitive, then prove it had a
+//NOTE visible effect: the pixels before and after must differ. Byte equality
+//NOTE is the test, not a hard-coded colour — this box's graphics stack is
+//NOTE degraded enough that colours lie.
+static void
+check_input_leg (struct sess* s, long long hwnd, int rw, int rh,
+		 const uint8_t* shot1, size_t shot1len, const char* applog)
+{
+	note ("input leg: press_keys");
+	char* a = xfmt ("{\"hwnd\":%lld,\"keys\":[\"right\",\"right\",\"down\"]}", hwnd);
+	char* resp = call_tool (s, "press_keys", a);
+	free (a);
+	note ("input leg: press_keys OK");
+	free (resp);
+
+	note ("input leg: type_text");
+	resp = call_tool (s, "type_text", xfmt ("{\"hwnd\":%lld,\"text\":\"ab\"}", hwnd));
+	note ("input leg: type_text OK");
+	free (resp);
+
+	//NOTE: three clicks at distinct points: a drag would add a motion event
+	//NOTE but the dots are what the pixel test sees.
+	for (int i = 0; i < 3; i++) {
+		int x = rw / 2 - 40 + i * 40;
+		int y = rh / 2 + i * 20;
+		char* c = xfmt ("{\"hwnd\":%lld,\"x\":%d,\"y\":%d}", hwnd, x, y);
+		resp = call_tool (s, "mouse_click", c);
+		free (c);
+		free (resp);
+	}
+	note ("input leg: mouse_click OK (3 clicks)");
+
+	resp = call_tool (s, "mouse_scroll", xfmt ("{\"hwnd\":%lld,\"delta\":3}", hwnd));
+	note ("input leg: mouse_scroll OK");
+	free (resp);
+
+	resp = call_tool (s, "mouse_drag",
+			  xfmt ("{\"hwnd\":%lld,\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d,\"duration_ms\":200}",
+				hwnd, rw / 2, rh / 2 + 60, rw / 2 + 60, rh / 2 + 60));
+	note ("input leg: mouse_drag OK");
+	free (resp);
+
+	//NOTE: give the app a frame or two to draw what it drew.
+	Sleep (300);
+	resp = call_tool (s, "screenshot", xfmt ("{\"hwnd\":%lld}", hwnd));
+	size_t n2 = 0;
+	uint8_t* after = extract_png (resp, &n2);
+	if (!after)
+		die ("input leg: post-input screenshot returned no image");
+	note ("input leg: post-input screenshot OK (%llu bytes)",
+	     (unsigned long long) n2);
+	free (resp);
+
+	if (!shot1 || shot1len != n2 || memcmp (shot1, after, n2))
+		note ("input leg: pixels changed after the input");
+	else
+		die ("input leg: the pixels did not change after the input — "
+		     "the app never saw it (or ignores it)");
+	free (after);
+
+	//NOTE: the other half. A pixel change proves the app reacted; the log proves
+	//NOTE the messages were delivered to it, which is what tells a broken input
+	//NOTE path from an app that simply ignores input. The app's own window proc
+	//NOTE log (smoke/gfx/sdlinput.c --log=) names the messages.
+	if (applog) {
+		static const char* want[] = {
+			"win32: WM_KEYDOWN", "win32: WM_CHAR",
+			"win32: WM_LBUTTONDOWN", "win32: WM_MOUSEWHEEL",
+		};
+		for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+			size_t hits = count_hits (applog, want[i]);
+			if (!hits)
+				die ("input leg: the app's log has no '%s' — the input "
+				     "never reached it (or its proc does not log)",
+				     want[i]);
+			note ("input leg: log has %llu '%s'", (unsigned long long) hits,
+			     want[i]);
+		}
+	}
+}
+
+
+//
 //	drive
 //
 
@@ -398,12 +510,17 @@ usage (void) __attribute__ ((noreturn));
 static void
 usage (void)
 {
-	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR] [-d DESKTOP]\n"
+	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR] [-d DESKTOP] [-i] [--app-log=PATH]\n"
 		"  -e, --exe PATH    wintest server binary (default ./wintest.exe)\n"
 		"  -s, --scale F     session scale factor (default 0.5)\n"
 		"  -a, --app PATH    app to launch (default charmap)\n"
 		"  -o, --out DIR     also write every capture frame to DIR/frameNN.png\n"
-		"  -d, --desktop N   agent desktop name (default the server's own)\n");
+		"  -d, --desktop N   agent desktop name (default the server's own)\n"
+		"  -i, --check-input drive the window with every input primitive and fail\n"
+		"                    if the pixels do not change; needs an app that draws\n"
+		"                    its input (smoke/gfx/sdlinput.exe)\n"
+		"      --app-log P   the app's own message log, launched with --log=P;\n"
+		"                    --check-input fails if a sent message is not in it\n");
 	exit (0);
 }
 
@@ -418,6 +535,8 @@ main (int argc, char** argv)
 	//NOTE: a desktop name for the server it spawns: another live server (e.g.
 	//NOTE: the one an MCP client holds) may already own the default desktop.
 	const char* desktop = NULL;
+	bool check_input = false;
+	const char* applog = NULL;
 
 	static struct option longopts[] = {
 		{ "exe",     required_argument, NULL, 'e' },
@@ -425,17 +544,21 @@ main (int argc, char** argv)
 		{ "app",     required_argument, NULL, 'a' },
 		{ "out",     required_argument, NULL, 'o' },
 		{ "desktop", required_argument, NULL, 'd' },
+		{ "check-input", no_argument,       NULL, 'i' },
+		{ "app-log", required_argument, NULL, 1000 },
 		{ "help",    no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
 	int c;
-	while ((c = getopt_long (argc, argv, "e:s:a:o:d:h", longopts, NULL)) != -1) {
+	while ((c = getopt_long (argc, argv, "e:s:a:o:d:ih", longopts, NULL)) != -1) {
 		switch (c) {
 		case 'e': exe = optarg; break;
 		case 's': scale = optarg; break;
 		case 'a': app = optarg; break;
 		case 'o': outdir = optarg; break;
 		case 'd': desktop = optarg; break;
+		case 'i': check_input = true; break;
+		case 1000: applog = optarg; break;
 		case 'h': usage ();
 		default:
 			fprintf (stderr, "smoke: bad option\n");
@@ -513,7 +636,12 @@ main (int argc, char** argv)
 	free (resp);
 
 	// launch
-	char* args = xfmt ("{\"path\":\"%s\",\"wait_ms\":20000}", app);
+	//NOTE: --check-input wants the app's own message log: it is launched with
+	//NOTE --log= so the driver can read what arrived (see smoke/gfx/sdlinput.c).
+	char* args = applog
+		 ? xfmt ("{\"path\":\"%s\",\"args\":[\"--log=%s\"],\"wait_ms\":20000}",
+			 app, applog)
+		 : xfmt ("{\"path\":\"%s\",\"wait_ms\":20000}", app);
 	resp = call_tool (&s, "launch", args);
 	free (args);
 	if (strstr (resp, "launch failed"))
@@ -557,6 +685,10 @@ main (int argc, char** argv)
 	//NOTE: GetWindowRect, so allow a small discrepancy.
 	if (abs (fw - rw) > 16 || abs (fh - rh) > 16)
 		die ("screenshot %dx%d disagrees with listed rect %dx%d", fw, fh, rw, rh);
+	//NOTE: --check-input compares against this first capture, so it stays alive
+	//NOTE until the leg has run.
+	if (check_input)
+		check_input_leg (&s, hwnd, rw, rh, png, pnglen, applog);
 	free (png);
 	free (resp);
 
