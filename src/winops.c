@@ -366,6 +366,14 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 		n = wintest_append (out, cap, n, "capture: none\n");
 	}
 
+	//NOTE: how this app takes input, and whether wintest's hook is in it. The
+	//NOTE first line is read out of the app's own images, so it says something
+	//NOTE even for an app wintest could not hook; the second is the hook's own
+	//NOTE state, and its counts are what tells "patched but never called" — an
+	//NOTE API the app resolved once through GetProcAddress — from "not in use".
+	wintest_hook_detect (pid, out, cap, &n);
+	wintest_hook_report (pid, out, cap, &n);
+
 	if (len_out) *len_out = n;
 	return 0;
 }

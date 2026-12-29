@@ -19,6 +19,10 @@ PNGROOT ?= $(subst \,/,$(or $(USERPROFILE),$(HOME)))/usr
 #NOTE: floor and also affect the mcpc headers our TUs include; is_win/is_mingw
 #NOTE: select mcpc's platform branches (e.g. <malloc.h> instead of <alloca.h>).
 CPPFLAGS += -Isrc -I$(MCPC_ROOT) -I$(MCPC_ROOT)/src
+#NOTE: the input hook's ABI and its PE import walker live in hook/ and are shared
+#NOTE by wintest.exe and hook/wintest_hook.dll: one definition of the block, one
+#NOTE definition of the walk.
+CPPFLAGS += -Ihook
 CPPFLAGS += -DMCPC_NO_NET -DMCPC_C23PTCH_KW1 -DMCPC_C23PTCH_CKD1
 CPPFLAGS += -DMCPC_C23PTCH_UCHAR1 -DMCPC_C23GIVUP_FIXENUM -Dis_win -Dis_mingw
 CPPFLAGS += -I$(PNGROOT)/include
@@ -38,7 +42,7 @@ CFLAGS += $(CSTD) $(WARN) $(OPT)
 #NOTE: the .a archives are named explicitly: plain -lpng16 -lz would pull the
 #NOTE: libpng16-16.dll import library and leave a DLL dependency behind.
 LDLIBS := $(PNGROOT)/lib/libpng16.a $(PNGROOT)/lib/libz.a
-LDLIBS += -lgdi32 -luser32 -luiautomationcore -lole32 -loleaut32 -ldwmapi
+LDLIBS += -lgdi32 -luser32 -luiautomationcore -lole32 -loleaut32 -ldwmapi -lpsapi
 
 ifeq ($(OS),Windows_NT)
 BIN := wintest.exe
@@ -46,7 +50,23 @@ else
 BIN := wintest
 endif
 
-SRC := src/main.c src/desktop.c src/winops.c src/input.c src/scale.c \
+#NOTE: the input hook (hook/wintest_hook.h): the DLL wintest injects into the apps
+#NOTE it launches, plus the PE import walker both it and wintest use — one
+#NOTE definition of the block's ABI, one of the walk. 64-bit only: a 32-bit target
+#NOTE is skipped at launch, with a line on stderr and the app driven by messages.
+HOOK_DIR := hook
+HOOK_DLL := $(HOOK_DIR)/wintest_hook.dll
+HOOK_PE_OBJ := obj/hook/hookpe.o
+HOOK_DLL_OBJ := obj/hook/wintest_hook.o
+
+#NOTE: the probe the hook leg drives: a window that polls GetAsyncKeyState and
+#NOTE reads raw mouse deltas, and handles no posted key or mouse message at all —
+#NOTE a negative control built in, so a change in its pixels can only have come
+#NOTE through the hook.
+HOOK_PROBE_SRC := smoke/poll/poll.c
+HOOK_PROBE := smoke/poll/poll.exe
+
+SRC := src/main.c src/desktop.c src/winops.c src/input.c src/hook.c src/scale.c \
 	src/capture.c src/text.c src/rec.c src/tools.c
 
 #NOTE: the mcpc translation units we link statically — the full set minus the
@@ -56,6 +76,10 @@ MCPC_MODS := alloc log errcode anydata tool rsc prmpt server retbuf frame \
 
 OBJ := $(patsubst src/%.c,obj/src/%.o,$(SRC))
 OBJ += $(patsubst %,obj/mcpc/%.o,$(MCPC_MODS))
+#NOTE: the PE walker is shared: src/hook.c's detector and the DLL's installer both
+#NOTE walk import tables, through one definition. The DLL's own TU is NOT in OBJ —
+#NOTE it carries a DllMain and belongs to the DLL alone.
+OBJ += obj/hook/hookpe.o
 DEP := $(OBJ:.o=.d)
 
 #NOTE: tests auto-discover; each test binary links every object except
@@ -91,10 +115,19 @@ else
 PAD_BIN := smoke/pad
 endif
 
-all: $(BIN)
+all: $(BIN) $(HOOK_DLL)
 
 $(BIN): $(OBJ)
 	$(CC) $(CFLAGS) $(OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
+
+obj/hook/%.o: $(HOOK_DIR)/%.c
+	@mkdir -p obj/hook
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(HOOK_DLL): $(HOOK_DLL_OBJ) $(HOOK_PE_OBJ)
+	$(CC) $(CFLAGS) $(HOOK_DLL_OBJ) $(HOOK_PE_OBJ) -o $@ -shared -luser32 -lkernel32 -lpsapi
+
+hook: $(HOOK_DLL)
 
 test: $(patsubst %,%-test,$(TESTS))
 
@@ -125,6 +158,24 @@ smoke-input: $(SMOKE_BIN) $(BIN) smoke/gfx/sdlinput.exe
 	./$(SMOKE_BIN) -e ./$(BIN) -d smokein$$RANDOM \
 	    -a ./smoke/gfx/sdlinput.exe -i \
 	    --app-log=$(CURDIR)/smoke/gfx/sdlinput.log
+
+#NOTE: the hook leg of the input tests: the poll probe reads raw mouse deltas and
+#NOTE polled key state, handles no posted message at all, and so can only move its
+#NOTE pixels if the input arrived through the hook. It is also the negative
+#NOTE control for mode 1 and for a launch with hook: 0.
+$(HOOK_PROBE): $(HOOK_PROBE_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32 -luser32
+
+poll: $(HOOK_PROBE)
+
+#NOTE: the input hook leg: wintest injects into the probe it launches, drives it
+#NOTE with keys and mouse moves, and checks both directions — that hooked input
+#NOTE moves the probe's pixels, and that mode 1 / hook: 0 leave it alone.
+smoke-hook: $(SMOKE_BIN) $(BIN) $(HOOK_DLL) $(HOOK_PROBE)
+	./$(SMOKE_BIN) -e ./$(BIN) -d smokehk$$RANDOM \
+	    -a ./$(HOOK_PROBE) --check-hook \
+	    --app-log=$(CURDIR)/$(HOOK_PROBE:.exe=.log)
 
 $(PAD_BIN): $(PAD_SRC)
 	@mkdir -p smoke
@@ -272,16 +323,19 @@ release:
 #NOTE their exes (those two are the only things that keep a probe runnable from
 #NOTE another directory, and they are regenerable).
 clean:
-	rm -rf obj $(BIN) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
+	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) \
-	    smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
+	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
 	@echo "wintest targets:"
-	@echo "  all      build $(BIN) (dev, -O2 -g)"
+	@echo "  all      build $(BIN) and $(HOOK_DLL) (dev, -O2 -g)"
 	@echo "  test     build and run every tst/test*.c unit test"
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  smoke-input  the same, plus the input leg against the SDL probe (smoke/gfx/sdlinput.exe)"
+	@echo "  smoke-hook   the same, plus the hook leg against the poll probe ($(HOOK_PROBE))"
+	@echo "  hook     build $(HOOK_DLL) alone"
+	@echo "  poll     build $(HOOK_PROBE), the raw-input/polling probe the hook leg drives"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
 	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
 	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
@@ -300,4 +354,5 @@ help:
 #NOTE list is not known until the first build has run.
 -include $(DEP) $(wildcard obj/tst/*.d)
 
-.PHONY: all test smoke smoke-input anim pad gfx vpad msglog hangwin huewin release clean help
+.PHONY: all test smoke smoke-input smoke-hook hook poll anim pad gfx vpad msglog \
+	hangwin huewin release clean help

@@ -1,0 +1,293 @@
+// poll.c — the input probe the hook leg drives.
+//
+// A window that takes its input the two ways a posted window message cannot
+// reach, and nothing else:
+//
+//   raw input — RegisterRawInputDevices for the mouse, and the deltas read with
+//   GetRawInputData turn a crosshair;
+//   polling — GetAsyncKeyState for W/A/S/D walks a marker while the key is held.
+//
+// It handles no WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE or WM_MOUSEWHEEL at all: those
+// fall to DefWindowProc and do nothing. So a posted message cannot move anything
+// here, which makes every pixel change in this window evidence that the input
+// came through the hook — a negative control built into the probe rather than
+// assumed.
+//
+// --log=PATH writes one line per input event it took, so the driver can check the
+// hook was called even when nothing visible moved.
+//
+// Win32 only, no SDL: the SDL input leg (smoke/gfx/sdlinput.c, make smoke-input)
+// stays what it was.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <getopt.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+
+#define POLL_CLASS	L"PollProbe"
+#define POLL_TITLE	L"poll - input probe"
+#define POLL_W		320
+#define POLL_H		240
+
+// One poll per frame: fast enough that a 400 ms hold spans several of them.
+#define POLL_FRAME_MS	16
+
+static FILE* logf;			// --log=PATH, or NULL
+static HWND hwnd_main;
+static HMODULE hinst;
+
+// What the probe has taken, and what it is drawing from.
+static int cross_x;			// the crosshair, turned by raw deltas
+static int cross_y;
+static int marker_x;			// the marker, walked by the polled keys
+static int marker_y;
+static unsigned long long raw_count;	// raw mouse reports consumed
+static unsigned long long poll_frames;	// frames polled
+
+
+static void
+logline (const char* fmt, ...) __attribute__ ((format (printf, 1, 2)));
+
+static void
+logline (const char* fmt, ...)
+{
+	va_list ap;
+	if (!logf) return;
+	fprintf (logf, "poll: ");
+	va_start (ap, fmt);
+	vfprintf (logf, fmt, ap);
+	va_end (ap);
+	fputc ('\n', logf);
+	fflush (logf);
+}
+
+// The raw reports for this window: one per WM_INPUT, each consumed with
+// GetRawInputData exactly as an app in relative mouse mode does.
+static void
+poll_raw (HRAWINPUT h)
+{
+	//NOTE: the sizing call first, the way every raw-input reader does it. What it
+	//NOTE answers in is *size, not the return value: the two idioms in the wild
+	//NOTE disagree about it (some samples bail on a nonzero return, which is the
+	//NOTE size), and reading the out-parameter works either way.
+	UINT size = 0;
+	GetRawInputData (h, RID_INPUT, NULL, &size, sizeof (RAWINPUTHEADER));
+	if (size == 0 || size > sizeof (RAWINPUT)) return;
+	RAWINPUT ri;
+	UINT got = sizeof ri;
+	if (GetRawInputData (h, RID_INPUT, &ri, &got, sizeof (RAWINPUTHEADER)) == 0 && !got)
+		return;
+	if (ri.header.dwType != RIM_TYPEMOUSE) return;
+	raw_count++;
+	//NOTE: one line per report the app acted on: this is the evidence the leg
+	//NOTE reads, that a delta reached the app and it consumed it.
+	logline ("raw dx=%ld dy=%ld buttons=0x%04x", (long) ri.data.mouse.lLastX,
+		 (long) ri.data.mouse.lLastY, (unsigned) ri.data.mouse.usButtonFlags);
+	cross_x += ri.data.mouse.lLastX;
+	cross_y += ri.data.mouse.lLastY;
+	if (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL)
+		logline ("raw wheel=%d", (int) (short) ri.data.mouse.usButtonData);
+	//NOTE: the crosshair stays inside the window: a delta that threw it off the
+	//NOTE edge would be a delta the driver can prove, and this is about pixels.
+	if (cross_x < 8) cross_x = 8;
+	if (cross_y < 8) cross_y = 8;
+	if (cross_x > POLL_W - 8) cross_x = POLL_W - 8;
+	if (cross_y > POLL_H - 8) cross_y = POLL_H - 8;
+}
+
+// The desktop's foreground window, once per frame and logged the first time it is
+// one. On the agent desktop there is none (NULL, measured), and an app that gates
+// its input on it — SDL's raw mouse motion does — then reads nothing at all; the
+// hook answers the call with this window, which is what makes that gate pass.
+static void
+poll_foreground (void)
+{
+	static int said = 0;
+	if (said) return;
+	HWND fg = GetForegroundWindow ();
+	if (!fg) return;
+	said = 1;
+	logline ("foreground=%p is ours=%d", (void*) fg, (int) (fg == hwnd_main));
+}
+
+// The polled keys: one GetAsyncKeyState per key per frame, and the marker moves
+// while one is down. No message is involved anywhere in this.
+static void
+poll_keys (void)
+{
+	poll_frames++;
+	int moved = 0;
+	if (GetAsyncKeyState ('W') & 1) { marker_y -= 4; moved = 1; }
+	if (GetAsyncKeyState ('S') & 1) { marker_y += 4; moved = 1; }
+	if (GetAsyncKeyState ('A') & 1) { marker_x -= 4; moved = 1; }
+	if (GetAsyncKeyState ('D') & 1) { marker_x += 4; moved = 1; }
+	if (moved) {
+		if (marker_x < 8) marker_x = 8;
+		if (marker_y < 8) marker_y = 8;
+		if (marker_x > POLL_W - 8) marker_x = POLL_W - 8;
+		if (marker_y > POLL_H - 8) marker_y = POLL_H - 8;
+		logline ("walked to %d,%d", marker_x, marker_y);
+	}
+}
+
+static void
+poll_draw (HWND hwnd)
+{
+	RECT rc;
+	GetClientRect (hwnd, &rc);
+	HDC dc = GetDC (hwnd);
+	HBRUSH bg = CreateSolidBrush (RGB (24, 24, 28));
+	FillRect (dc, &rc, bg);
+	DeleteObject (bg);
+
+	//NOTE: the crosshair is the raw-input half: it sits where the deltas put it,
+	//NOTE and a posted WM_MOUSEMOVE has no way to move it.
+	HBRUSH cross = CreateSolidBrush (RGB (80, 200, 120));
+	RECT r = (RECT) { cross_x - 24, cross_y - 2, cross_x + 24, cross_y + 2 };
+	FillRect (dc, &r, cross);
+	r = (RECT) { cross_x - 2, cross_y - 24, cross_x + 2, cross_y + 24 };
+	FillRect (dc, &r, cross);
+	DeleteObject (cross);
+
+	//NOTE: the marker is the polled half: it walks while a key's *state* is down.
+	HBRUSH mark = CreateSolidBrush (RGB (230, 180, 60));
+	r = (RECT) { marker_x - 6, marker_y - 6, marker_x + 6, marker_y + 6 };
+	FillRect (dc, &r, mark);
+	DeleteObject (mark);
+
+	ReleaseDC (hwnd, dc);
+}
+
+static LRESULT CALLBACK
+poll_proc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_INPUT:
+		//NOTE: the only message this probe acts on, and it is the one a posted
+		//NOTE message cannot imitate: WM_INPUT arrives because the app
+		//NOTE registered for raw input, and its payload is a device delta.
+		poll_raw ((HRAWINPUT) lp);
+		return 0;
+	case WM_KEYDOWN:
+	case WM_KEYUP:
+	case WM_CHAR:
+	case WM_MOUSEMOVE:
+	case WM_LBUTTONDOWN:
+	case WM_MOUSEWHEEL:
+		//NOTE: deliberately ignored. A posted message lands here and does
+		//NOTE nothing, which is what makes this probe a control: if the pixels
+		//NOTE move, the input came through the hook.
+		return 0;
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+		BeginPaint (hwnd, &ps);
+		poll_draw (hwnd);
+		EndPaint (hwnd, &ps);
+		return 0;
+	}
+	case WM_DESTROY:
+		PostQuitMessage (0);
+		return 0;
+	}
+	return DefWindowProcW (hwnd, msg, wp, lp);
+}
+
+int
+main (int argc, char** argv)
+{
+	const char* logpath = NULL;
+	static struct option longopts[] = {
+		{ "log",  required_argument, NULL, 1000 },
+		{ "help", no_argument,       NULL, 'h' },
+		{ NULL, 0, NULL, 0 },
+	};
+	int c;
+	while ((c = getopt_long (argc, argv, "-h", longopts, NULL)) != -1) {
+		switch (c) {
+		case 1000: logpath = optarg; break;
+		case 'h':
+			printf ("usage: poll [--log=PATH]\n");
+			return 0;
+		default:
+			fprintf (stderr, "poll: bad option\n");
+			return 2;
+		}
+	}
+	if (logpath) {
+		logf = fopen (logpath, "w");
+		if (!logf) {
+			fprintf (stderr, "poll: cannot open %s\n", logpath);
+			return 1;
+		}
+	}
+
+	hinst = GetModuleHandleW (NULL);
+	WNDCLASSW wc = { 0 };
+	wc.lpfnWndProc = poll_proc;
+	wc.hInstance = hinst;
+	wc.lpszClassName = POLL_CLASS;
+	if (!RegisterClassW (&wc)) {
+		fprintf (stderr, "poll: RegisterClass failed (err %lu)\n",
+			 (unsigned long) GetLastError ());
+		return 1;
+	}
+
+	//NOTE: raw input for the mouse, the same registration an SDL window in
+	//NOTE relative mouse mode makes (usagePage 1, usage 2). Without it the hook
+	//NOTE has nothing to hand a delta to, and the crosshair would never move.
+	RAWINPUTDEVICE rid;
+	rid.usUsagePage = 0x01;
+	rid.usUsage = 0x02;
+	rid.dwFlags = RIDEV_INPUTSINK;
+	rid.hwndTarget = NULL;	//NOTE: set once the window exists, below.
+	hwnd_main = CreateWindowExW (0, POLL_CLASS, POLL_TITLE, WS_OVERLAPPEDWINDOW,
+				     CW_USEDEFAULT, CW_USEDEFAULT, POLL_W, POLL_H,
+				     NULL, NULL, hinst, NULL);
+	if (!hwnd_main) {
+		fprintf (stderr, "poll: CreateWindow failed (err %lu)\n",
+			 (unsigned long) GetLastError ());
+		return 1;
+	}
+	rid.hwndTarget = hwnd_main;
+	if (!RegisterRawInputDevices (&rid, 1, sizeof rid))
+		fprintf (stderr, "poll: RegisterRawInputDevices failed (err %lu)\n",
+			 (unsigned long) GetLastError ());
+
+	//NOTE: a frame loop rather than a message-only wait: the polled keys are read
+	//NOTE per frame, and a window that only wakes on messages would not see a key
+	//NOTE whose state went down and up between two of them.
+	ShowWindow (hwnd_main, SW_SHOWNORMAL);
+	UpdateWindow (hwnd_main);
+	cross_x = POLL_W / 2;
+	cross_y = POLL_H / 2;
+	marker_x = 24;
+	marker_y = POLL_H - 24;
+
+	MSG m;
+	ULONGLONG next = GetTickCount64 () + POLL_FRAME_MS;
+	while (1) {
+		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
+			if (m.message == WM_QUIT) goto done;
+			TranslateMessage (&m);
+			DispatchMessageW (&m);
+		}
+		if (GetTickCount64 () >= next) {
+			next = GetTickCount64 () + POLL_FRAME_MS;
+			poll_keys ();
+			poll_foreground ();
+			poll_draw (hwnd_main);
+		} else {
+			Sleep (4);
+		}
+	}
+done:
+	logline ("exited after %llu frames, %llu raw reports", poll_frames, raw_count);
+	if (logf) fclose (logf);
+	UnregisterClassW (POLL_CLASS, hinst);
+	return 0;
+}

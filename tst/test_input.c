@@ -105,7 +105,7 @@ test_typed_chars (void)
 
 	//NOTE: written as escapes so this file stays ASCII: a is U+0061, then
 	//NOTE U+4E2D (one wchar_t, three UTF-8 bytes), a space and z.
-	int rc = wintest_input_type_text (hwnd, "a\u4e2d z");
+	int rc = wintest_input_type_text (hwnd, "a\u4e2d z", WINTEST_INPUT_MODE_MESSAGES);
 	CHECK (rc == 0);
 
 	for (int i = 0; i < 60 && typed_n < 4; i++) {

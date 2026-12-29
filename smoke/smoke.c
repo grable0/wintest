@@ -492,6 +492,231 @@ check_input_leg (struct sess* s, long long hwnd, int rw, int rh,
 
 
 //
+//	hook leg (--check-hook)
+//
+
+// The probe (smoke/poll/poll.c) draws from two paths a posted message cannot
+// reach: raw mouse deltas turn a crosshair, polled GetAsyncKeyState walks a
+// marker — and it handles no WM_KEYDOWN or WM_MOUSEMOVE at all. So a pixel change
+// here can only have come through the hook, and the absence of one is the control.
+
+// A capture of the window, or nothing: the leg compares bytes, not colours.
+static uint8_t*
+hook_shot (struct sess* s, long long hwnd, size_t* len)
+{
+	char* a = xfmt ("{\"hwnd\":%lld}", hwnd);
+	char* resp = call_tool (s, "screenshot", a);
+	free (a);
+	uint8_t* png = extract_png (resp, len);
+	free (resp);
+	if (!png) die ("hook leg: screenshot returned no image");
+	return png;
+}
+
+// A copy of a response's text with its JSON newline escapes turned into real
+// newlines, so a multi-line report can be walked a line at a time.
+static char*
+unescape_newlines (const char* json)
+{
+	size_t n = strlen (json);
+	char* out = malloc (n + 1);
+	if (!out) die ("hook leg: out of memory");
+	size_t k = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (json[i] == '\\' && json[i + 1] == 'n') {
+			out[k++] = '\n';
+			i++;
+			continue;
+		}
+		out[k++] = json[i];
+	}
+	out[k] = 0;
+	return out;
+}
+
+
+static void
+check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
+		const uint8_t* shot1, size_t shot1len, const char* app, const char* applog)
+{
+	//NOTE: what describe_window says about the app's input: the APIs it imports
+	//NOTE out of its own images, and whether the hook is in it. Both have to be
+	//NOTE there, because both are what an agent chooses a mode with.
+	char* resp = call_tool (s, "describe_window", xfmt ("{\"hwnd\":%lld}", hwnd));
+	if (!strstr (resp, "input: apis="))
+		die ("hook leg: describe_window names no input APIs: %.400s", resp);
+	if (!strstr (resp, "input: hook=alive"))
+		die ("hook leg: the hook is not alive in this app: %.600s", resp);
+	note ("hook leg: describe_window reports the hook alive");
+	note ("hook leg:   %.240s", strstr (resp, "input: apis="));
+	note ("hook leg:   %.240s", strstr (resp, "input: hook="));
+	free (resp);
+
+	//NOTE: the polled half. A key held for 400 ms spans many of the probe's frames,
+	//NOTE so its marker walks; a 20 ms tap would be invisible to it, which is the
+	//NOTE whole reason hold_ms exists.
+	note ("hook leg: press_keys [w] hold_ms=400");
+	resp = call_tool (s, "press_keys",
+			  xfmt ("{\"hwnd\":%lld,\"keys\":[\"w\"],\"hold_ms\":400}", hwnd));
+	free (resp);
+	uint8_t* after = hook_shot (s, hwnd, &shot1len);
+	if (shot1 && memcmp (shot1, after, shot1len))
+		note ("hook leg: the marker walked (pixels changed)");
+	else
+		die ("hook leg: the pixels did not change after a held key — the polled "
+		     "path is not reaching the app");
+	free (after);
+	if (applog) {
+		size_t walked = count_hits (applog, "poll: walked");
+		if (!walked)
+			die ("hook leg: the probe's log has no walked line — GetAsyncKeyState "
+			     "never saw the key");
+		note ("hook leg: the probe logged %llu walks", (unsigned long long) walked);
+	}
+
+	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
+	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
+	//NOTE probe reads as raw input and turns its crosshair with. Two moves: the
+	//NOTE first one's delta is measured against wherever the pointer already was.
+	shot1len = 0;
+	uint8_t* base = hook_shot (s, hwnd, &shot1len);
+	for (int i = 1; i <= 2; i++) {
+		int x = rw / 4 + i * (rw / 8);
+		int y = rh / 2;
+		char* m = xfmt ("{\"hwnd\":%lld,\"x\":%d,\"y\":%d}", hwnd, x, y);
+		resp = call_tool (s, "mouse_move", m);
+		free (m);
+		free (resp);
+	}
+	Sleep (200);
+	uint8_t* moved = hook_shot (s, hwnd, &shot1len);
+	if (memcmp (base, moved, shot1len))
+		note ("hook leg: the crosshair turned (pixels changed)");
+	else
+		die ("hook leg: the pixels did not change after the mouse moves — the raw "
+		     "input path is not reaching the app");
+	//NOTE: and the app's own word for it: a report it read, with the delta in it.
+	//NOTE The pixels say *something* moved; this says it was a raw report and not
+	//NOTE a posted message the probe happens to handle.
+	if (applog) {
+		size_t raws = count_hits (applog, "poll: raw dx=");
+		if (!raws)
+			die ("hook leg: the probe's log has no raw report — GetRawInputData "
+			     "never returned a delta");
+		note ("hook leg: the probe read %llu raw reports", (unsigned long long) raws);
+		//NOTE: and the foreground half. The agent desktop has no foreground window,
+		//NOTE so an app that gates input on GetForegroundWindow reads nothing; the
+		//NOTE hook answers the call with the probe's own window.
+		size_t fgs = count_hits (applog, "poll: foreground=");
+		size_t ours = count_hits (applog, "is ours=1");
+		if (!fgs || ours != fgs)
+			die ("hook leg: the probe never saw the foreground window it owns — "
+			     "the GetForegroundWindow patch is not in");
+		note ("hook leg: the probe saw a foreground window it owns");
+	}
+	free (base);
+	free (moved);
+
+	//NOTE: the negative control, and the one that makes all of the above mean
+	//NOTE something: mode 1 says "messages only", and the probe handles no posted
+	//NOTE key message, so nothing may move.
+	base = hook_shot (s, hwnd, &shot1len);
+	resp = call_tool (s, "press_keys",
+			  xfmt ("{\"hwnd\":%lld,\"keys\":[\"w\"],\"hold_ms\":400,\"mode\":1}",
+				hwnd));
+	free (resp);
+	moved = hook_shot (s, hwnd, &shot1len);
+	if (memcmp (base, moved, shot1len))
+		die ("hook leg: mode 1 changed the pixels — the hook fed input the caller "
+		     "asked it not to");
+	note ("hook leg: mode 1 left the app alone (control OK)");
+	free (base);
+	free (moved);
+
+	//NOTE: and the opt-out control: the same app launched with hook: 0 must run
+	//NOTE unhooked, stay drivable, and say hook=none. This is the case the whole
+	//NOTE feature is built around — an app that does not like being hooked.
+	note ("hook leg: relaunching with hook: 0");
+	char* a = xfmt ("{\"path\":\"%s\",\"wait_ms\":20000,\"hook\":0}", app);
+	resp = call_tool (s, "launch", a);
+	free (a);
+	if (strstr (resp, "launch failed")) die ("hook leg: the unhooked launch failed: %.400s",
+						 resp);
+	long long pid2 = find_num (resp, "pid=");
+	free (resp);
+	if (pid2 <= 0) die ("hook leg: the unhooked launch reported no pid");
+
+	char* list = call_tool (s, "list_windows", "{}");
+	long long hwnd2 = 0;
+	int rx = 0;
+	int ry = 0;
+	int rw2 = 0;
+	int rh2 = 0;
+	//NOTE: the line for the new instance, and its handle. The handle comes *before*
+	//NOTE the pid on each line, so the line is found by walking the entries rather
+	//NOTE than by searching forward from the pid: a forward search runs off the end
+	//NOTE of the entry and picks up the *previous* window's handle (measured
+	//NOTE 2026-12-29 — the leg then described the hooked instance and called that a
+	//NOTE failure). The response is one JSON string, so its newlines are the two
+	//NOTE characters \n: they are turned into real ones first.
+	char* needle = xfmt ("pid=%lld", pid2);
+	char* flat = unescape_newlines (list);
+	char* at = flat;
+	char* found = NULL;
+	while (at && *at) {
+		char* nl = strchr (at, '\n');
+		size_t len = nl ? (size_t) (nl - at) : strlen (at);
+		char save = 0;
+		if (nl) {
+			save = at[len];
+			at[len] = 0;
+		}
+		bool hit = strstr (at, needle) != NULL;
+		if (nl) at[len] = save;
+		if (hit) {
+			found = at;
+			break;
+		}
+		at = nl ? nl + 1 : NULL;
+	}
+	//NOTE: found points into flat, so flat lives until the entry has been read.
+	if (!found) die ("hook leg: the unhooked window is not listed");
+	hwnd2 = find_num (found, "hwnd=");
+	if (hwnd2 <= 0 || !find_rect (found, &rx, &ry, &rw2, &rh2))
+		die ("hook leg: the unhooked window has no rect: %.400s", found);
+	note ("hook leg: the unhooked instance is up (hwnd=%lld pid=%lld)", hwnd2, pid2);
+	free (needle);
+	free (flat);
+	free (list);
+
+	resp = call_tool (s, "describe_window", xfmt ("{\"hwnd\":%lld}", hwnd2));
+	if (!strstr (resp, "input: hook=none"))
+		die ("hook leg: hook: 0 still says the app is hooked: %.600s", resp);
+	//NOTE: the detector still works on an app that was not hooked — it reads the
+	//NOTE image, not the process — which is what lets an agent choose a mode for
+	//NOTE an app wintest could not inject into.
+	if (!strstr (resp, "input: apis="))
+		note ("hook leg: note: the unhooked app reported no input APIs (it may import "
+		     "none)");
+	else
+		note ("hook leg: the unhooked app still reports its APIs");
+	free (resp);
+
+	//NOTE: it is still a window: listed, captured, and closed like any other.
+	base = hook_shot (s, hwnd2, &shot1len);
+	free (base);
+	resp = call_tool (s, "press_keys",
+			  xfmt ("{\"hwnd\":%lld,\"keys\":[\"w\"],\"hold_ms\":400}", hwnd2));
+	free (resp);
+	moved = hook_shot (s, hwnd2, &shot1len);
+	free (moved);
+	resp = call_tool (s, "close_window", xfmt ("{\"hwnd\":%lld,\"timeout_ms\":8000}", hwnd2));
+	free (resp);
+	note ("hook leg: the unhooked app was captured, driven and closed");
+}
+
+
+//
 //	drive
 //
 
@@ -510,7 +735,8 @@ usage (void) __attribute__ ((noreturn));
 static void
 usage (void)
 {
-	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR] [-d DESKTOP] [-i] [--app-log=PATH]\n"
+	printf ("usage: smoke [-e EXE] [-s SCALE] [-a APP] [-o DIR] [-d DESKTOP] [-i] [--check-hook] "
+		"[--app-log=PATH]\n"
 		"  -e, --exe PATH    wintest server binary (default ./wintest.exe)\n"
 		"  -s, --scale F     session scale factor (default 0.5)\n"
 		"  -a, --app PATH    app to launch (default charmap)\n"
@@ -519,6 +745,9 @@ usage (void)
 		"  -i, --check-input drive the window with every input primitive and fail\n"
 		"                    if the pixels do not change; needs an app that draws\n"
 		"                    its input (smoke/gfx/sdlinput.exe)\n"
+		"      --check-hook  the input-hook leg: the hook must be alive, a held key\n"
+		"                    and a mouse move must move the app's pixels, mode 1 and\n"
+		"                    hook: 0 must not; needs smoke/poll/poll.exe\n"
 		"      --app-log P   the app's own message log, launched with --log=P;\n"
 		"                    --check-input fails if a sent message is not in it\n");
 	exit (0);
@@ -536,6 +765,7 @@ main (int argc, char** argv)
 	//NOTE: the one an MCP client holds) may already own the default desktop.
 	const char* desktop = NULL;
 	bool check_input = false;
+	bool check_hook = false;
 	const char* applog = NULL;
 
 	static struct option longopts[] = {
@@ -545,6 +775,7 @@ main (int argc, char** argv)
 		{ "out",     required_argument, NULL, 'o' },
 		{ "desktop", required_argument, NULL, 'd' },
 		{ "check-input", no_argument,       NULL, 'i' },
+		{ "check-hook", no_argument,       NULL, 1001 },
 		{ "app-log", required_argument, NULL, 1000 },
 		{ "help",    no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
@@ -558,6 +789,7 @@ main (int argc, char** argv)
 		case 'o': outdir = optarg; break;
 		case 'd': desktop = optarg; break;
 		case 'i': check_input = true; break;
+		case 1001: check_hook = true; break;
 		case 1000: applog = optarg; break;
 		case 'h': usage ();
 		default:
@@ -686,9 +918,11 @@ main (int argc, char** argv)
 	if (abs (fw - rw) > 16 || abs (fh - rh) > 16)
 		die ("screenshot %dx%d disagrees with listed rect %dx%d", fw, fh, rw, rh);
 	//NOTE: --check-input compares against this first capture, so it stays alive
-	//NOTE until the leg has run.
+	//NOTE until the leg has run; --check-hook compares against it twice over.
 	if (check_input)
 		check_input_leg (&s, hwnd, rw, rh, png, pnglen, applog);
+	if (check_hook)
+		check_hook_leg (&s, hwnd, rw, rh, png, pnglen, app, applog);
 	free (png);
 	free (resp);
 

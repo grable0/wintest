@@ -613,6 +613,7 @@ struct wintest_launch_job {
 	struct wintest_strs args;
 	char* cwd;			// heap: see dup_str
 	int wait_ms;
+	int hook;			// inject the input hook (default 1)
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
 	DWORD window_pid;		// the pid whose window ended the wait
@@ -626,7 +627,7 @@ wintest_launch_run (void* a)
 {
 	struct wintest_launch_job* j = (struct wintest_launch_job*) a;
 	int rc = wintest_launch_agent (j->path, (const char* const*) j->args.v, j->args.n, j->cwd,
-				       j->wait_ms, &j->pid, &j->exit_code,
+				       j->wait_ms, j->hook, &j->pid, &j->exit_code,
 				       &j->window_pid, &j->desc_pid);
 	if (rc < 0) {
 		snprintf (j->text, sizeof j->text, "launch failed: CreateProcess error %d", -rc);
@@ -716,7 +717,9 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	    !get_str (tool, ucbr, "cwd", cwd, sizeof cwd, false))
 		return;
 
-	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 0, 0, 0, 0, { 0 } };
+	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 1, 0, 0, 0, 0, { 0 } };
+	j.hook = get_i32 (tool, ucbr, "hook", 1);
+	if (j.hook == INT32_MIN) return;
 	j.path = dup_str (path);
 	j.cwd = dup_str (cwd);
 	if ((path[0] && !j.path) || (cwd[0] && !j.cwd)) {
@@ -881,6 +884,7 @@ struct wintest_input_job {
 	int duration_ms;
 	int hold_ms;
 	int delta;
+	int mode;			// WINTEST_INPUT_MODE_*: which path this call takes
 	char* text;			// heap (dup_str) for TYPE; freed unless abandoned
 	struct wintest_strs keys;	// heap, malloc'd per key
 	//NOTE: what a click on the frame turned out to be (the command posted, or
@@ -897,10 +901,10 @@ wintest_input_run (void* a)
 	struct wintest_input_job* j = (struct wintest_input_job*) a;
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return WT_EH_NOT_ON_DESKTOP;
 	switch (j->kind) {
-		case MOVE:   return wintest_input_move (j->hwnd, j->x, j->y);
+		case MOVE:   return wintest_input_move (j->hwnd, j->x, j->y, j->mode);
 		case CLICK: {
 			int rc = wintest_input_click (j->hwnd, j->x, j->y, j->button,
-						      j->clicks, &j->frame);
+						      j->clicks, j->mode, &j->frame);
 			//NOTE: a frame gesture is not a failure: the point was
 			//NOTE: understood, and run_input says what it was through
 			//NOTE: j->frame. Only a real error stays an error.
@@ -908,11 +912,11 @@ wintest_input_run (void* a)
 			return rc;
 		}
 		case DRAG:   return wintest_input_drag (j->hwnd, j->x, j->y, j->x2, j->y2, j->button,
-							j->duration_ms);
-		case SCROLL: return wintest_input_scroll (j->hwnd, j->delta);
-		case TYPE:   return wintest_input_type_text (j->hwnd, j->text);
+							j->duration_ms, j->mode);
+		case SCROLL: return wintest_input_scroll (j->hwnd, j->delta, j->mode);
+		case TYPE:   return wintest_input_type_text (j->hwnd, j->text, j->mode);
 		case KEYS:   return wintest_input_press_keys (j->hwnd, (const char* const*) j->keys.v,
-							      j->keys.n, j->hold_ms);
+							      j->keys.n, j->hold_ms, j->mode);
 	}
 	return -1;
 }
@@ -961,6 +965,24 @@ rec_input_detail (const struct wintest_input_job* j, char* buf, size_t cap)
 }
 
 
+// Which path an input call takes: 0 or omitted is auto (messages, plus the hook
+// when this app has one), 1 is posted messages only, 2 is the hook feed only.
+// INT32_MIN is the failure sentinel get_i32 uses, and what an out-of-range value
+// comes back as too, so the caller's `return` covers both.
+static int
+get_mode (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int mode = get_i32 (tool, ucbr, "mode", WINTEST_INPUT_MODE_AUTO);
+	if (mode == INT32_MIN) return INT32_MIN;
+	if (mode < WINTEST_INPUT_MODE_AUTO || mode > WINTEST_INPUT_MODE_HOOK) {
+		errf (ucbr, "'mode' must be 0 (auto), 1 (posted messages only) or "
+		      "2 (the hook feed only)");
+		return INT32_MIN;
+	}
+	return mode;
+}
+
+
 // Run the input job on the agent thread; while a recording runs, an event
 // plus configured before/after frames wrap it.
 //
@@ -1006,6 +1028,20 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		       what, j->frame);
 		return 1;
 	}
+	//NOTE: mode 2 on an app with no hook feeds nothing at all: say that instead of
+	//NOTE an "ok" that leaves the agent believing the app saw the input. The hook
+	//NOTE's own state is read here rather than remembered from launch — an app can
+	//NOTE be hooked or not by the time the call lands.
+	if (j->mode == WINTEST_INPUT_MODE_HOOK) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId (j->hwnd, &pid);
+		if (!wintest_hook_for_pid (pid)) {
+			textf (ucbr, "%s: this app has no hook (describe_window says "
+			       "hook=none), so the hook feed had nothing to feed and the "
+			       "app saw nothing — call it again with mode 0 or 1", what);
+			return 1;
+		}
+	}
 	textf (ucbr, "%s: ok", what);
 	return 1;
 }
@@ -1019,8 +1055,10 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
-				       MOVE };
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
+				       { NULL, 0, 0 }, NULL, MOVE };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	run_input (&j, ucbr, "mouse_move");
 }
 
@@ -1037,8 +1075,10 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int clicks = get_i32 (tool, ucbr, "clicks", 1);
 	if (clicks == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, 0, NULL, { NULL, 0, 0 },
-				       NULL, CLICK };
+	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, 0, 0, NULL,
+				       { NULL, 0, 0 }, NULL, CLICK };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_click");
 }
@@ -1058,8 +1098,10 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!get_str (tool, ucbr, "button", button, sizeof button, false)) return;
 	int duration_ms = get_i32 (tool, ucbr, "duration_ms", 300);
 	if (duration_ms == INT32_MIN) return;
-	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, 0, NULL,
+	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, 0, 0, NULL,
 				       { NULL, 0, 0 }, NULL, DRAG };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	snprintf (j.button, sizeof j.button, "%s", button);
 	run_input (&j, ucbr, "mouse_drag");
 }
@@ -1085,8 +1127,10 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (clipped)
 		textf (ucbr, "mouse_scroll: delta was clamped to %d notches — one wheel "
 		      "message carries no more", WINTEST_WHEEL_MAX);
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, delta, NULL, { NULL, 0, 0 },
-				       NULL, SCROLL };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, delta, 0, NULL,
+				       { NULL, 0, 0 }, NULL, SCROLL };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	run_input (&j, ucbr, "mouse_scroll");
 }
 
@@ -1102,8 +1146,10 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	//NOTE a call abandoned at the deadline keeps typing from its own copy
 	//NOTE (see dup_str), and two static buffers would mix two calls' text.
 	if (!get_str (tool, ucbr, "text", buf, sizeof buf, true)) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
-				       TYPE };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
+				       { NULL, 0, 0 }, NULL, TYPE };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	j.text = dup_str (buf);
 	if (!j.text) {
 		errf (ucbr, "out of memory");
@@ -1120,8 +1166,10 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
-	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, NULL, { NULL, 0, 0 }, NULL,
-				       KEYS };
+	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
+				       { NULL, 0, 0 }, NULL, KEYS };
+	j.mode = get_mode (tool, ucbr);
+	if (j.mode == INT32_MIN) return;
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
 	if (!j.keys.n) {
 		errf (ucbr, "'keys' is empty");
@@ -1985,14 +2033,26 @@ static const struct wintest_tprop launch_props[] = {
 	P_JO ("args", "Argument array, each element a string."),
 	P_SO ("cwd", "Working directory for the child process."),
 	P_IO ("wait_ms", "Milliseconds to wait for the first window (default 3000, max 20000); the wait also ends early if the process exits without a window."),
+	P_IO ("hook", "Inject the input hook into the app (default 1: on). 0 starts it unhooked "
+		      "— for an app that does not like being hooked, or needs none of it; the "
+		      "message path drives it as before. A 32-bit target is skipped either way, "
+		      "since the hook DLL is 64-bit. describe_window says which it is."),
 };
 
 static const struct wintest_tprop shot_props[] = { HWND_PROP };
+
+// Which path an input tool takes. Every input tool carries it.
+#define MODE_PROP P_IO ("mode", "Which path this input takes: 0 or omitted = auto (posted " \
+			"messages, plus the hook feed when this app has one); 1 = posted messages " \
+			"only; 2 = the hook feed only, with no posted message at all. " \
+			"describe_window says which input APIs the app reads and whether " \
+			"wintest's hook is in it.")
 
 static const struct wintest_tprop move_props[] = {
 	HWND_PROP,
 	P_I ("x", "Scaled-space x of the point in the window's image (0 = left edge of its screenshot)."),
 	P_I ("y", "Scaled-space y of the point in the window's image (0 = top edge of its screenshot)."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop click_props[] = {
@@ -2001,6 +2061,7 @@ static const struct wintest_tprop click_props[] = {
 	P_I ("y", "Scaled-space y of the point in the window's image (0 = top edge of its screenshot)."),
 	P_SO ("button", "left (default), right or middle."),
 	P_IO ("clicks", "1 (default) or 2 for a double click."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop drag_props[] = {
@@ -2011,18 +2072,21 @@ static const struct wintest_tprop drag_props[] = {
 	P_I ("y2", "Scaled-space y of the release point in the window's image."),
 	P_SO ("button", "left (default), right or middle."),
 	P_IO ("duration_ms", "Drag duration in milliseconds (default 300)."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop scroll_props[] = {
 	HWND_PROP,
 	P_I ("delta", "Wheel notches: positive up, negative down. One message carries at "
 		      "most 273 notches; more is clamped."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop type_props[] = {
 	HWND_PROP,
 	P_S ("text", "UTF-8 text to type. One call types 4095 characters at most; a "
 		     "longer text is refused, so send it in parts."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop keys_props[] = {
@@ -2035,6 +2099,7 @@ static const struct wintest_tprop keys_props[] = {
 			"at least one of its frames, and a 20ms tap is invisible to it. "
 			"Use 150-400 for walking, or send_message WM_KEYDOWN on its own "
 			"to hold a key until you post WM_KEYUP."),
+	MODE_PROP,
 };
 
 static const struct wintest_tprop rect_props[] = {

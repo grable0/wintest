@@ -14,3 +14,10 @@ smoke/gfx/clip.mp4
 
 #NOTE: the input probe's message log (smoke/gfx/sdlinput.c --log=), written by make smoke-input
 smoke/gfx/sdlinput.log
+
+#NOTE: the hook DLL and the polling probe, both built by make (see Build)
+hook/wintest_hook.dll
+smoke/poll/poll.exe
+
+#NOTE: the polling probe's log (smoke/poll/poll.c --log=), written by make smoke-hook
+smoke/poll/poll.log

@@ -90,10 +90,10 @@ keyboard and screen are never touched.
   desktop, so synthetic input from a thread on a private desktop is rejected
   with `ERROR_ACCESS_DENIED` (true since Windows 2000, still true on Windows
   11). Making the agent desktop the input desktop (`SwitchDesktop`) would
-  hijack the user's screen, which wintest must never do. Consequence: apps
-  that read raw input (DirectInput, `GetAsyncKeyState`, games) or system-wide
-  hotkeys are not driven; standard controls (edits, combos, buttons, lists,
-  dialogs) work. Keyboard messages go to the app's focused child control when
+  hijack the user's screen, which wintest must never do. Consequence: apps that
+  read input *beside* the queue need the [hook](#hooking-the-input-apis) below
+  to be driven; standard controls (edits, combos, buttons, lists, dialogs) work
+  on messages alone. Keyboard messages go to the app's focused child control when
   it reports one; when only the top-level window holds focus (or none does),
   the keys go to the control the agent last clicked or dragged in that window
   — so *click a control, then press keys* works as it does on a visible
@@ -132,12 +132,15 @@ keyboard and screen are never touched.
   key down for at least one of its frames, so walking wants 150–400 ms. To
   hold a key until you let go, post `WM_KEYDOWN` with `send_message` and
   `WM_KEYUP` when you do.
-- **Mouse look in relative mode is out of reach.** An FPS locks the cursor
-  (`SDL_SetRelativeMouseMode`) and turns the view by the *delta* of each
-  motion. wintest posts absolute client coordinates, and SDL reads the delta
-  from raw input in relative mode, so `mouse_move` does not turn the view:
-  measured 2026-12-29, `mouse_move` across the window of that same game left
-  the view where it was. The keys, clicks and wheel of such a game do work.
+- **Mouse look in relative mode goes through the hook.** An FPS locks the cursor
+  (`SDL_SetRelativeMouseMode`) and turns the view by the *delta* of each motion.
+  wintest posts absolute client coordinates, and SDL reads the delta from raw
+  input in relative mode, so `mouse_move` alone does not turn the view: measured
+  2026-12-29, `mouse_move` across the window of that same game
+  (`C:\Projects\ai\ray3d`) left the view where it was. What turns it is the
+  [hook](#hooking-the-input-apis): `mouse_move` also feeds the delta from the
+  previous point, the DLL posts it to the app as a raw-input report, and the
+  view follows — which is why `launch` injects by default.
 - **Text extraction** reads the window title and the child-control texts
   (`EnumChildWindows` + `WM_GETTEXT`), and marks a control whose thread did not
   answer (`text=<no answer in 300 ms>`) rather than showing it as blank — an
@@ -214,18 +217,18 @@ queued most of the time.
 
 | Tool | Properties |
 | --- | --- |
-| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early when the process exits with nothing it spawned still alive) |
+| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000; ends early when the process exits with nothing it spawned still alive), `hook` (default 1: inject the input hook; 0 starts the app unhooked — see [Hooking](#hooking-the-input-apis)) |
 | `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd*` |
 | `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
 | `capture_stop` | — (final screenshot + the manifest; the images are *not* sent) |
 | `capture_frame` | `index` (1-based frame number from the manifest, `-1` default = last kept frame) |
-| `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space) |
+| `mouse_move` | `hwnd*`, `x*`, `y*` (image point in screenshot-pixel space; the hook also gets the *delta* from the previous point in that window) |
 | `mouse_click` | `hwnd*`, `x*`, `y*` (image point), `button` (left/right/middle), `clicks` (1 or 2) |
 | `mouse_drag` | `hwnd*`, `x1*`, `y1*`, `x2*`, `y2*` (image points), `button`, `duration_ms` (default 300) |
 | `mouse_scroll` | `hwnd*`, `delta*` (wheel notches, positive up; lands on the control under the last point touched in that window. One message carries at most 273 notches and more is clamped, said out loud in the reply) |
 | `type_text` | `hwnd*`, `text*` (UTF-8; one `WM_CHAR` per character, with the scan code of the key that made it. 4095 characters at most per call — a longer text is refused, not truncated) |
-| `press_keys` | `keys*` (array of key names, pressed in order, released in reverse; a single letter keeps its case, so `"A"` types `A`) |
+| `press_keys` | `keys*` (array of key names, pressed in order, released in reverse; a single letter keeps its case, so `"A"` types `A`; `hold_ms` keeps the chord down for that long) |
 | `set_window_rect` | `hwnd*`, `x`, `y` (new top-left, screen space, scaled — both or neither), `width`, `height` (scaled pixels — both or neither); at least one pair |
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`; front switches the desktop's active window, a z-order reorder may not commit) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
@@ -245,6 +248,14 @@ Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
 `pgup`/`pageup`, `pgdn`/`pagedown`, `up`, `down`, `left`, `right`, `f1`..`f24`,
 or a single letter/digit (sent as `WM_CHAR`, immune to keyboard layout, and
 kept as written: `"A"` types `A`, `"a"` types `a`).
+
+Every input tool (`mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`,
+`type_text`, `press_keys`) also takes `mode`, which says which of the two input
+paths a call uses: `0` or omitted is **auto** — posted messages, plus the hook
+feed when this app has one; `1` is **posted messages only**, the hook left out
+of it entirely; `2` is **the hook feed only**, with no posted message at all.
+`describe_window` says which of the two an app has, and the tool refuses a mode
+on an app that has no hook rather than quietly doing nothing.
 
 ## Inspecting and driving an app
 
@@ -306,10 +317,85 @@ for driving without coordinates:
 **Trust notes.** `send_message` and `uia_action` are manipulation tools at the
 same trust level as `kill`: a wrong message or action goes straight into the
 target and can crash or confuse it. Nothing here touches the user's desktop,
-input devices or clipboard — deliberately so: there are no message hooks
-(cross-process hooks need DLL injection), no clipboard access (it is
-session-global and the user's), and no raw input. Like every mutating tool,
+input devices or clipboard — deliberately so: the hook below patches APIs inside
+apps wintest launched, and never installs a system-wide hook, and there is no
+clipboard access (it is session-global and the user's). Like every mutating tool,
 `send_message` and `uia_action` are recorded by a running capture session.
+
+## Hooking the input APIs
+
+wintest drives an app by **posting Win32 messages**, which reaches anything that
+reads its message queue. Two paths sit beside it and a posted message cannot
+reach them:
+
+- **polling** — `GetAsyncKeyState`/`GetKeyState`, which read the keyboard's state
+  out of the input system rather than out of a queue. A game or engine that
+  samples the keyboard once per frame never sees a posted `WM_KEYDOWN`.
+- **raw input** — `RegisterRawInputDevices` + `GetRawInputData`, which delivers
+  `WM_INPUT` carrying **per-device deltas**. This is what a mouse-look control
+  reads: `SDL_SetRelativeMouseMode` registers raw input and turns the view by
+  `lLastX`/`lLastY`, so an absolute `WM_MOUSEMOVE` is meaningless to it.
+
+So `launch` **injects a hook** into the app once its window is up:
+`hook/wintest_hook.dll` walks every loaded module's import table and patches the
+slots of nine user32 APIs — `GetAsyncKeyState`, `GetKeyState`,
+`GetRawInputData`, `RegisterRawInputDevices`, `GetRawInputBuffer`,
+`GetQueueStatus`, `MsgWaitForMultipleObjects`, `MsgWaitForMultipleObjectsEx`,
+`GetForegroundWindow` — to wintest's stubs. The stubs
+answer from a shared state block (`Local\wintest_hook_<pid>`, mapped into the
+app) and fall through to the real API when there is nothing synthetic pending, so
+an idle hook is invisible. Input tools feed that block:
+
+- `press_keys`/`type_text` fill the key-state table (down/up per key, the same
+  `hold_ms` the posted messages use), which the polled APIs report;
+- `mouse_move` feeds the **delta** from the previous point in that window, and
+  the DLL posts one `WM_INPUT` per feed to the window wintest is driving, which
+  the app reads with `GetRawInputData` — the report carries `lLastX`/`lLastY`,
+  the button edges and the wheel exactly as the driver's would;
+- `mouse_scroll` feeds the wheel, `mouse_click`/`mouse_drag` the button edges.
+
+Three of the nine are not about reading the input, they are about the app *noticing*
+it, and each was found by measuring an app that would not move:
+
+- **`GetQueueStatus` / `MsgWaitForMultipleObjects(+Ex)`** — an app that pulls raw
+  input from its own thread (SDL's raw-input thread is the case that matters)
+  blocks waiting for the queue's `QS_RAWINPUT` flag, and nothing wintest posts
+  sets that flag: `PostMessage` of a `WM_INPUT` leaves `GetQueueStatus`'s
+  `QS_RAWINPUT` clear. So those waits are answered out of hand while synthetic
+  input is pending, and a `wake_budget` (64 per feed) bounds an app that wakes
+  and never reads.
+- **`GetForegroundWindow`** — SDL reads a raw report only for the window it
+  believes has keyboard focus, which it sets only when `GetForegroundWindow()`
+  is its window, and on a private desktop there is no foreground window at all
+  (NULL, measured from the app's own thread). The stub answers with the calling
+  thread's own active window when the desktop has none, which is what such an app
+  would see on a visible desktop; when there is a real foreground window the call
+  passes straight through.
+
+The injection is **on by default** and never fails a launch: an app that cannot
+be hooked (32-bit, access denied, a DLL that will not load) keeps running and is
+still drivable through the message path, and the server says on stderr
+`wintest: hook: ...` why. `launch` takes `hook: 0` to leave an app alone
+entirely; every input tool takes `mode` (see [Tools](#tools)) to choose a path
+per call, and `mode: 1` is the way to prove a message-only app really is
+message-only.
+
+**`describe_window` reports both halves**, which is what an agent chooses a mode
+with:
+
+```
+input: apis=SDL_GetKeyboardState GetAsyncKeyState GetKeyState GetRawInputData RegisterRawInputDevices SetWindowsHookExW SDL2.dll
+input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 rawbuf=0 qstatus=0 msgwait=0 msgwaitex=0 foreground=57
+```
+
+`apis=` is read out of the app's own images (it says something even for an app
+wintest could not hook, and names the DLLs that say how it takes input: `SDL2`,
+`xinput`, `dinput8`); `hook=` is the hook's own state — whether the patches are
+in, what the app registered for through them (`registered=mk`), and how many
+times each stub has been called (`async`, `keystate`, `raw`, `reg`, `rawbuf`,
+`qstatus`, `msgwait`, `msgwaitex`, `foreground`). The counts are the point: patches
+in, the app plainly polls, nothing fired means an API the app resolved once through
+`GetProcAddress`, which no import-table patch can reach, and the line says so.
 
 ## Capture
 
@@ -362,9 +448,11 @@ protocol library **mcpc** is vendored under `mcpc/` (stdio transport only,
 linked statically; local patches are marked `local patch (wintest)`).
 
 ```sh
-make            # build wintest.exe (dev, -O2 -g)
+make            # build wintest.exe and hook/wintest_hook.dll (dev, -O2 -g)
 make test       # build and run the unit tests in tst/
 make smoke      # build and run the end-to-end smoke driver
+make hook       # just the DLL (after wintest.exe is built)
+make smoke-hook # the driver's --check-hook leg against smoke/poll/poll.exe
 make release    # clean rebuild of wintest.exe, size-optimised (REL_OPT)
 make clean      # remove objects and binaries
 ```
@@ -447,8 +535,12 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   a scaled bitmap's dimensions equal the reported scaled dimensions), the PNG
   codec round-trip (decoded with libpng, orientation pinned), the key name
   table, the launch command-line builder (UTF-16 termination, path slash
-  normalization, argument quoting) and the `lpDesktop` builder (station-
-  qualified form, bare-name fallback, truncation safety).
+  normalization, argument quoting), the `lpDesktop` builder (station-
+  qualified form, bare-name fallback, truncation safety), and the hook's own
+  plumbing: the PE import walker over this process's loaded image (every name
+  it finds, an unreadable range, the budget), the feed protocol with no block
+  present (a no-op, never a crash), the block create/feed/consume round trip,
+  and the two `describe_window` lines' shape.
 - `make smoke` — the interactive driver (`smoke/smoke.c`) spawns
   `wintest.exe`, speaks JSON-RPC over anonymous pipes, checks every tool name
   in `tools/list`, and exercises the surface against `charmap` on the agent
@@ -473,6 +565,20 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   (`d2d`, `d3d11`, `gl`, `vk`, `vid`) render and handle no input at all, so
   they are not part of this leg — `smoke/msglog` covers their message
   conformance.
+- `make smoke-hook` — the same driver with `--check-hook` against
+  `smoke/poll/poll.exe`, the **polling probe**: a Win32-only window that draws
+  from the two paths a posted message cannot reach and handles *no*
+  `WM_KEYDOWN`/`WM_KEYUP`/`WM_MOUSEMOVE`/`WM_MOUSEWHEEL` at all —
+  `GetAsyncKeyState` walks a marker while a key is held, and a crosshair turns
+  by the deltas of the `WM_INPUT` reports it reads with `GetRawInputData`. The
+  leg requires both halves and both controls: a held `w` moves the marker and
+  the probe logs the walks; two mouse moves turn the crosshair and the probe
+  logs the raw reports it read; the probe logs the foreground window it now sees
+  (on this desktop there is none until the hook answers the call); `mode: 1`
+  changes nothing; and the same app
+  relaunched with `hook: 0` runs, is listed, captured, driven and closed while
+  `describe_window` says `hook=none` and still names its APIs. A pixel change
+  here can only have come through the hook.
 - `make msglog` — builds `smoke/msglog/msglog.exe`, the **message-conformance
   probe**. It shows one control of each kind an agent aims at (button, edit,
   slider, list, check, combo) inside a normal frame, subclasses itself and
@@ -522,17 +628,36 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
 
 ## Limitations
 
-- Message-based input (see above): no raw-input apps, no global hotkeys, no
-  system dialogs. Held-key state *is* reachable — `press_keys` posts real
-  `WM_KEYDOWN`/`WM_KEYUP`, and `hold_ms` keeps a key down for as long as asked —
-  but only for the length of the press: an app that samples the keyboard once
-  per frame sees a key held for `hold_ms`, never one held until further notice,
-  unless the agent posts the `WM_KEYDOWN` with `send_message` and the matching
-  `WM_KEYUP` when it lets go. Relative mouse motion (mouse look under
-  `SDL_SetRelativeMouseMode`, DirectInput's relative axes) is not
-  synthesised: `mouse_move` posts absolute client coordinates.
+- Message-based input (see above) reaches an app that reads its queue; the
+  [hook](#hooking-the-input-apis) reaches the two paths beside it. Held-key
+  state *is* reachable both ways — `press_keys` posts real
+  `WM_KEYDOWN`/`WM_KEYUP` and feeds the polled APIs, and `hold_ms` keeps a key
+  down for as long as asked — but only for the length of the press: an app that
+  samples the keyboard once per frame sees a key held for `hold_ms`, never one
+  held until further notice, unless the agent posts the `WM_KEYDOWN` with
+  `send_message` and the matching `WM_KEYUP` when it lets go. Relative mouse
+  motion (`SDL_SetRelativeMouseMode`, DirectInput's relative axes) is
+  synthesised **through the hook**: `mouse_move` feeds the delta from the
+  previous point, and the app reads it as a raw-input report. Without the hook
+  (32-bit, `hook: 0`, an injection that failed) `mouse_move` is absolute client
+  coordinates and nothing turns a view.
+- The hook's own limits: **64-bit targets only** (the DLL is 64-bit; a 32-bit
+  app is refused by name), an API the app resolved once through `GetProcAddress`
+  is out of reach of an import-table patch (`describe_window`'s counts say so),
+  a slot whose page protection cannot be changed is skipped, XInput/DirectInput/
+  COM controllers are not hooked (only the nine user32 APIs above), and nothing
+  wintest did not launch is hooked. An app that registers for raw input *before*
+  the hook lands never says so through it, so the pump posts to the window wintest
+  is driving instead.
+- The `GetForegroundWindow` patch only answers when the desktop has no foreground
+  window at all, so an app still sees the real one everywhere else — but an app
+  that gates input on it gets a window of its own process rather than NULL, which
+  is a change from what it would see on a desktop with no foreground window and
+  no hook.
 - The desktop-wide foreground window cannot be read back from the agent thread
-  (`GetForegroundWindow` returns NULL there); per-thread active/focus state is
+  (`GetForegroundWindow` returns NULL there — and from an app's own thread on that
+  desktop too, measured 2026-12-29, which is why the [hook](#hooking-the-input-apis)
+  patches it); per-thread active/focus state is
   checked with `GetGUIThreadInfo` when the tracked front changes, not every
   tick while it stays the same. `window_state` with `action=front` switches
   which window the desktop keeps active; a z-order reorder from outside the
@@ -557,19 +682,26 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   [ghostdriver](https://github.com/steiner385/ghostdriver) (posts to the
   innermost window under the point) and the
   [Synapse hidden-desktop ADR #741](https://github.com/ChrisRoyse/Synapse/issues/741)
-  (`sendinput_error=5`, station tricks rejected). Raw-input apps remain out of
-  reach for all of them.
+  (`sendinput_error=5`, station tricks rejected). Raw-input apps were out of
+  reach for all of them; wintest reaches them from inside the app instead.
 
 ## Layout
 
 - `src/` — the application: `main.c` (CLI + wiring), `desktop.c` (agent
   thread, desktop lifecycle, launch, enumeration), `winops.c` (window ops),
-  `input.c` (message-based input synthesis), `scale.c` (coordinate scaling),
-  `capture.c` (PrintWindow capture + PNG), `text.c` (text extraction),
-  `rec.c` (the capture recorder), `tools.c` (the MCP tool layer).
+  `input.c` (message-based input synthesis), `hook.c` (the hook's half: the
+  state block, injection, the import detector, the feeds), `scale.c`
+  (coordinate scaling), `capture.c` (PrintWindow capture + PNG), `text.c` (text
+  extraction), `rec.c` (the capture recorder), `tools.c` (the MCP tool layer).
+- `hook/` — the injected DLL and what it shares with the server:
+  `wintest_hook.h` (the ABI: the state block's layout, the block name, the API
+  indices), `wintest_hook.c` (the DLL: the patches, the stubs, the `WM_INPUT`
+  pump), `hookpe.c`/`hookpe.h` (the PE import walker, shared by both binaries —
+  the server reads an app's imports out of its image, the DLL patches its own).
 - `mcpc/` — vendored MCP protocol library.
 - `smoke/` — the end-to-end smoke driver, and the manual-verification targets:
   `anim` (a moving window), `huewin` (a slider that paints the window), `pad`
-  (the SDL2 gamepad game), `gfx/` (the renderers), `msglog/` (the
+  (the SDL2 gamepad game), `gfx/` (the renderers, and `sdlinput`, the SDL input
+  probe), `poll/` (the polling/raw-input probe), `msglog/` (the
   message-conformance probe) and `hangwin/` (the window that never answers).
 - `tst/` — unit tests.

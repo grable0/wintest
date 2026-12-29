@@ -14,6 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The input hook's shared ABI (hook/wintest_hook.h): the block both wintest and
+// the injected DLL read and write. One definition, both sides include it.
+#include "wintest_hook.h"
+
 //NOTE: identical to mcpc's MCPC_C23PTCH_KW1 shims, so whichever header lands
 //NOTE: first in a TU the redefinitions are benign; <stdbool.h> itself would
 //NOTE: clash with mcpc's.
@@ -382,7 +386,8 @@ extern bool wintest_window_shows (HWND hwnd);
 // Store-stub pattern: the created process may show its window through a child).
 // The process exiting first ends the wait early — but only when nothing it
 // spawned is still alive; a launcher that exits right after spawning keeps the
-// wait going. On success *pid_out gets the child pid; 0 = a window of the child
+// wait going. `hook` puts the input hook in the app once its window is up (see
+// wintest_launch_hook); 0 leaves it unhooked and everything else unchanged. On success *pid_out gets the child pid; 0 = a window of the child
 // or of a process it spawned is up (*window_pid_out, when given, says which pid
 // showed it, and *desc_pid_out the first live descendant pid when the child
 // itself is gone), 1 = timed out (the app may simply be slow, or show its window
@@ -395,8 +400,8 @@ extern bool wintest_window_shows (HWND hwnd);
 //NOTE thread (inside its own job), and the job queue is single-slot, so a
 //NOTE second hop would only deadlock-fail.
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
-				 const char* cwd, int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
-				 DWORD* window_pid_out, DWORD* desc_pid_out);
+				 const char* cwd, int wait_ms, int hook, DWORD* pid_out,
+				 DWORD* exit_code_out, DWORD* window_pid_out, DWORD* desc_pid_out);
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).
@@ -504,17 +509,24 @@ extern int wintest_send_message (HWND hwnd, UINT msg, ULONGLONG wp, ULONGLONG lp
 //	(0,0 = top-left of the window's delivered image; see input.c)
 //
 
-extern int wintest_input_move (HWND hwnd, int x, int y);
+// Which path an input call takes. Every input tool takes an optional `mode`.
+enum wintest_input_mode {
+	WINTEST_INPUT_MODE_AUTO = 0,	// post messages, and feed the hook when there is one
+	WINTEST_INPUT_MODE_MESSAGES = 1,	// post messages only: the pre-hook behaviour
+	WINTEST_INPUT_MODE_HOOK = 2	// feed the hook only: no posted message at all
+};
+
+extern int wintest_input_move (HWND hwnd, int x, int y, int mode);
 // *frame_out, when not NULL, receives what a frame point was: the command posted
 // ("WM_CLOSE", "SC_MINIMIZE", ...) for the caption's buttons, or the hit code's
 // name when the point is a gesture wintest does not synthesise. NULL for client
 // points. See wintest_input_click's implementation for why gestures are left
 // alone rather than replayed as WM_NCLBUTTONDOWN.
-extern int wintest_input_click (HWND hwnd, int x, int y, const char* button,
-				int clicks, const char** frame_out);
+extern int wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
+				int mode, const char** frame_out);
 extern int wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2,
-			       const char* button, int duration_ms);
-extern int wintest_input_scroll (HWND hwnd, int delta);	// positive = up, in wheel notches
+			       const char* button, int duration_ms, int mode);
+extern int wintest_input_scroll (HWND hwnd, int delta, int mode);	// positive = up, in wheel notches
 //NOTE: the wheel's delta travels in a *signed 16-bit field* of the message (the
 //NOTE high word of wParam) already multiplied by WHEEL_DELTA (120), so one
 //NOTE message carries at most 32767/120 notches. Past that the product no longer
@@ -525,7 +537,7 @@ extern int wintest_input_scroll (HWND hwnd, int delta);	// positive = up, in whe
 // One type_text call types this many UTF-16 units at most; a longer text is
 // refused whole (wintest_input_type_text returns -2) rather than typed half.
 #define WINTEST_TYPE_CHARS	4096
-extern int wintest_input_type_text (HWND hwnd, const char* text);	// UTF-8
+extern int wintest_input_type_text (HWND hwnd, const char* text, int mode);	// UTF-8
 // Chord: press all keys in order, hold them hold_ms, release in reverse. Key
 // names: modifier and special names (ctrl, alt, shift, win, enter, esc, tab,
 // space, backspace, delete, insert, home, end, pgup, pgdn, arrows, f1..f24) or
@@ -534,7 +546,7 @@ extern int wintest_input_type_text (HWND hwnd, const char* text);	// UTF-8
 // state rather than its events needs a hold long enough to span one of its
 // frames; see WINTEST_KEY_HOLD_MS.
 extern int wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys,
-				     int hold_ms);
+				     int hold_ms, int mode);
 
 // Forget the point the wheel is aimed at (the last point the agent touched in a
 // window): the session's apps are gone, and a recycled top-level handle is not
@@ -559,6 +571,64 @@ extern HWND wintest_hit_test (HWND hwnd, int x, int y, POINT* client_out,
 // The name of a WM_NCHITTEST code ("HTCAPTION", "HTCLOSE", ...), for reports;
 // anything outside the standard vocabulary comes back as a generic phrase.
 extern const char* wintest_hit_name (int code);
+
+
+//
+//	the input hook (hook.c)
+//
+//	wintest injects hook/wintest_hook.dll into the apps it launches; the DLL
+//	patches the user32 input imports it knows (GetAsyncKeyState, GetKeyState,
+//	GetRawInputData, RegisterRawInputDevices, GetRawInputBuffer, GetQueueStatus,
+//	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow) in every loaded module
+//	and reads this process's synthetic state from a shared block named after the
+//	app's pid.
+//	That reaches the paths a posted message cannot: apps that poll key state, apps
+//	that read raw mouse deltas (an FPS in relative mouse mode), apps whose raw
+//	input thread waits on a queue flag nothing posts, and apps that gate raw input
+//	on being the desktop's foreground window — which on a private desktop it never
+//	is.
+//
+
+// How long the injected LoadLibraryW may take before wintest stops waiting for
+// it. The app keeps loading either way; this only bounds the launch.
+#ifndef WINTEST_HOOK_INJECT_MS
+	#define WINTEST_HOOK_INJECT_MS	3000
+#endif
+
+// Create the block for a pid. Called while the child is suspended, so the DLL can
+// open it by its own pid with no race. 0 success, negative failure.
+extern int wintest_hook_block_new (DWORD pid);
+
+// Forget a pid's block: the app is gone, or the session ended with it.
+extern void wintest_hook_drop_pid (DWORD pid);
+extern void wintest_hook_drop_all (void);
+
+// The block's view for a pid, or NULL when the app was not hooked.
+extern struct wintest_hook_abi* wintest_hook_for_pid (DWORD pid);
+
+// Load the hook DLL into a process wintest launched. 0 injected, negative why
+// (-1 no DLL to inject, -2 a 32-bit target, -3 the write or the thread failed,
+// -4 the load did not finish in time). Never a launch failure: the app keeps
+// running and is driven through the message path.
+extern int wintest_hook_inject (HANDLE hproc, DWORD pid);
+
+// The feeds. Each takes the call's mode: WINTEST_INPUT_MODE_MESSAGES skips it,
+// the other two write the block. An app with no block costs one table lookup, so
+// AUTO needs no decision of its own. A key's `down` sets the level and marks the
+// change; a motion is the *delta* raw input wants, which a posted WM_MOUSEMOVE
+// cannot say; buttons are RI_MOUSE_* edges.
+extern void wintest_hook_feed_key (HWND hwnd, int mode, WORD vk, bool down);
+extern void wintest_hook_feed_motion (HWND hwnd, int mode, int dx, int dy);
+extern void wintest_hook_feed_wheel (HWND hwnd, int mode, int notches);
+extern void wintest_hook_feed_button (HWND hwnd, int mode, uint8_t edges);
+
+// The two lines describe_window appends. Both take the running length of the
+// buffer (wintest_append's convention) and append a whole line, or nothing at
+// all: detect says which input APIs the app imports (read out of its images, so
+// it works on an app wintest could not hook), report says whether the hook is in
+// and how often its stubs have fired.
+extern void wintest_hook_detect (DWORD pid, char* out, size_t cap, size_t* n);
+extern void wintest_hook_report (DWORD pid, char* out, size_t cap, size_t* n);
 
 
 //

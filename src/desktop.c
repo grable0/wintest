@@ -737,6 +737,9 @@ wintest_reap_idle (void)
 			wlaunch_n--;
 			wintest_session_unlock ();
 			CloseHandle (job);
+			//NOTE: the hook's block for this app goes with it: the process is
+			//NOTE: gone, and a view left mapped is a leak and a stale feed.
+			wintest_hook_drop_pid (t->root);
 			i--;
 			continue;
 		}
@@ -816,6 +819,9 @@ wintest_session_reset (void)
 	}
 	wlaunch_n = 0;
 	wintest_session_unlock ();
+	//NOTE: the hook's blocks go with the session: their apps are gone, and a feed
+	//NOTE aimed at a recycled pid would be input to a process that is not ours.
+	wintest_hook_drop_all ();
 	//NOTE: the next session's wheel aim is a first again: the remembered point
 	//NOTE belongs to a window that is gone, and its handle may be handed out
 	//NOTE again (see wintest_forget_point).
@@ -1490,6 +1496,7 @@ struct wintest_launch_args {
 	size_t nargs;
 	const char* cwd;
 	int wait_ms;
+	int hook;			// inject the input hook (see hook/wintest_hook.h)
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
 	DWORD window_pid;		// the pid whose window ended the wait (0 before one)
@@ -1573,6 +1580,53 @@ wintest_launch_watch (HANDLE hnd, DWORD pid)
 		return;
 	}
 	wintest_tree_add_watched (pid, hnd);
+}
+
+// Put the input hook in the app, once its window is up.
+//
+//NOTE: after the window, not before: the DLL patches the imports of every module
+//NOTE that is loaded when it runs, and the modules that matter (SDL2, a game's
+//NOTE own DLLs) are loaded on the way to the window. Injecting into a suspended
+//NOTE process would patch almost nothing.
+//
+//NOTE: the pid that gets the hook is the one that owns the window, which is not
+//NOTE always the one CreateProcess made — a launcher, an exec shim or a Store
+//NOTE stub shows its window through a child. The block is created here rather
+//NOTE than at CreateProcess time for the same reason: the DLL opens it by its own
+//NOTE pid when it loads, which is microseconds after this creates it.
+//
+//NOTE: no failure here is a launch failure. An app that cannot be hooked — 32-bit,
+//NOTE access denied, no DLL beside the exe — is still on the desktop, still
+//NOTE screenshottable and still driven through the message path; describe_window
+//NOTE says hook=none.
+static void
+wintest_launch_hook (int hook, DWORD root_pid, HANDLE root_hnd, DWORD window_pid)
+{
+	if (!hook) return;
+	DWORD pid = window_pid ? window_pid : root_pid;
+	HANDLE hnd = root_hnd;
+	if (window_pid && window_pid != root_pid) {
+		hnd = OpenProcess (PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION
+				   | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+				   FALSE, window_pid);
+		if (!hnd) {
+			fprintf (stderr, "wintest: hook: cannot open the window's process "
+				 "pid=%lu (err %lu); it runs unhooked\n",
+				 (unsigned long) window_pid, (unsigned long) GetLastError ());
+			return;
+		}
+	}
+	if (wintest_hook_block_new (pid)) {
+		fprintf (stderr, "wintest: hook: cannot create the state block for pid=%lu; "
+			 "it runs unhooked\n", (unsigned long) pid);
+		if (hnd != root_hnd) CloseHandle (hnd);
+		return;
+	}
+	int rc = wintest_hook_inject (hnd, pid);
+	if (hnd != root_hnd) CloseHandle (hnd);
+	if (rc)
+		fprintf (stderr, "wintest: hook: pid=%lu is not hooked (%d); the message path "
+			 "drives it as before\n", (unsigned long) pid, rc);
 }
 
 
@@ -1748,6 +1802,7 @@ wintest_launch_job (void* arg)
 			//NOTE: it lives; the descendant that showed the window is already
 			//NOTE: watched by the adopt above.
 			wintest_launch_watch (pi.hProcess, pi.dwProcessId);
+			wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, wpid);
 			return 0;
 		}
 		if (WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) {
@@ -1788,6 +1843,7 @@ wintest_launch_job (void* arg)
 		GetWindowThreadProcessId (late, &wpid);
 		la->window_pid = wpid;
 		wintest_launch_watch (pi.hProcess, pi.dwProcessId);
+		wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, wpid);
 		return 0;
 	}
 
@@ -1795,16 +1851,17 @@ wintest_launch_job (void* arg)
 	//NOTE: slow launcher; the caller reports the pid either way, and a slow
 	//NOTE: launcher that never exits is still tracked and watched.
 	wintest_launch_watch (pi.hProcess, pi.dwProcessId);
+	wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, 0);
 	return 1;
 }
 
 
 int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		      int wait_ms, DWORD* pid_out, DWORD* exit_code_out,
+		      int wait_ms, int hook, DWORD* pid_out, DWORD* exit_code_out,
 		      DWORD* window_pid_out, DWORD* desc_pid_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, 0, 0, 0, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, hook, 0, 0, 0, 0 };
 	int rc = wintest_launch_job (&la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
@@ -1863,6 +1920,8 @@ wintest_desktop_cleanup (void)
 		wlaunch[i].job = NULL;
 	}
 	wlaunch_n = 0;
+	//NOTE: the hook's blocks with them: the apps are being closed.
+	wintest_hook_drop_all ();
 	if (wintest_desktop) {
 		CloseDesktop (wintest_desktop);
 		wintest_desktop = NULL;

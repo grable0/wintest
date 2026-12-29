@@ -355,6 +355,22 @@ wintest_mouse_lookup (const char* button)
 	return NULL;
 }
 
+// The RI_MOUSE_* edge a press or a release of this button is, for the raw report
+// the hook delivers: the same flags a driver puts in usButtonFlags.
+static uint8_t
+wintest_button_edges (WPARAM mk, bool down)
+{
+	switch (mk) {
+	case MK_LBUTTON:	return down ? WINTEST_HOOK_RB_LEFT_DOWN
+					: (uint8_t) WINTEST_HOOK_RB_LEFT_UP;
+	case MK_RBUTTON:	return down ? WINTEST_HOOK_RB_RIGHT_DOWN
+					: (uint8_t) WINTEST_HOOK_RB_RIGHT_UP;
+	case MK_MBUTTON:	return down ? WINTEST_HOOK_RB_MIDDLE_DOWN
+					: (uint8_t) WINTEST_HOOK_RB_MIDDLE_UP;
+	default:		return 0;
+	}
+}
+
 // Is (screen) inside hwnd's client area? The frame — title bar, caption
 // buttons, borders — is outside it, and those points are not control clicks: a
 // client WM_LBUTTONDOWN at negative coordinates is a click on nothing, which is
@@ -552,14 +568,34 @@ wintest_forget_point (void)
 	wintest_last_valid = false;
 }
 
+// What the hook needs from a pointer motion: the *delta* from the last point
+// wintest posted in this window, which is what an app reading raw input turns
+// its view by. A posted WM_MOUSEMOVE carries an absolute position and so says
+// nothing to it; this is the difference the two paths exist for.
+static void
+wintest_hook_motion (HWND hwnd, int mode, POINT screen)
+{
+	int dx = 0;
+	int dy = 0;
+	if (wintest_last_valid && wintest_last_hwnd == hwnd) {
+		dx = screen.x - wintest_last_screen.x;
+		dy = screen.y - wintest_last_screen.y;
+	}
+	wintest_hook_feed_motion (hwnd, mode, dx, dy);
+}
+
 
 int
-wintest_input_move (HWND hwnd, int x, int y)
+wintest_input_move (HWND hwnd, int x, int y, int mode)
 {
 	POINT screen;
 	if (!wintest_image_to_screen (hwnd, x, y, &screen)) return -1;
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
+	//NOTE: the hook needs a *delta*, and the only previous point wintest put in
+	//NOTE this window is the one the wheel and the next move are aimed from. An
+	//NOTE app in relative mouse mode turns its view by exactly this.
+	wintest_hook_motion (hwnd, mode, screen);
 	wintest_note_point (hwnd, screen);
 	return wintest_post (t, WM_MOUSEMOVE, 0,
 			     MAKELPARAM (client.x, client.y), "WM_MOUSEMOVE");
@@ -567,7 +603,7 @@ wintest_input_move (HWND hwnd, int x, int y)
 
 
 int
-wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
+wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks, int mode,
 		     const char** frame_out)
 {
 	const struct wintest_mouseent* m = wintest_mouse_lookup (button);
@@ -589,17 +625,21 @@ wintest_input_click (HWND hwnd, int x, int y, const char* button, int clicks,
 	}
 	POINT client;
 	HWND t = wintest_child_at (hwnd, screen, &client);
+	wintest_hook_motion (hwnd, mode, screen);
 	wintest_note_point (hwnd, screen);
 	//NOTE: a click says which control the agent meant: remember it so the
 	//NOTE: keys that follow go there even when the app reports no focus.
 	wintest_note_interaction (hwnd, t);
 	LPARAM lp = MAKELPARAM (client.x, client.y);
+	uint8_t edges = wintest_button_edges (m->mk, true);
 
 	for (int i = 0; i < clicks; i++) {
 		int rc = wintest_post (t, WM_MOUSEMOVE, 0, lp, "WM_MOUSEMOVE");
 		if (rc) return rc;
+		wintest_hook_feed_button (hwnd, mode, edges);
 		if ((rc = wintest_post (t, m->down_msg, m->mk, lp, "mouse down"))) return rc;
 		Sleep (WINTEST_CLICK_DOWN_MS);
+		wintest_hook_feed_button (hwnd, mode, wintest_button_edges (m->mk, false));
 		if ((rc = wintest_post (t, m->up_msg, 0, lp, "mouse up"))) return rc;
 		if (i + 1 < clicks) Sleep (WINTEST_CLICK_GAP_MS);
 	}
@@ -618,6 +658,7 @@ struct wintest_drag_args {
 	POINT to_screen;
 	const struct wintest_mouseent* m;
 	int duration_ms;
+	int mode;
 };
 
 static int
@@ -627,6 +668,10 @@ wintest_drag_act (void* arg)
 	POINT from_client;
 	HWND src = wintest_child_at (a->hwnd, a->from_screen, &from_client);
 	LPARAM flp = MAKELPARAM (from_client.x, from_client.y);
+	//NOTE: the drag is a motion to the press point (fed by the caller) and then
+	//NOTE: the gesture itself: the hook gets the same two things.
+	wintest_hook_feed_button (a->hwnd, a->mode,
+				  wintest_button_edges (a->m->mk, true));
 
 	int rc = wintest_post (src, WM_MOUSEMOVE, 0, flp, "WM_MOUSEMOVE");
 	if (rc) return rc;
@@ -643,11 +688,17 @@ wintest_drag_act (void* arg)
 	int steps = a->duration_ms / WINTEST_DRAG_STEP_MS;
 	if (steps < 4) steps = 4;
 	if (steps > 64) steps = 64;
+	POINT prev = a->from_screen;
 	for (int i = 1; i <= steps && !rc; i++) {
 		POINT screen;
 		screen.x = a->from_screen.x + (a->to_screen.x - a->from_screen.x) * i / steps;
 		screen.y = a->from_screen.y + (a->to_screen.y - a->from_screen.y) * i / steps;
 		ScreenToClient (src, &screen);
+		//NOTE: the hook wants the per-step delta, so a drag reads as a drag
+		//NOTE and not as one jump to the far end.
+		wintest_hook_feed_motion (a->hwnd, a->mode,
+					  screen.x - prev.x, screen.y - prev.y);
+		prev = screen;
 		rc = wintest_post (src, WM_MOUSEMOVE, a->m->mk,
 				   MAKELPARAM (screen.x, screen.y), "WM_MOUSEMOVE");
 		Sleep (WINTEST_DRAG_STEP_MS);
@@ -657,6 +708,8 @@ wintest_drag_act (void* arg)
 
 	POINT end = a->to_screen;
 	ScreenToClient (src, &end);
+	wintest_hook_feed_button (a->hwnd, a->mode,
+				  wintest_button_edges (a->m->mk, false));
 	rc = wintest_post (src, a->m->up_msg, 0,
 			   MAKELPARAM (end.x, end.y), "mouse up");
 	if (a->m->mk == MK_RBUTTON && !rc)
@@ -668,18 +721,19 @@ wintest_drag_act (void* arg)
 
 int
 wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2, const char* button,
-		    int duration_ms)
+		    int duration_ms, int mode)
 {
 	const struct wintest_mouseent* m = wintest_mouse_lookup (button);
 	if (!m) return -1;
 	if (duration_ms < 32) duration_ms = 32;
 	if (duration_ms > 5000) duration_ms = 5000;
-	struct wintest_drag_args a = { hwnd, { 0 }, { 0 }, m, duration_ms };
+	struct wintest_drag_args a = { hwnd, { 0 }, { 0 }, m, duration_ms, mode };
 	if (!wintest_image_to_screen (hwnd, x1, y1, &a.from_screen)) return -1;
 	if (!wintest_image_to_screen (hwnd, x2, y2, &a.to_screen)) return -1;
 
 	POINT from_client;
 	HWND src = wintest_child_at (hwnd, a.from_screen, &from_client);
+	wintest_hook_motion (hwnd, mode, a.from_screen);
 	wintest_note_point (hwnd, a.from_screen);
 	//NOTE: the press point's child is what the agent grabbed: remember it for
 	//NOTE: the keys that may follow (see wintest_note_interaction).
@@ -689,7 +743,7 @@ wintest_input_drag (HWND hwnd, int x1, int y1, int x2, int y2, const char* butto
 
 
 int
-wintest_input_scroll (HWND hwnd, int delta)
+wintest_input_scroll (HWND hwnd, int delta, int mode)
 {
 	if (!delta) return 0;
 	// The wheel lands where the pointer would be — the last point the agent
@@ -730,6 +784,7 @@ wintest_input_scroll (HWND hwnd, int delta)
 	//NOTE says so, so the schema and the code agree.
 	if (delta > WINTEST_WHEEL_MAX) delta = WINTEST_WHEEL_MAX;
 	if (delta < -WINTEST_WHEEL_MAX) delta = -WINTEST_WHEEL_MAX;
+	wintest_hook_feed_wheel (hwnd, mode, delta);
 	DWORD data = (DWORD) ((INT) delta * WHEEL_DELTA);
 	return wintest_post (target, WM_MOUSEWHEEL,
 			     (WPARAM) (data << 16),
@@ -738,7 +793,7 @@ wintest_input_scroll (HWND hwnd, int delta)
 
 
 int
-wintest_input_type_text (HWND hwnd, const char* text)
+wintest_input_type_text (HWND hwnd, const char* text, int mode)
 {
 	if (!text || !*text) return 0;
 	wchar_t wbuf[WINTEST_TYPE_CHARS];
@@ -769,6 +824,15 @@ wintest_input_type_text (HWND hwnd, const char* text)
 		//NOTE WM_CHAR's wParam is a 16-bit character code.
 		int rc = wintest_post_char (target, wbuf[i]);
 		if (rc) return rc;
+		//NOTE: a character stands for the key that made it, so a polling app
+		//NOTE sees that key go down and up: without this, type_text is
+		//NOTE invisible to anything that reads key state rather than text.
+		WORD vk = (WORD) VkKeyScanExW (wbuf[i], GetKeyboardLayout (0)) & 0xFF;
+		if (vk && vk != 0xFF) {
+			if (vk >= 'a' && vk <= 'z') vk = (WORD) toupper ((int) vk);
+			wintest_hook_feed_key (hwnd, mode, vk, true);
+			wintest_hook_feed_key (hwnd, mode, vk, false);
+		}
 		Sleep (WINTEST_CHAR_GAP_MS);	//NOTE: let text controls interleave naturally.
 	}
 	return 0;
@@ -778,10 +842,11 @@ wintest_input_type_text (HWND hwnd, const char* text)
 struct wintest_keys_args {
 	WORD vk[WINTEST_MAX_CHORD_KEYS];
 	size_t n;
+	HWND target;			// the window the messages go to
 };
 
 static int
-wintest_keys_act (HWND target, const struct wintest_keys_args* a, int hold_ms)
+wintest_keys_act (HWND hwnd, const struct wintest_keys_args* a, int hold_ms, int mode)
 {
 	int rc = 0;
 	//NOTE: every key goes as a key — WM_KEYDOWN, the hold, WM_KEYUP. The
@@ -792,22 +857,29 @@ wintest_keys_act (HWND target, const struct wintest_keys_args* a, int hold_ms)
 	//NOTE games) saw no key at all in a WM_CHAR-only press, because a character
 	//NOTE carries no key state: measured with a raycast game that walked on a
 	//NOTE held WM_KEYDOWN and not once on the old WM_CHAR tap.
+	//NOTE: the whole chord goes to the hook as held state for the same span, so
+	//NOTE an app that polls GetAsyncKeyState sees the chord down for hold_ms —
+	//NOTE which is the only way a posted message can ever reach it.
+	for (size_t i = 0; i < a->n; i++)
+		wintest_hook_feed_key (hwnd, mode, a->vk[i], true);
 	for (size_t i = 0; i < a->n && !rc; i++)		// press in order
-		rc = wintest_post_key (target, a->vk[i], true);
+		rc = wintest_post_key (a->target, a->vk[i], true);
 	Sleep (hold_ms > 0 ? hold_ms : WINTEST_KEY_HOLD_MS);
-	for (ssize_t i = (ssize_t) a->n - 1; i >= 0 && !rc; i--)	// release in reverse
-		rc = wintest_post_key (target, a->vk[i], false);
+	for (ssize_t i = (ssize_t) a->n - 1; i >= 0 && !rc; i--) {	// release in reverse
+		wintest_hook_feed_key (hwnd, mode, a->vk[i], false);
+		rc = wintest_post_key (a->target, a->vk[i], false);
+	}
 	return rc;
 }
 
 int
-wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys, int hold_ms)
+wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys, int hold_ms,
+			  int mode)
 {
 	if (!keys || !nkeys) return -1;
 	if (nkeys > WINTEST_MAX_CHORD_KEYS) nkeys = WINTEST_MAX_CHORD_KEYS;
 	if (hold_ms > WINTEST_HOLD_MAX_MS) hold_ms = WINTEST_HOLD_MAX_MS;
-	struct wintest_keys_args a = { { 0 }, 0 };
-	HWND target = wintest_key_target (hwnd);
+	struct wintest_keys_args a = { { 0 }, 0, wintest_key_target (hwnd) };
 	for (size_t i = 0; i < nkeys; i++) {
 		bool unicode = false;
 		WORD vk = wintest_key_lookup (keys[i], &unicode);
@@ -832,5 +904,5 @@ wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys, int 
 		a.vk[a.n++] = vk;
 	}
 	if (!a.n) return -1;
-	return wintest_keys_act (target, &a, hold_ms);
+	return wintest_keys_act (hwnd, &a, hold_ms, mode);
 }
