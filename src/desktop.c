@@ -1605,12 +1605,37 @@ wintest_launch_job (void* arg)
 	//NOTE: lpDesktop is non-const in the SDK; we never write through it. The
 	//NOTE: station-qualified name leaves no resolution ambiguity.
 	si.lpDesktop = (LPWSTR) wintest_lp_desktop;
+	//NOTE: the child's stdio go to NUL, and the handles are inherited only for
+	//NOTE this. The server's own stdout *is* the JSON-RPC stream: an app that
+	//NOTE prints there puts its text where a response is expected, and the
+	//NOTE client reads "wintest: myapp: hello" as a malformed reply (measured
+	//NOTE 2026-12-29 with smoke/gfx/sdlinput.exe, whose log lines came back as
+	//NOTE the answer to list_windows). An app that wants to say something says
+	//NOTE it in a file or on the agent desktop, not in the protocol.
+	//NOTE: bInheritHandles is TRUE only because STARTF_USESTDHANDLES needs the
+	//NOTE three handles below to be inheritable; nothing else is marked, and
+	//NOTE the protocol pipe ends are not (a caller that marks them its own
+	//NOTE business, and the child's stdio are NUL either way).
+	HANDLE nul = CreateFileW (L"NUL:", GENERIC_READ | GENERIC_WRITE,
+				  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+				  OPEN_EXISTING, 0, NULL);
+	BOOL inherit = FALSE;
+	if (nul != INVALID_HANDLE_VALUE) {
+		si.hStdInput = nul;
+		si.hStdOutput = nul;
+		si.hStdError = nul;
+		si.dwFlags |= STARTF_USESTDHANDLES;
+		SetHandleInformation (nul, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+		inherit = TRUE;
+	}
 	PROCESS_INFORMATION pi = { 0 };
 	//NOTE: called from the agent thread, so the child and its primary thread
 	//NOTE: inherit the agent desktop — that is the whole point. Created suspended:
 	//NOTE: the job assignment below must land before the first process it spawns.
-	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, FALSE, CREATE_SUSPENDED,
+	BOOL ok = CreateProcessW (NULL, wcmd, NULL, NULL, inherit, CREATE_SUSPENDED,
 				  NULL, wcwd, &si, &pi);
+	if (nul != INVALID_HANDLE_VALUE)
+		CloseHandle (nul);
 	if (!ok) {
 		DWORD err = GetLastError ();
 		//NOTE: the command line in the message: "file not found" is only

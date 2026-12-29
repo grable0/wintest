@@ -294,7 +294,7 @@ main (int argc, char** argv)
 	SDL_Window* win = SDL_CreateWindow ("gfx - sdl input",
 					    SDL_WINDOWPOS_CENTERED,
 					    SDL_WINDOWPOS_CENTERED, w, h,
-					    SDL_WINDOW_SHOWN);
+					    SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
 	if (!win) {
 		logf ("SDL_CreateWindow FAILED: %s", SDL_GetError ());
 		return 1;
