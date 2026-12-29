@@ -338,14 +338,16 @@ reach them:
 
 So `launch` **injects a hook** into the app once its window is up:
 `hook/wintest_hook.dll` walks every loaded module's import table and patches the
-slots of twelve user32 APIs — `GetAsyncKeyState`, `GetKeyState`,
+slots of sixteen user32 APIs — `GetAsyncKeyState`, `GetKeyState`,
 `GetRawInputData`, `RegisterRawInputDevices`, `GetRawInputBuffer`,
 `GetQueueStatus`, `MsgWaitForMultipleObjects`, `MsgWaitForMultipleObjectsEx`,
-`GetForegroundWindow`, `ClipCursor`, `SetCursorPos`,
-`ShowCursor` — to wintest's stubs. The stubs
-answer from a shared state block (`Local\wintest_hook_<pid>`, mapped into the
-app) and fall through to the real API when there is nothing synthetic pending, so
-an idle hook is invisible. Input tools feed that block:
+`GetForegroundWindow`, `ClipCursor`, `SetCursorPos`, `ShowCursor`, `GetCursorPos`,
+`GetClipCursor`, `GetKeyboardState`, `SetKeyboardState` — to wintest's stubs. The
+stubs answer from a shared state block (`Local\wintest_hook_<pid>`, mapped into
+the app) and fall through to the real API when there is nothing synthetic
+pending, so an idle hook is invisible — with the cursor and keyboard-state calls
+as the exception, which answer from a cursor and keyboard of the app's own (see
+below). Input tools feed that block:
 
 - `press_keys`/`type_text` fill the key-state table (down/up per key, the same
   `hold_ms` the posted messages use), which the polled APIs report;
@@ -372,19 +374,31 @@ it, and each was found by measuring an app that would not move:
   thread's own active window when the desktop has none, which is what such an app
   would see on a visible desktop; when there is a real foreground window the call
   passes straight through.
-- **`ClipCursor`, `SetCursorPos`, `ShowCursor`** — the three calls that are *not*
-  passed on but **swallowed**, because focus is what an app acts on and an app
-  that believes it has focus in relative mouse mode takes control of the cursor.
-  The clip rectangle `ClipCursor` sets is **session** state, not desktop state:
-  measured 2026-12-29, a process on the user's own desktop — calling nothing
-  itself — read a 1x1 rectangle at the cursor's position while an SDL app on the
-  agent desktop was in relative mode. The user's real mouse was theirs no longer.
-  `SetCursorPos` is the warp half of the same trick and `ShowCursor` hides it.
-  None of the three is worth anything to an app here (the agent desktop shows no
-  cursor and `GetCursorPos` reads 0,0 from inside it — the probe logs both), so
-  they are counted, shown in `describe_window`, and stopped. **Hooking an app is
-  therefore also what keeps a hooked app from capturing the user's cursor**; an
-  app launched with `hook: 0` is not protected.
+- **The cursor — virtualised, not swallowed.** Focus is what an app acts on, and
+  an app that believes it has focus in relative mouse mode takes control of the
+  cursor. The clip rectangle `ClipCursor` sets is **session** state, not desktop
+  state: measured 2026-12-29, a process on the user's own desktop — calling
+  nothing itself — read a 1x1 rectangle at the cursor's position while an SDL app
+  on the agent desktop was in relative mode. The user's real mouse was theirs no
+  longer. And there is nothing honest to answer the reads with either: there is
+  no per-desktop cursor in Windows, and `GetCursorPos` from inside an app here
+  answers 0,0 — outside every window. So the app is given a **cursor of its own**:
+  the six cursor calls (`ClipCursor`, `SetCursorPos`, `ShowCursor`, `GetCursorPos`,
+  `GetClipCursor`, counted in `describe_window`) are answered from a virtual
+  cursor in the block — position, clip and `ShowCursor`'s counter — and never
+  passed on. `mouse_move`/`mouse_click`/`mouse_drag` publish the same screen
+  point the posted message is derived from, so the cursor and the messages can
+  never disagree; the app's own `SetCursorPos`/`ClipCursor` move it between
+  feeds; the user's cursor is untouched, and **hooking an app is what keeps a
+  hooked app from capturing it** — an app launched with `hook: 0` is not
+  protected.
+- **The keyboard's state — the agent's keys only.** `GetAsyncKeyState`,
+  `GetKeyState`, `GetKeyboardState` and `SetKeyboardState` answer from the block
+  alone: the machine's physical keyboard is not what an app on a desktop the user
+  is not sitting at should read. The bits follow the documented meanings per API
+  — bit 15 "down" in both state reads, bit 0 "changed since the last call" for
+  `GetAsyncKeyState` and **consumed on the read** (an edge fires once), and
+  `GetKeyState`'s toggle bit stays 0.
 
 The injection is **on by default** and never fails a launch: an app that cannot
 be hooked (32-bit, access denied, a DLL that will not load) keeps running and is
@@ -399,7 +413,7 @@ with:
 
 ```
 input: apis=SDL_GetKeyboardState GetAsyncKeyState GetKeyState GetRawInputData RegisterRawInputDevices SetWindowsHookExW SDL2.dll
-input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 rawbuf=0 qstatus=0 msgwait=0 msgwaitex=0 foreground=57 clip=50 curpos=0 show=0
+input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 rawbuf=0 qstatus=0 msgwait=0 msgwaitex=0 foreground=57 clip=50 curpos=0 show=0 getcur=52 getclip=50 kbstate=0 setkb=0
 ```
 
 `apis=` is read out of the app's own images (it says something even for an app
@@ -407,7 +421,8 @@ wintest could not hook, and names the DLLs that say how it takes input: `SDL2`,
 `xinput`, `dinput8`); `hook=` is the hook's own state — whether the patches are
 in, what the app registered for through them (`registered=mk`), and how many
 times each stub has been called (`async`, `keystate`, `raw`, `reg`, `rawbuf`,
-`qstatus`, `msgwait`, `msgwaitex`, `foreground`, `clip`, `curpos`, `show`). The
+`qstatus`, `msgwait`, `msgwaitex`, `foreground`, `clip`, `curpos`, `show`,
+`getcur`, `getclip`, `kbstate`, `setkb`). The
 counts are the point: patches
 in, the app plainly polls, nothing fired means an API the app resolved once through
 `GetProcAddress`, which no import-table patch can reach, and the line says so.
@@ -587,10 +602,15 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   `GetAsyncKeyState` walks a marker while a key is held, and a crosshair turns
   by the deltas of the `WM_INPUT` reports it reads with `GetRawInputData`. The
   leg requires both halves and both controls: a held `w` moves the marker and
-  the probe logs the walks; two mouse moves turn the crosshair and the probe
-  logs the raw reports it read; the probe logs the foreground window it now sees
-  (on this desktop there is none until the hook answers the call) and the cursor
-  state it sees from inside the app — position and any clip in force; `mode: 1`
+  the probe logs the walks — under the documented `& 0x8000` idiom, and logging
+  the key's own down/up edges so a mapping that reads a released key as down
+  fails the leg; two mouse moves turn the crosshair and the probe logs the raw
+  reports it read; the probe logs the foreground window it now sees (on this
+  desktop there is none until the hook answers the call); the **virtual cursor**
+  reads from inside the app sit inside its client area and move with the deltas
+  wintest fed; the probe's own `ClipCursor`/`GetClipCursor` round-trip reads back
+  what it set; `describe_window`'s `getcur=`/`getclip=`/`clip=` counts rose;
+  `mode: 1`
   changes nothing; and the same app
   relaunched with `hook: 0` runs, is listed, captured, driven and closed while
   `describe_window` says `hook=none` and still names its APIs. A pixel change
@@ -661,22 +681,30 @@ line plus the `lpDesktop` it targeted, so the next occurrence identifies itself.
   app is refused by name), an API the app resolved once through `GetProcAddress`
   is out of reach of an import-table patch (`describe_window`'s counts say so),
   a slot whose page protection cannot be changed is skipped, XInput/DirectInput/
-  COM controllers are not hooked (only the twelve user32 APIs above), and nothing
+  COM controllers are not hooked (only the sixteen user32 APIs above), and nothing
   wintest did not launch is hooked. An app that registers for raw input *before*
   the hook lands never says so through it, so the pump posts to the window wintest
   is driving instead.
-- The cursor calls are swallowed, so an app that warps or clips the cursor sees a
-  success and no movement — which costs nothing here (the agent desktop has no
-  cursor and `GetCursorPos` reads 0,0 inside it) but is a difference from a visible
-  desktop, and an app that resolved `ClipCursor` once through `GetProcAddress` is
-  past an import-table patch like every other hooked API. An app launched with
+- The **keyboard layout is not virtualisable**: `TranslateMessage` converts a VK
+  to a character *inside* user32, not through an import slot, so an app's own
+  character generation keeps using the machine's layout — on a non-US layout a
+  letter can still come out wrong no matter what is hooked. `send_message`
+  posting `WM_CHAR` is the escape hatch (wintest posting characters itself was
+  removed in 2419827: a posted character alone broke apps that read held keys).
+- The cursor is **virtual, not the session's**: an app that warps or clips the
+  cursor moves its own virtual cursor — coherent with the posted messages and
+  with `GetCursorPos`, but a difference from a visible desktop's cursor in that
+  the user's real cursor never feeds it (it does not reach the agent desktop).
+  An app that resolved `ClipCursor` once through `GetProcAddress` is past an
+  import-table patch like every other hooked API. An app launched with
   `hook: 0` is **not** protected: a relative-mouse app there can still clip the
-  cursor the user is moving, which is what the swallow exists to prevent.
-- Nothing in wintest touches the cursor itself — no `SetCursorPos`, `ClipCursor`,
-  `ShowCursor`, `SendInput` or `mouse_event` anywhere in it, input being posted
-  messages and hook-fed state only — so there is no cursor state of wintest's to
-  release when an app exits. What an app asked the cursor for is stopped at the
-  call, in the app's own process, and dies with it.
+  cursor the user is moving, which is what the virtual cursor exists to prevent.
+- Nothing in wintest touches the host's cursor or keyboard — no `SetCursorPos`,
+  `ClipCursor`, `ShowCursor`, `SendInput` or `mouse_event` anywhere in it, input
+  being posted messages and hook-fed state only — so there is no cursor state of
+  wintest's to release when an app exits, and the virtual cursor dies with the
+  app that owns it. What an app asked the cursor for is answered in the app's own
+  process and never reaches the machine the user is sitting at.
 - The `GetForegroundWindow` patch only answers when the desktop has no foreground
   window at all, so an app still sees the real one everywhere else — but an app
   that gates input on it gets a window of its own process rather than NULL, which

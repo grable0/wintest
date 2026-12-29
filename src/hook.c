@@ -151,6 +151,9 @@ wintest_hook_block_new (DWORD pid)
 	memset (b, 0, sizeof *b);
 	b->magic = WINTEST_HOOK_MAGIC;
 	b->abi = WINTEST_HOOK_ABI;
+	//NOTE: ShowCursor's counter starts at 1, the cursor shown — the state a fresh
+	//NOTE desktop's app would find, and 0 would read as "hidden once too often".
+	b->show_count = 1;
 	wintest_hooks[wintest_hook_n].pid = pid;
 	wintest_hooks[wintest_hook_n].view = view;
 	wintest_hooks[wintest_hook_n].map = map;
@@ -433,6 +436,40 @@ wintest_hook_feed_button (HWND hwnd, int mode, uint8_t edges)
 	wintest_hook_end (b);
 }
 
+// The virtual cursor's position: what GetCursorPos answers from inside the app.
+// `screen` is the same agent-desktop screen point the posted pointer message is
+// derived from (wintest_hook_motion has both), so the cursor and the messages can
+// never disagree — one coherent cursor. wintest re-anchors here on every pointer
+// primitive; the app's own SetCursorPos moves the cursor between feeds. mode 1
+// leaves the app entirely alone, like every feed.
+void
+wintest_hook_set_cursor (HWND hwnd, int mode, POINT screen)
+{
+	if (!wintest_hook_feed_ok (mode) || !hwnd) return;
+	DWORD pid = 0;
+	GetWindowThreadProcessId (hwnd, &pid);
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	if (!b) return;
+	wintest_hook_begin (b);
+	//NOTE: clamped into the app's virtual clip, the way the OS clamps a cursor
+	//NOTE move into a clip: wintest's pointer and the app's own ClipCursor then
+	//NOTE agree on one rectangle. The agent's points are inside the window they
+	//NOTE were computed from, so this only bites an app that clips to something
+	//NOTE smaller than the window.
+	int32_t x = (int32_t) screen.x;
+	int32_t y = (int32_t) screen.y;
+	if (b->has_clip) {
+		if (x < b->vclip_left) x = b->vclip_left;
+		if (x > b->vclip_right - 1) x = b->vclip_right - 1;
+		if (y < b->vclip_top) y = b->vclip_top;
+		if (y > b->vclip_bottom - 1) y = b->vclip_bottom - 1;
+	}
+	b->vx = x;
+	b->vy = y;
+	b->has_v = 1;
+	wintest_hook_end (b);
+}
+
 
 //
 //	the report describe_window prints
@@ -619,7 +656,7 @@ wintest_hook_report (DWORD pid, char* out, size_t cap, size_t* n)
 	//NOTE of them for the same reason (no link between the two binaries).
 	static const char* const shortnames[WINTEST_HOOK_NCOUNTS] = {
 		"async", "keystate", "raw", "reg", "rawbuf", "qstatus", "msgwait", "msgwaitex",
-		"foreground", "clip", "curpos", "show",
+		"foreground", "clip", "curpos", "show", "getcur", "getclip", "kbstate", "setkb",
 	};
 	k = wintest_append (out, cap, k,
 			    "input: hook=alive modules=%u registered=%s counts",

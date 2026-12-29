@@ -68,6 +68,10 @@ static const char* const wintest_hook_apis[WINTEST_HOOK_NCOUNTS] = {
 	"ClipCursor",
 	"SetCursorPos",
 	"ShowCursor",
+	"GetCursorPos",
+	"GetClipCursor",
+	"GetKeyboardState",
+	"SetKeyboardState",
 };
 
 static void
@@ -195,46 +199,62 @@ wintest_hook_write_end (struct wintest_hook_abi* b)
 //	the stubs
 //
 
-// The synthetic bits of a key state: bit 0x01 is "down", 0x80 "changed since the
-// last feed" — which is what the real API's 0x8000 toggle bit means to a poller.
+// The two key-state reads, split because the SDK gives their bits different
+// meanings: bit 15 is "down" in both, but bit 0 is "changed since the last call"
+// for GetAsyncKeyState (consumed on the read, so an app acting on an edge fires
+// once) and a toggle for GetKeyState, which a virtual keyboard has no use for —
+// its CapsLock is off, so that bit stays 0. Both are answered from the block
+// alone: the real API's answer would be the machine's physical keyboard, which
+// the agent never typed (the keyboard's version of not letting the host cursor
+// through), so there is no fall-through here.
+//NOTE: the old single mapping put the block's 0x80 bit into result bit 0x8000
+//NOTE for both APIs, which read a *released* key as down forever and never
+//NOTE consumed the edge; a probe polling the documented & 1 idiom happened to
+//NOTE pass over it.
 static SHORT
-wintest_hook_keybits (uint8_t ks, SHORT real)
+wintest_hook_async_bits (struct wintest_hook_abi* b, int vk, uint8_t ks)
 {
-	if (ks & 0x01) real |= 1;
-	if (ks & 0x80) real |= (SHORT) 0x8000;
-	return real;
+	SHORT r = 0;
+	if (ks & 0x01) r |= (SHORT) 0x8000;
+	if (ks & 0x80) {
+		r |= 1;
+		//NOTE: consumed under the writer's lock: one reader gets the edge, and
+		//NOTE a poller that asks again sees a level, not a repeating change.
+		wintest_hook_write_begin (b);
+		b->key_state[(unsigned) vk] &= (uint8_t) ~0x80;
+		wintest_hook_write_end (b);
+	}
+	return r;
 }
 
-typedef SHORT (WINAPI *wintest_hook_getstate_t) (int vk);
+//NOTE: no saved-real typedef for the two key-state reads: they are answered from
+//NOTE the block alone now (see above), so there is nothing to fall through to.
 
 static SHORT WINAPI
 wintest_hook_async (int vk)
 {
 	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
-	InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_ASYNC]);
-	SHORT r = wintest_real[WINTEST_HOOK_ASYNC]
-		  ? ((wintest_hook_getstate_t) wintest_real[WINTEST_HOOK_ASYNC]) (vk) : 0;
-	if (!b || (unsigned) vk >= (unsigned) sizeof b->key_state) return r;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_ASYNC]);
+	if (!b || (unsigned) vk >= (unsigned) sizeof b->key_state) return 0;
 	struct wintest_hook_abi snap;
 	uint32_t seq;
 	wintest_hook_snap (&snap, &seq);
-	return wintest_hook_keybits (snap.key_state[(unsigned) vk], r);
+	return wintest_hook_async_bits (b, vk, snap.key_state[(unsigned) vk]);
 }
 
 static SHORT WINAPI
 wintest_hook_keystate (int vk)
 {
 	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
-	InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_KEYSTATE]);
-	SHORT r = wintest_real[WINTEST_HOOK_KEYSTATE]
-		  ? ((wintest_hook_getstate_t) wintest_real[WINTEST_HOOK_KEYSTATE]) (vk) : 0;
-	if (!b || (unsigned) vk >= (unsigned) sizeof b->key_state) return r;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_KEYSTATE]);
+	if (!b || (unsigned) vk >= (unsigned) sizeof b->key_state) return 0;
 	struct wintest_hook_abi snap;
 	uint32_t seq;
 	wintest_hook_snap (&snap, &seq);
-	//NOTE: GetKeyState's low-order byte is the key's state, the same shape as
-	//NOTE GetAsyncKeyState's, so the same bits land in the same place.
-	return wintest_hook_keybits (snap.key_state[(unsigned) vk], r);
+	SHORT r = 0;
+	if (snap.key_state[(unsigned) vk] & 0x01) r |= (SHORT) 0x8000;
+	//NOTE: bit 0 stays 0: wintest has no toggle model (see above).
+	return r;
 }
 
 typedef UINT (WINAPI *wintest_hook_rawdata_t) (HANDLE, UINT, LPVOID, UINT*, UINT);
@@ -549,26 +569,97 @@ wintest_hook_getforeground (void)
 	return pid == (DWORD) GetCurrentProcessId () ? gi.hwndActive : NULL;
 }
 
-// The three cursor calls, and the only three the hook answers instead of passing
+// The cursor's six calls, and the only six the hook answers instead of passing
 // on. Measured 2026-12-29: the clip rectangle ClipCursor sets is session state, so
 // an app on the agent desktop clips the cursor the user is moving — a process on
 // the user's own desktop, calling nothing itself, read a 1x1 rectangle at the
 // cursor's position while an SDL app here was in relative mouse mode. SetCursorPos
-// is the same story for the warp half: it moves the user's cursor to where an app
-// on a desktop with no cursor thinks the cursor is. ShowCursor would hide it.
+// is the same story for the warp half. And there is nothing honest to pass the
+// reads through to either: there is no per-desktop cursor in Windows, GetCursorPos
+// answers 0,0 from an app here (the call requires the input desktop to be the
+// current one), and a session clip is not this app's to see.
 //
-// None of the three is worth anything to the app here: the agent desktop shows no
-// cursor, GetCursorPos reads whatever that desktop keeps, and the app is fed
-// deltas through the raw path. So they are counted — describe_window says what an
-// app asked for — and stopped.
+// So the hook keeps a *virtual cursor* for the app — the position, the clip and
+// ShowCursor's counter, all in the block — that wintest anchors on every pointer
+// primitive (src/hook.c's wintest_hook_set_cursor publishes the same screen point
+// a posted WM_MOUSEMOVE is derived from, so the two paths never disagree), the
+// app's own SetCursorPos/ClipCursor move between feeds, and nothing about it can
+// reach the machine the user is sitting at. The counts say what an app asked for.
+
+// The seed position for a cursor nobody has placed yet: the client-area centre of
+// the window wintest is driving, or its window rect when the client is unknown,
+// or the calling thread's active window after that. An app that asks before the
+// first primitive lands still gets "somewhere inside the window", which is what
+// a consistent cursor needs more than 0,0 (which is outside every frame).
+static bool
+wintest_hook_seed (POINT* out)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	HWND t = b ? (HWND) (uintptr_t) b->target : NULL;
+	if (t && !IsWindow (t)) t = NULL;
+	if (!t) {
+		GUITHREADINFO gi = { 0 };
+		gi.cbSize = sizeof gi;
+		if (GetGUIThreadInfo (GetCurrentThreadId (), &gi)) t = gi.hwndActive;
+	}
+	if (!t || !IsWindow (t)) return false;
+	RECT rc;
+	if (GetClientRect (t, &rc) && !IsRectEmpty (&rc)) {
+		POINT o = { 0, 0 };
+		ClientToScreen (t, &o);
+		out->x = (int) o.x + (rc.left + rc.right) / 2;
+		out->y = (int) o.y + (rc.top + rc.bottom) / 2;
+		return true;
+	}
+	if (GetWindowRect (t, &rc) && !IsRectEmpty (&rc)) {
+		out->x = (rc.left + rc.right) / 2;
+		out->y = (rc.top + rc.bottom) / 2;
+		return true;
+	}
+	return false;
+}
+
+// Clamp a position into the virtual clip, the way the OS clamps into the session
+// one ("if the new coordinates are not within the screen rectangle set by the
+// most recent ClipCursor call, the system automatically adjusts").
+static void
+wintest_hook_clamp (int32_t* x, int32_t* y, const struct wintest_hook_abi* s)
+{
+	if (!s->has_clip) return;
+	if (*x < s->vclip_left) *x = s->vclip_left;
+	if (*x > s->vclip_right - 1) *x = s->vclip_right - 1;
+	if (*y < s->vclip_top) *y = s->vclip_top;
+	if (*y > s->vclip_bottom - 1) *y = s->vclip_bottom - 1;
+}
+
 typedef BOOL (WINAPI *wintest_hook_clipcursor_t) (const RECT*);
 
 static BOOL WINAPI
 wintest_hook_clipcursor (const RECT* rc)
 {
 	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
-	(void) rc;
 	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPCURSOR]);
+	if (!b) return TRUE;
+	if (!rc) {
+		b->has_clip = 0;
+		return TRUE;
+	}
+	b->vclip_left = rc->left;
+	b->vclip_top = rc->top;
+	b->vclip_right = rc->right;
+	b->vclip_bottom = rc->bottom;
+	b->has_clip = 1;
+	//NOTE: the current position is clamped into the new clip, as the OS does when
+	//NOTE a clip closes in around the cursor.
+	int32_t x = b->vx;
+	int32_t y = b->vy;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	wintest_hook_clamp (&x, &y, &snap);
+	b->vx = x;
+	b->vy = y;
+	b->has_v = 1;
 	return TRUE;
 }
 
@@ -578,9 +669,15 @@ static BOOL WINAPI
 wintest_hook_setcursorpos (int x, int y)
 {
 	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
-	(void) x;
-	(void) y;
 	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SETCURSORPOS]);
+	if (!b) return TRUE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	wintest_hook_clamp (&x, &y, &snap);
+	b->vx = x;
+	b->vy = y;
+	b->has_v = 1;
 	return TRUE;
 }
 
@@ -589,12 +686,119 @@ typedef int (WINAPI *wintest_hook_showcursor_t) (BOOL);
 static int WINAPI
 wintest_hook_showcursor (BOOL bShow)
 {
-	struct wintest_hook_abi* block = (struct wintest_hook_abi*) wintest_blk;
-	(void) bShow;
-	if (block) InterlockedIncrement ((LONG*) &block->counts[WINTEST_HOOK_SHOWCURSOR]);
-	//NOTE: 1, the count ShowCursor returns when the cursor is shown: the honest
-	//NOTE answer for a desktop that never hid it.
-	return 1;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SHOWCURSOR]);
+	if (!b) return 1;
+	//NOTE: the OS's own counter, emulated: starts at 1 (shown), ++ on show and --
+	//NOTE on hide, clamped to the same [-120, 120] the real one clamps to. The
+	//NOTE session's counter is left alone; the return is the new count, negative
+	//NOTE while hidden, exactly as the real API's.
+	int32_t c = b->show_count;
+	c += bShow ? 1 : -1;
+	if (c > 120) c = 120;
+	if (c < -120) c = -120;
+	b->show_count = c;
+	return c;
+}
+
+// GetCursorPos: the virtual cursor. Never the real API's — on this desktop it
+// answers 0,0 (measured, and documented: the call requires the input desktop to
+// be the current one), which is a cursor outside every window.
+typedef BOOL (WINAPI *wintest_hook_getcursorpos_t) (LPPOINT);
+
+static BOOL WINAPI
+wintest_hook_getcursorpos (LPPOINT lpPoint)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_GETCURSORPOS]);
+	if (!b || !lpPoint) return FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.has_v) {
+		//NOTE: nobody has placed it yet: seed at the client centre, and let the
+		//NOTE compare-exchange decide — two threads that race compute the same
+		//NOTE place, and whichever loses reads back what the winner stored below.
+		POINT p;
+		if (!wintest_hook_seed (&p)) return FALSE;
+		b->vx = (int32_t) p.x;
+		b->vy = (int32_t) p.y;
+		InterlockedCompareExchange ((LONG*) &b->has_v, 1, 0);
+	}
+	lpPoint->x = (int) b->vx;
+	lpPoint->y = (int) b->vy;
+	return TRUE;
+}
+
+// GetClipCursor: the virtual clip, or FALSE and the buffer untouched when none is
+// in force — never the session's rectangle, which is not this app's.
+typedef BOOL (WINAPI *wintest_hook_getclipcursor_t) (LPRECT);
+
+static BOOL WINAPI
+wintest_hook_getclipcursor (LPRECT lpRect)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_GETCLIPCURSOR]);
+	if (!b || !lpRect) return FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.has_clip) return FALSE;
+	lpRect->left = (LONG) snap.vclip_left;
+	lpRect->top = (LONG) snap.vclip_top;
+	lpRect->right = (LONG) snap.vclip_right;
+	lpRect->bottom = (LONG) snap.vclip_bottom;
+	return TRUE;
+}
+
+// GetKeyboardState: the agent's keys only, the array shaped as the real one's —
+// bit 7 of each byte "down", bit 0 "toggled since the last call". The real API's
+// array is the machine's physical keyboard, which is not what an app here should
+// read, so there is no fall-through.
+typedef BOOL (WINAPI *wintest_hook_getkbstate_t) (LPBYTE);
+
+static BOOL WINAPI
+wintest_hook_getkbstate (LPBYTE lpKeyState)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_GETKBSTATE]);
+	if (!b || !lpKeyState) return FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	for (size_t i = 0; i < sizeof snap.key_state; i++) {
+		BYTE v = 0;
+		if (snap.key_state[i] & 0x01) v |= 0x80;
+		if (snap.key_state[i] & 0x80) v |= 0x01;
+		lpKeyState[i] = v;
+	}
+	return TRUE;
+}
+
+// SetKeyboardState: an app writing its own key state writes the virtual one —
+// the down bits are applied to the block, transitions marked as changes, and the
+// real API never sees it (the app should see its own write back).
+typedef BOOL (WINAPI *wintest_hook_setkbstate_t) (const BYTE*);
+
+static BOOL WINAPI
+wintest_hook_setkbstate (const BYTE* lpKeyState)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SETKBSTATE]);
+	if (!b || !lpKeyState) return FALSE;
+	wintest_hook_write_begin (b);
+	for (size_t i = 0; i < sizeof b->key_state; i++) {
+		bool down = (lpKeyState[i] & 0x80) != 0;
+		bool was = (b->key_state[i] & 0x01) != 0;
+		if (down) {
+			b->key_state[i] |= 0x01;
+		} else {
+			b->key_state[i] &= (uint8_t) ~0x01;
+		}
+		if (down != was) b->key_state[i] |= 0x80;
+	}
+	wintest_hook_write_end (b);
+	return TRUE;
 }
 
 
@@ -712,9 +916,9 @@ struct wintest_hook_patch {
 };
 
 // The stub for a hooked API, in the table's own order. A switch rather than a
-// chain of ternaries now that there are nine: the chain had grown to the point
-// where the last arm was "whatever is left", which is how a new API would have
-// been patched with the wrong stub.
+// chain of ternaries: the chain had grown to the point where the last arm was
+// "whatever is left", which is how a new API would have been patched with the
+// wrong stub.
 static void*
 wintest_hook_stub (int id)
 {
@@ -731,6 +935,10 @@ wintest_hook_stub (int id)
 	case WINTEST_HOOK_CLIPCURSOR:		return (void*) wintest_hook_clipcursor;
 	case WINTEST_HOOK_SETCURSORPOS:		return (void*) wintest_hook_setcursorpos;
 	case WINTEST_HOOK_SHOWCURSOR:		return (void*) wintest_hook_showcursor;
+	case WINTEST_HOOK_GETCURSORPOS:		return (void*) wintest_hook_getcursorpos;
+	case WINTEST_HOOK_GETCLIPCURSOR:	return (void*) wintest_hook_getclipcursor;
+	case WINTEST_HOOK_GETKBSTATE:		return (void*) wintest_hook_getkbstate;
+	case WINTEST_HOOK_SETKBSTATE:		return (void*) wintest_hook_setkbstate;
 	default:				return NULL;
 	}
 }

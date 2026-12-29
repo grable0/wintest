@@ -570,8 +570,11 @@ wintest_forget_point (void)
 
 // What the hook needs from a pointer motion: the *delta* from the last point
 // wintest posted in this window, which is what an app reading raw input turns
-// its view by. A posted WM_MOUSEMOVE carries an absolute position and so says
-// nothing to it; this is the difference the two paths exist for.
+// its view by, and the *position* the app's virtual cursor sits at, which is
+// what GetCursorPos answers. Both from the one screen point, so the cursor and
+// the posted messages can never disagree; a posted WM_MOUSEMOVE carries an
+// absolute position and so says nothing to the raw path, and this is the
+// difference the two paths exist for.
 static void
 wintest_hook_motion (HWND hwnd, int mode, POINT screen)
 {
@@ -582,6 +585,7 @@ wintest_hook_motion (HWND hwnd, int mode, POINT screen)
 		dy = screen.y - wintest_last_screen.y;
 	}
 	wintest_hook_feed_motion (hwnd, mode, dx, dy);
+	wintest_hook_set_cursor (hwnd, mode, screen);
 }
 
 

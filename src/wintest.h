@@ -579,17 +579,21 @@ extern const char* wintest_hit_name (int code);
 //	wintest injects hook/wintest_hook.dll into the apps it launches; the DLL
 //	patches the user32 input imports it knows (GetAsyncKeyState, GetKeyState,
 //	GetRawInputData, RegisterRawInputDevices, GetRawInputBuffer, GetQueueStatus,
-//	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow) and the three cursor
-//	calls (ClipCursor, SetCursorPos, ShowCursor) in every loaded module, and reads
+//	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow, GetKeyboardState,
+//	SetKeyboardState) and the cursor's six calls (ClipCursor, SetCursorPos,
+//	ShowCursor, GetCursorPos, GetClipCursor) in every loaded module, and reads
 //	this process's synthetic state from a shared block named after the app's pid.
 //	That reaches the paths a posted message cannot: apps that poll key state, apps
 //	that read raw mouse deltas (an FPS in relative mouse mode), apps whose raw
 //	input thread waits on a queue flag nothing posts, and apps that gate raw input
 //	on being the desktop's foreground window — which on a private desktop it never
 //	is.
-//	The three cursor calls are the exception to falling through: they are counted and
-//	stopped, because the clip rectangle ClipCursor sets is session state and an app
-//	here would otherwise hold the cursor the user is moving.
+//	The cursor and keyboard-state calls are the exception to falling through: the
+//	app is given a cursor and a keyboard of its own — the virtual cursor (position,
+//	clip, ShowCursor's counter, anchored here on every pointer primitive through
+//	wintest_hook_set_cursor) and the agent's key state only — because the clip
+//	rectangle ClipCursor sets is session state, and an app here would otherwise
+//	hold the cursor the user is moving, or read the machine's physical keyboard.
 //
 
 // How long the injected LoadLibraryW may take before wintest stops waiting for
@@ -624,6 +628,13 @@ extern void wintest_hook_feed_key (HWND hwnd, int mode, WORD vk, bool down);
 extern void wintest_hook_feed_motion (HWND hwnd, int mode, int dx, int dy);
 extern void wintest_hook_feed_wheel (HWND hwnd, int mode, int notches);
 extern void wintest_hook_feed_button (HWND hwnd, int mode, uint8_t edges);
+
+// The virtual cursor's position, as the agent-desktop screen point the posted
+// pointer message is derived from: what GetCursorPos answers from inside the app.
+// One coherent cursor — the two can never disagree, because both come from this
+// point. wintest re-anchors on every pointer primitive; the app's own SetCursorPos
+// moves the cursor between feeds.
+extern void wintest_hook_set_cursor (HWND hwnd, int mode, POINT screen);
 
 // The two lines describe_window appends. Both take the running length of the
 // buffer (wintest_append's convention) and append a whole line, or nothing at

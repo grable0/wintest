@@ -33,11 +33,25 @@
 // measured 2026-12-29: a process on the user's own desktop, which never calls
 // ClipCursor itself, read a 1x1 rectangle at the cursor's position while an app
 // on the agent desktop was in relative mode. The user's real mouse was theirs no
-// longer. So the three cursor calls an app has no use for here are answered
-// without reaching the session: ClipCursor, SetCursorPos and ShowCursor are
-// counted and swallowed, never passed on. The agent desktop shows no cursor, the
-// app is fed deltas through the raw path, and nothing it asks for the cursor can
-// reach the machine the user is sitting at.
+// longer. And the host's state is not worth giving even read-only: there is no
+// per-desktop cursor in Windows, GetCursorPos from inside an app here answers
+// 0,0 (the call requires "the input desktop must be the current desktop"), and a
+// session clip is not the app's to see. So the cursor's six calls are answered
+// from a *virtual cursor* the hook keeps — position, clip and ShowCursor's
+// counter — and never passed on: wintest publishes the position of every pointer
+// primitive through the block (see wintest_hook_set_cursor in src/hook.c), the
+// app's own SetCursorPos/ClipCursor move that cursor between feeds, and nothing
+// any of them does can reach the machine the user is sitting at.
+//
+// The keyboard gets the same treatment for its state: GetAsyncKeyState/GetKeyState/
+// GetKeyboardState/SetKeyboardState answer only what the agent typed, with the
+// documented bit meanings per API (bit 15 down in both; bit 0 "changed since the
+// last call" for GetAsyncKeyState, consumed on the read so an edge fires once;
+// GetKeyState's toggle bit stays 0 — a virtual keyboard's CapsLock is off). The
+// host's physical keystrokes stay on the host. What cannot be virtualised is the
+// keyboard *layout*: TranslateMessage converts VK to a character inside user32,
+// not through an import slot, so an app's own character generation keeps using
+// the machine's layout (send_message with WM_CHAR is the escape hatch).
 //
 // So wintest injects this DLL into the apps it launches, patches the user32
 // imports above in every loaded module, and feeds synthetic state through one
@@ -66,12 +80,14 @@
 // Bumped on any change a reader must know about; the DLL refuses a block whose
 // abi it does not speak rather than misreading it.
 //
-//NOTE: 3 added the cursor calls (ClipCursor, SetCursorPos, ShowCursor), which are
-//NOTE swallowed rather than passed on; 2 grew the counter set (the queue-status and
-//NOTE wait APIs, and GetForegroundWindow) and added the wake budget; 1 was the first
-//NOTE layout, with the four input APIs.
+//NOTE: 4 virtualised the cursor (the virtual position, clip and ShowCursor counter
+//NOTE live in the block now) and grew the keyboard-state APIs (GetKeyboardState,
+//NOTE SetKeyboardState); 3 added the cursor calls (ClipCursor, SetCursorPos,
+//NOTE ShowCursor), which are answered rather than passed on; 2 grew the counter set
+//NOTE (the queue-status and wait APIs, and GetForegroundWindow) and added the wake
+//NOTE budget; 1 was the first layout, with the four input APIs.
 #ifndef WINTEST_HOOK_ABI
-	#define WINTEST_HOOK_ABI	3
+	#define WINTEST_HOOK_ABI	4
 #endif
 
 // Which of the hooked APIs a counter belongs to.
@@ -88,6 +104,10 @@ enum {
 	WINTEST_HOOK_CLIPCURSOR,	// ClipCursor
 	WINTEST_HOOK_SETCURSORPOS,	// SetCursorPos
 	WINTEST_HOOK_SHOWCURSOR,	// ShowCursor
+	WINTEST_HOOK_GETCURSORPOS,	// GetCursorPos
+	WINTEST_HOOK_GETCLIPCURSOR,	// GetClipCursor
+	WINTEST_HOOK_GETKBSTATE,	// GetKeyboardState
+	WINTEST_HOOK_SETKBSTATE,	// SetKeyboardState
 	WINTEST_HOOK_NCOUNTS
 };
 
@@ -161,6 +181,30 @@ struct wintest_hook_abi {
 	//NOTE never reads: the state is consumed by the read, so one feed normally costs
 	//NOTE one wakeup, and the rest of the budget is for an app that reads nothing.
 	volatile int32_t wake_budget;
+	//NOTE: the virtual cursor: what GetCursorPos answers, in agent-desktop screen
+	//NOTE pixels. wintest publishes the position of every pointer primitive here
+	//NOTE (the same screen point a posted WM_MOUSEMOVE is derived from, so the two
+	//NOTE never disagree); until one lands, the stub seeds it at the client centre
+	//NOTE of the window wintest is driving. The app's own SetCursorPos moves it
+	//NOTE between feeds and wintest re-anchors on every primitive — one coherent
+	//NOTE cursor, and the machine the user is sitting at never enters it. Plain
+	//NOTE int32_t fields, not a POINT/RECT, so this header stays freestanding of
+	//NOTE <windef.h>.
+	volatile int32_t vx;
+	volatile int32_t vy;
+	volatile uint32_t has_v;	// 0 until the position is known
+	//NOTE: the virtual clip the app set through ClipCursor, as four int32_t
+	//NOTE (left, top, right, bottom). SetCursorPos clamps into it and GetClipCursor
+	//NOTE reads it back; NULL to ClipCursor clears it. Never the session's.
+	volatile uint32_t has_clip;
+	volatile int32_t vclip_left;
+	volatile int32_t vclip_top;
+	volatile int32_t vclip_right;
+	volatile int32_t vclip_bottom;
+	//NOTE: ShowCursor's counter, the OS's own emulation: it starts at 1 (the
+	//NOTE cursor shown), ++ on show and -- on hide, clamped to [-120, 120]. The
+	//NOTE session's counter is not this app's business.
+	volatile int32_t show_count;
 	uint64_t counts[WINTEST_HOOK_NCOUNTS];	// calls per hooked API, for the report
 	uint32_t alive;			// the DLL's patches are in
 	uint32_t registered;		// what the app registered for (WINTEST_HOOK_REG_*)

@@ -198,10 +198,13 @@ test_feed_without_block (void)
 	wintest_hook_feed_motion (hwnd, WINTEST_INPUT_MODE_AUTO, 12, -7);
 	wintest_hook_feed_wheel (hwnd, WINTEST_INPUT_MODE_AUTO, 3);
 	wintest_hook_feed_button (hwnd, WINTEST_INPUT_MODE_AUTO, WINTEST_HOOK_RB_LEFT_DOWN);
+	POINT at = { 100, 100 };
+	wintest_hook_set_cursor (hwnd, WINTEST_INPUT_MODE_AUTO, at);
 	wintest_hook_feed_key (NULL, WINTEST_INPUT_MODE_AUTO, 'W', true);
 	wintest_hook_feed_motion (NULL, WINTEST_INPUT_MODE_AUTO, 1, 1);
 	wintest_hook_feed_wheel (NULL, WINTEST_INPUT_MODE_AUTO, 1);
 	wintest_hook_feed_button (NULL, WINTEST_INPUT_MODE_AUTO, WINTEST_HOOK_RB_LEFT_DOWN);
+	wintest_hook_set_cursor (NULL, WINTEST_INPUT_MODE_AUTO, at);
 	CHECK (wintest_hook_for_pid (0) == NULL);
 	CHECK (wintest_hook_block_new (0) != 0);
 	DestroyWindow (hwnd);
@@ -226,7 +229,14 @@ test_block_and_feeds (void)
 	CHECK (wintest_hook_for_pid (pid) == b);
 	CHECK (b->magic == WINTEST_HOOK_MAGIC);
 	CHECK (b->abi == WINTEST_HOOK_ABI);
+	//NOTE: the ABI value itself: the DLL refuses a block whose abi it does not
+	//NOTE speak, so a bump that misses a side is a dead hook, not a crash. 4 is
+	//NOTE the virtual cursor and the keyboard-state APIs.
+	CHECK (WINTEST_HOOK_ABI == 4);
 	CHECK (b->alive == 0);	//NOTE: no DLL in this process.
+	//NOTE: a fresh cursor is shown: ShowCursor's counter starts where the OS's
+	//NOTE does for a desktop that never hid anything.
+	CHECK (b->show_count == 1);
 	for (int i = 0; i < WINTEST_HOOK_NCOUNTS; i++)
 		CHECK (b->counts[i] == 0);
 
@@ -279,6 +289,33 @@ test_block_and_feeds (void)
 	wintest_hook_feed_button (hwnd, WINTEST_INPUT_MODE_AUTO, WINTEST_HOOK_RB_LEFT_UP);
 	CHECK (b->buttons == (uint8_t) (WINTEST_HOOK_RB_LEFT_DOWN | WINTEST_HOOK_RB_LEFT_UP));
 	wintest_hook_feed_button (hwnd, WINTEST_INPUT_MODE_AUTO, 0);
+
+	//NOTE: the virtual cursor: what GetCursorPos answers from inside the app. The
+	//NOTE publish is the same screen point a posted pointer message is derived
+	//NOTE from, and the block is the only place the two meet — one coherent cursor.
+	CHECK (b->has_v == 0);
+	POINT at = { 640, 320 };
+	wintest_hook_set_cursor (hwnd, WINTEST_INPUT_MODE_AUTO, at);
+	CHECK (b->has_v == 1);
+	CHECK (b->vx == 640);
+	CHECK (b->vy == 320);
+	wintest_hook_set_cursor (hwnd, WINTEST_INPUT_MODE_AUTO, (POINT) { 10, 20 });
+	CHECK (b->vx == 10 && b->vy == 20);
+	//NOTE: mode 1 leaves the app entirely alone, cursor included.
+	wintest_hook_set_cursor (hwnd, WINTEST_INPUT_MODE_MESSAGES, (POINT) { 999, 999 });
+	CHECK (b->vx == 10 && b->vy == 20);
+	//NOTE: clamped into the app's virtual clip, the way the OS clamps a cursor
+	//NOTE move into a clip: wintest's pointer and the app's ClipCursor then agree
+	//NOTE on one rectangle.
+	b->has_clip = 1;
+	b->vclip_left = 100;
+	b->vclip_top = 100;
+	b->vclip_right = 200;
+	b->vclip_bottom = 200;
+	wintest_hook_set_cursor (hwnd, WINTEST_INPUT_MODE_AUTO, (POINT) { 500, 50 });
+	CHECK (b->vx == 199);	//NOTE: right is exclusive, as a RECT's is.
+	CHECK (b->vy == 100);
+	b->has_clip = 0;
 
 	//NOTE: the writer's spinlock is back to 0: a feed that left it held would hang
 	//NOTE every later caller in the target process, which a test cannot see.
@@ -352,6 +389,8 @@ test_report (void)
 			b->registered = WINTEST_HOOK_REG_MOUSE;
 			b->counts[WINTEST_HOOK_ASYNC] = 4;
 			b->counts[WINTEST_HOOK_RAWDATA] = 9;
+			b->counts[WINTEST_HOOK_GETCURSORPOS] = 2;
+			b->counts[WINTEST_HOOK_GETKBSTATE] = 1;
 			n = 0;
 			memset (out, 0, sizeof out);
 			wintest_hook_report (pid, out, sizeof out, &n);
@@ -360,6 +399,11 @@ test_report (void)
 			CHECK (strstr (out, "registered=m") != NULL);
 			CHECK (strstr (out, "async=4") != NULL);
 			CHECK (strstr (out, "raw=9") != NULL);
+			//NOTE: the virtual cursor and keyboard-state counts, under the
+			//NOTE short names the README lists: the report is how an agent sees
+			//NOTE what the app asked for.
+			CHECK (strstr (out, "getcur=2") != NULL);
+			CHECK (strstr (out, "kbstate=1") != NULL);
 			//NOTE: every count was non-zero for at least one API, so the
 			//NOTE "no call yet" hint must stay out of it.
 			CHECK (strstr (out, "no call yet") == NULL);

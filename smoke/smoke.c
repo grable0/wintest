@@ -409,22 +409,29 @@ count_hits (const char* path, const char* needle)
 	return hits;
 }
 
-//NOTE: the first line containing a needle, as a heap copy the caller frees, or NULL.
-//NOTE For reporting what the app said rather than counting it: a line with numbers in
-//NOTE it is worth showing, and the numbers mean different things on different machines
-//NOTE (the session's own clip rectangle, for one).
+//NOTE: the nth line (0-based) containing a needle, as a heap copy the caller
+//NOTE frees, or NULL. For reporting and comparing what the app said rather than
+//NOTE counting it: a line with numbers in it is worth showing, and the numbers
+//NOTE mean different things on different machines (the window's clip rectangle,
+//NOTE for one). The nth form compares readings across events — the first and
+//NOTE second cursor positions, say — not just the first.
 static char*
-find_line (const char* path, const char* needle)
+find_nth_line (const char* path, const char* needle, size_t n)
 {
 	FILE* f = fopen (path, "rb");
 	if (!f) return NULL;
 	char line[512];
 	char* hit = NULL;
 	size_t nn = strlen (needle);
+	size_t seen = 0;
 	while (!hit && fgets (line, (int) sizeof line, f)) {
 		size_t nl = strlen (line);
 		for (size_t i = 0; i + nn <= nl; i++) {
 			if (memcmp (line + i, needle, nn)) continue;
+			if (seen != n) {
+				seen++;
+				break;
+			}
 			size_t len = nl - i;
 			while (len && (line[i + len - 1] == '\n' || line[i + len - 1] == '\r'))
 				len--;
@@ -438,6 +445,20 @@ find_line (const char* path, const char* needle)
 	}
 	fclose (f);
 	return hit;
+}
+
+//NOTE: the client position and in-client verdict out of a probe "poll: cursor ..."
+//NOTE line. The client one is the assertion that needs no frame arithmetic: the
+//NOTE virtual cursor has to sit inside the window's client area, wherever the
+//NOTE window itself is.
+static bool
+parse_cursor (const char* line, int* cx, int* cy, int* in)
+{
+	const char* p = strstr (line, "client=");
+	if (!p || sscanf (p + 7, "%d,%d", cx, cy) != 2) return false;
+	p = strstr (line, "inclient=");
+	if (!p || sscanf (p + 9, "%d", in) != 1) return false;
+	return true;
 }
 
 //NOTE: drive the window through every input primitive, then prove it had a
@@ -603,21 +624,39 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 			die ("hook leg: the probe's log has no walked line — GetAsyncKeyState "
 			     "never saw the key");
 		note ("hook leg: the probe logged %llu walks", (unsigned long long) walked);
+		//NOTE: and the key's edges under the documented mapping: down while held,
+		//NOTE *up* after the hold. The old single mapping put the feed's 0x80 bit
+		//NOTE into result bit 0x8000, which read a released key as down forever;
+		//NOTE a probe polling the & 1 idiom passed over it, so this is the check
+		//NOTE that catches the inversion.
+		size_t kd = count_hits (applog, "poll: key W down");
+		size_t ku = count_hits (applog, "poll: key W up");
+		if (!kd || ku != kd)
+			die ("hook leg: the probe saw %llu key-down and %llu key-up edges — "
+			     "GetAsyncKeyState does not read the key up after the hold",
+			     (unsigned long long) kd, (unsigned long long) ku);
+		note ("hook leg: the key read down and up (%llu edges)",
+		     (unsigned long long) kd);
 	}
 
 	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
 	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
-	//NOTE probe reads as raw input and turns its crosshair with. Two moves: the
-	//NOTE first one's delta is measured against wherever the pointer already was.
+	//NOTE probe reads as raw input and turns its crosshair with. Three moves: the
+	//NOTE first one only anchors (its delta is measured against wherever the
+	//NOTE pointer already was, and a zero delta feeds nothing), so the two after it
+	//NOTE each carry a report — which is what the cursor readings below compare.
 	shot1len = 0;
 	uint8_t* base = hook_shot (s, hwnd, &shot1len);
-	for (int i = 1; i <= 2; i++) {
-		int x = rw / 4 + i * (rw / 8);
+	for (int i = 0; i <= 2; i++) {
+		int x = rw / 8 + i * (rw / 8);
 		int y = rh / 2;
 		char* m = xfmt ("{\"hwnd\":%lld,\"x\":%d,\"y\":%d}", hwnd, x, y);
 		resp = call_tool (s, "mouse_move", m);
 		free (m);
 		free (resp);
+		//NOTE: a breath between the moves: the pump delivers one batch per cycle,
+		//NOTE and the cursor assertions below compare one reading per move.
+		Sleep (100);
 	}
 	Sleep (200);
 	uint8_t* moved = hook_shot (s, hwnd, &shot1len);
@@ -644,16 +683,67 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 			die ("hook leg: the probe never saw the foreground window it owns — "
 			     "the GetForegroundWindow patch is not in");
 		note ("hook leg: the probe saw a foreground window it owns");
-		//NOTE: the cursor half, as information rather than a verdict: the app is fed
-		//NOTE deltas through the raw path and never needs the cursor, and the clip
-		//NOTE rectangle ClipCursor sets is session state, so an app here could otherwise
-		//NOTE hold the cursor the user is moving. What the app *asked* for is in
-		//NOTE describe_window's clip=/curpos=/show= counts; this is what the session
-		//NOTE looks like from inside the app, which is not the same question — the
-		//NOTE session can have a clip of its own.
-		const char* cur = find_line (applog, "poll: cursor ");
-		if (cur) note ("hook leg: %s", cur);
+		//NOTE: the cursor half, and a verdict this time: the app has a cursor of
+		//NOTE its own. Every reading has to sit inside the client area (GetCursorPos
+		//NOTE on a desktop with no cursor of its own answers 0,0, which is outside
+		//NOTE every frame — measured), and the position has to move with the
+		//NOTE deltas wintest fed. The session's cursor and clip are not in it — the
+		//NOTE clip rectangle ClipCursor sets is session state (measured 2026-12-29)
+		//NOTE — and the host side of that is a manual check with the hobs poller,
+		//NOTE which the driver cannot reach.
+		char* cur0 = find_nth_line (applog, "poll: cursor ", 0);
+		char* cur1 = find_nth_line (applog, "poll: cursor ", 1);
+		if (!cur0 || !cur1)
+			die ("hook leg: the probe logged fewer cursor readings than the moves "
+			     "it was fed");
+		int x0 = 0;
+		int y0 = 0;
+		int x1 = 0;
+		int y1 = 0;
+		int in0 = 0;
+		int in1 = 0;
+		bool ok0 = parse_cursor (cur0, &x0, &y0, &in0);
+		bool ok1 = parse_cursor (cur1, &x1, &y1, &in1);
+		note ("hook leg: %s", cur0);
+		free (cur0);
+		free (cur1);
+		if (!ok0 || !ok1)
+			die ("hook leg: a cursor reading has no client position — the probe "
+			     "and the driver disagree about the log line");
+		if (!in0 || !in1)
+			die ("hook leg: the virtual cursor read from inside the app is outside "
+			     "the client area (%d,%d and %d,%d) — the cursor is not coherent "
+			     "with the point wintest fed", x0, y0, x1, y1);
+		if (x1 == x0 && y1 == y0)
+			die ("hook leg: the virtual cursor did not move across two moves");
+		note ("hook leg: the virtual cursor sits in the client area and moved "
+		     "(%d,%d -> %d,%d)", x0, y0, x1, y1);
+		//NOTE: and the app's own clip, round-tripped: set through ClipCursor,
+		//NOTE read back through GetClipCursor, identical — neither leaking to
+		//NOTE the session nor vanishing.
+		if (!count_hits (applog, "poll: vclip ") || !count_hits (applog, " ok=1"))
+			die ("hook leg: the probe's ClipCursor/GetClipCursor round trip did "
+			     "not read back what it set");
+		note ("hook leg: the app's clip round-tripped through the virtual cursor");
 	}
+
+	//NOTE: the counts half: what the app asked the cursor for, as describe_window
+	//NOTE says it. getcur/getclip rose because the probe reads the virtual cursor
+	//NOTE and its own clip, clip because the probe set one. A hook that is alive
+	//NOTE with these at zero would mean the app resolved them once through
+	//NOTE GetProcAddress, past any IAT patch. The leading space keeps " clip="
+	//NOTE from matching inside " getclip=".
+	resp = call_tool (s, "describe_window", xfmt ("{\"hwnd\":%lld}", hwnd));
+	long long getcur = find_num (resp, " getcur=");
+	long long getclip = find_num (resp, " getclip=");
+	long long clip = find_num (resp, " clip=");
+	if (getcur <= 0 || getclip <= 0 || clip <= 0)
+		die ("hook leg: describe_window's cursor counts did not rise (getcur=%lld "
+		     "getclip=%lld clip=%lld) — the probe read the virtual cursor but the "
+		     "hook did not see the calls", getcur, getclip, clip);
+	note ("hook leg: cursor counts rose (getcur=%lld getclip=%lld clip=%lld)",
+	     getcur, getclip, clip);
+	free (resp);
 	free (base);
 	free (moved);
 

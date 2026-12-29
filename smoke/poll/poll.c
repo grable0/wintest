@@ -88,23 +88,56 @@ poll_raw (HRAWINPUT h)
 	//NOTE reads, that a delta reached the app and it consumed it.
 	logline ("raw dx=%ld dy=%ld buttons=0x%04x", (long) ri.data.mouse.lLastX,
 		 (long) ri.data.mouse.lLastY, (unsigned) ri.data.mouse.usButtonFlags);
-	//NOTE: and the cursor's own state, read from inside the app: whether this desktop
-	//NOTE has a cursor position at all, and what clip is in force. An app in relative
-	//NOTE mouse mode asks for both — ClipCursor to hold the cursor, SetCursorPos to warp
-	//NOTE it — and the clip rectangle is session state, so an app here could otherwise
-	//NOTE hold the cursor the user is moving. The hook swallows those calls. Note the
-	//NOTE rectangle and not a yes/no: the session can already have a clip of its own
-	//NOTE (measured 2026-12-29: the whole screen, set by something outside wintest), and
-	//NOTE a yes/no would call that the app's doing.
+	//NOTE: and the cursor's own state, read from inside the app: the position the
+	//NOTE virtual cursor sits at, in screen and in client coordinates (the client
+	//NOTE one is the assertion that needs no frame arithmetic — "inside the client
+	//NOTE area" is what a coherent cursor means to the app), and what clip is in
+	//NOTE force. The hook answers all of it from the block: the session's clip is
+	//NOTE not this app's to see, and GetCursorPos on a desktop with no cursor of
+	//NOTE its own answers 0,0 — outside every window (measured 2026-12-29).
 	{
 		RECT cr;
+		RECT crc;
 		POINT p = { 0, 0 };
 		GetCursorPos (&p);
+		POINT c = p;
+		ScreenToClient (hwnd_main, &c);
+		GetClientRect (hwnd_main, &crc);
+		int in = PtInRect (&crc, c);
 		if (GetClipCursor (&cr))
-			logline ("cursor %ld,%ld clip=%ld,%ld-%ld,%ld", (long) p.x, (long) p.y,
+			logline ("cursor %ld,%ld client=%ld,%ld inclient=%d clip=%ld,%ld-%ld,%ld",
+				 (long) p.x, (long) p.y, (long) c.x, (long) c.y, in,
 				 (long) cr.left, (long) cr.top, (long) cr.right, (long) cr.bottom);
 		else
-			logline ("cursor %ld,%ld clip=none", (long) p.x, (long) p.y);
+			logline ("cursor %ld,%ld client=%ld,%ld inclient=%d clip=none",
+				 (long) p.x, (long) p.y, (long) c.x, (long) c.y, in);
+	}
+	//NOTE: the app's own clip, set once on the first report and read straight back:
+	//NOTE what ClipCursor sets is virtual-cursor state, so the round trip has to
+	//NOTE return what was set — the leg's proof that the app's clip neither leaks
+	//NOTE to the session nor vanishes. The rectangle is the window's own, so the
+	//NOTE positions wintest publishes stay inside it and the cursor stays coherent.
+	{
+		static int clipped;
+		if (!clipped) {
+			clipped = 1;
+			RECT set;
+			GetWindowRect (hwnd_main, &set);
+			ClipCursor (&set);
+			RECT got;
+			if (GetClipCursor (&got))
+				logline ("vclip set=%ld,%ld-%ld,%ld got=%ld,%ld-%ld,%ld ok=%d",
+					 (long) set.left, (long) set.top,
+					 (long) set.right, (long) set.bottom,
+					 (long) got.left, (long) got.top,
+					 (long) got.right, (long) got.bottom,
+					 (int) (got.left == set.left && got.top == set.top
+						&& got.right == set.right && got.bottom == set.bottom));
+			else
+				logline ("vclip set=%ld,%ld-%ld,%ld got=none ok=0",
+					 (long) set.left, (long) set.top,
+					 (long) set.right, (long) set.bottom);
+		}
 	}
 	cross_x += ri.data.mouse.lLastX;
 	cross_y += ri.data.mouse.lLastY;
@@ -134,16 +167,29 @@ poll_foreground (void)
 }
 
 // The polled keys: one GetAsyncKeyState per key per frame, and the marker moves
-// while one is down. No message is involved anywhere in this.
+// while one is down. No message is involved anywhere in this. The idiom is the
+// documented one — bit 0x8000, "down" — which is what the hook's per-API mapping
+// now answers (the old inverted mapping read a released key as down forever, and
+// a probe polling the other bit passed over it). W's own level transitions are
+// logged too, so the leg can see the key read *up* after the hold, not only down
+// during it.
 static void
 poll_keys (void)
 {
 	poll_frames++;
 	int moved = 0;
-	if (GetAsyncKeyState ('W') & 1) { marker_y -= 4; moved = 1; }
-	if (GetAsyncKeyState ('S') & 1) { marker_y += 4; moved = 1; }
-	if (GetAsyncKeyState ('A') & 1) { marker_x -= 4; moved = 1; }
-	if (GetAsyncKeyState ('D') & 1) { marker_x += 4; moved = 1; }
+	int wdown = (GetAsyncKeyState ('W') & 0x8000) != 0;
+	{
+		static int was_down;
+		if (wdown != was_down) {
+			was_down = wdown;
+			logline ("key W %s", wdown ? "down" : "up");
+		}
+	}
+	if (wdown) { marker_y -= 4; moved = 1; }
+	if (GetAsyncKeyState ('S') & 0x8000) { marker_y += 4; moved = 1; }
+	if (GetAsyncKeyState ('A') & 0x8000) { marker_x -= 4; moved = 1; }
+	if (GetAsyncKeyState ('D') & 0x8000) { marker_x += 4; moved = 1; }
 	if (moved) {
 		if (marker_x < 8) marker_x = 8;
 		if (marker_y < 8) marker_y = 8;
