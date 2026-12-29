@@ -34,8 +34,11 @@ release build). No installation: build it, point an MCP client at it.
 
 Requirements: GCC (developed with [w64devkit]), GNU Make, and static
 libpng16 + zlib (default `~/usr`, override with `PNGROOT=`). The MCP protocol
-library [mcpc](https://github.com/matu6968/mcpc) is vendored under `mcpc/`
-(local patches are marked in-tree).
+library [mcpc](https://github.com/matu6968/mcpc) ships with the repo as a
+slightly modified vendored copy under `mcpc/`: a handful of local patches
+(JSON-RPC conformance fixes, a metadata-length bug fix, and compile-time
+transport guards, the last inert by default), each marked with a greppable
+comment in the source and documented in [`mcpc/PATCHES.md`](mcpc/PATCHES.md).
 
 ```sh
 make            # builds wintest.exe and hook/wintest_hook.dll
@@ -334,7 +337,8 @@ ends it with everything at once (a single still grab is just `screenshot`):
 - `hook/` — `wintest_hook.dll` (the patches, the stubs, the `WM_INPUT` pump),
   `wintest_hook.h` (the shared ABI), `hookpe.c` (the PE import walker both
   binaries use).
-- `mcpc/` — vendored MCP protocol library (stdio transport, local patches
-  marked in-tree).
+- `mcpc/` — the vendored MCP protocol library: a slightly modified copy of
+  [matu6968/mcpc](https://github.com/matu6968/mcpc) (stdio transport, local
+  patches marked in-source, see `mcpc/PATCHES.md`).
 - `smoke/` — the end-to-end driver and the verification targets it drives.
 - `tst/` — unit tests.
