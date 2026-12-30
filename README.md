@@ -342,3 +342,8 @@ ends it with everything at once (a single still grab is just `screenshot`):
   patches marked in-source, see `mcpc/PATCHES.md`).
 - `smoke/` — the end-to-end driver and the verification targets it drives.
 - `tst/` — unit tests.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The vendored `mcpc/` tree (and the mjson file
+inside it) keep their own MIT copyrights; nothing in `mcpc/` is relicensed.
