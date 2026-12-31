@@ -151,6 +151,78 @@ test_ring_content_integrity (void)
 	free (s.ring);
 }
 
+// The evicted-lines tally: every dropped byte's '\n' is a complete line the
+// ring no longer holds. The oracle is an absolute copy of everything appended:
+// after each append, evicted_lines must equal the newline count over
+// [0, evicted) — which also pins that only dropped bytes count (a mid-line
+// drop past the last '\n' adds nothing).
+static uint64_t
+nl_count (const char* p, size_t n)
+{
+	uint64_t nl = 0;
+	for (size_t i = 0; i < n; i++)
+		if (p[i] == '\n') nl++;
+	return nl;
+}
+
+static void
+test_ring_evicted_lines (void)
+{
+	struct wintest_output_stream s = make_stream ();
+	CHECK (s.ring);
+	//NOTE: the absolute stream the ring mirrors, for the oracle.
+	static char all[3 * WINTEST_OUTPUT_CAP + 8192];
+	size_t have = 0;
+	// Phase 1: irregular-length lines ("abc..\n"), enough to rotate the ring
+	// well past the cap — drops land mid-line, so complete terminators are
+	// counted and a partial head line adds nothing.
+	char line[104];
+	for (int i = 0; i < 2400; i++) {
+		size_t body = 1 + (i * 37) % 100;	//NOTE: 1..100, never repeating
+		for (size_t j = 0; j < body; j++)
+			line[j] = (char) ('a' + (i + j) % 26);
+		line[body] = '\n';
+		woutput_ring_append (&s, (const uint8_t*) line, body + 1);
+		memcpy (all + have, line, body + 1);
+		have += body + 1;
+		CHECK (s.evicted_lines == nl_count (all, s.evicted));
+	}
+	CHECK (s.evicted != 0);		//NOTE: the rotation really started
+	// Phase 2: one append larger than the whole ring. Its skipped prefix is
+	// dropped without ever entering the ring: its newlines count exactly.
+	static char big[WINTEST_OUTPUT_CAP + 5000];
+	for (size_t i = 0; i < sizeof big; i++)
+		big[i] = (i % 100 == 99) ? '\n' : 'x';	//NOTE: a '\n' every 100 bytes
+	size_t skipped = sizeof big - WINTEST_OUTPUT_CAP;
+	woutput_ring_append (&s, (const uint8_t*) big, sizeof big);
+	memcpy (all + have, big, sizeof big);
+	have += sizeof big;
+	CHECK (s.evicted_lines == nl_count (all, s.evicted));
+	// Phase 2b: the same oversized append into an empty ring — the eviction
+	// loop drops nothing, so the tally is exactly the skipped prefix's
+	// newlines (the over-cap branch on its own).
+	struct wintest_output_stream s2 = make_stream ();
+	CHECK (s2.ring);
+	woutput_ring_append (&s2, (const uint8_t*) big, sizeof big);
+	CHECK (s2.evicted == skipped);
+	CHECK (s2.evicted_lines == nl_count (big, skipped));
+	free (s2.ring);
+	// Phase 3: a stream whose dropped bytes hold no terminator — the tally
+	// must not move even as bytes are dropped.
+	struct wintest_output_stream s3 = make_stream ();
+	CHECK (s3.ring);
+	char flat[512];
+	memset (flat, 'q', sizeof flat);
+	for (size_t i = 0; i < WINTEST_OUTPUT_CAP; i += sizeof flat)
+		woutput_ring_append (&s3, (const uint8_t*) flat, sizeof flat);
+	CHECK (s3.evicted == 0 && s3.evicted_lines == 0);
+	woutput_ring_append (&s3, (const uint8_t*) flat, sizeof flat);
+	CHECK (s3.evicted == sizeof flat);
+	CHECK (s3.evicted_lines == 0);	//NOTE: dropped 'q's, no terminators lost
+	free (s3.ring);
+	free (s.ring);
+}
+
 static void
 test_expired (void)
 {
@@ -365,6 +437,7 @@ main (void)
 	test_ring_append_slice ();
 	test_ring_eviction ();
 	test_ring_content_integrity ();
+	test_ring_evicted_lines ();
 	test_expired ();
 	test_cleared_empty ();
 	test_grep_scan ();

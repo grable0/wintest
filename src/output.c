@@ -57,6 +57,8 @@ struct wintest_output_stream {
 					// kept byte is at (head - len) mod cap
 	uint64_t total;			// bytes ever written (the offset space get_output pages in)
 	uint64_t evicted;		// bytes dropped at the head (== total - len while capturing)
+	uint64_t evicted_lines;		// '\n' bytes among the dropped ones: how many
+					// complete lines the ring no longer holds
 	bool done;			// this stream EOF'd (or was cancelled)
 };
 
@@ -103,22 +105,54 @@ woutput_unlock (void)
 //	can pin them without a process or a desktop
 //
 
+// Count the '\n' bytes in p[0..n) — the evicted-lines tally at the drop sites.
+static uint64_t
+woutput_nl_count (const uint8_t* p, size_t n)
+{
+	uint64_t nl = 0;
+	for (size_t i = 0; i < n; i++)
+		if (p[i] == '\n') nl++;
+	return nl;
+}
+
+// Count the '\n' bytes in the ring's s[0..n) — a range that may wrap past the
+// end (the freed range at the head straddles it whenever the ring has rotated).
+static uint64_t
+woutput_ring_nl (const struct wintest_output_stream* s, size_t start, size_t n)
+{
+	size_t first = WINTEST_OUTPUT_CAP - start;
+	if (first > n) first = n;
+	uint64_t nl = woutput_nl_count (s->ring + start, first);
+	if (n > first) nl += woutput_nl_count (s->ring, n - first);
+	return nl;
+}
+
 // Append n bytes to the ring, dropping the oldest when it is full. total and
-// evicted move with what was written and dropped; len/head describe the ring.
+// evicted move with what was written and dropped; len/head describe the ring;
+// evicted_lines counts the '\n' bytes among the dropped ones, so a reply can
+// say how many lines were lost and not just how many bytes.
 static void
 woutput_ring_append (struct wintest_output_stream* s, const uint8_t* data, size_t n)
 {
 	if (!s->ring || !n) return;
 	size_t cap = WINTEST_OUTPUT_CAP;
 	//NOTE: a single append can be larger than the whole ring (the read chunk is
-	//NOTE smaller today, but the cap is overridable): keep only its tail.
+	//NOTE smaller today, but the cap is overridable): keep only its tail. The
+	//NOTE skipped prefix is dropped bytes, so its newlines are lost lines.
 	if (n > cap) {
+		s->evicted_lines += woutput_nl_count (data, n - cap);
 		data += n - cap;
 		s->evicted += n - cap;
 		n = cap;
 	}
 	while (s->len + n > cap) {
 		size_t drop = s->len + n - cap;
+		//NOTE: the bytes being freed are the ring's oldest `drop`, at
+		//NOTE [head - len, head - len + drop) mod cap (head is still the
+		//NOTE write cursor; len is still pre-drop). Count their newlines
+		//NOTE before len moves on.
+		size_t oldest = (s->head + WINTEST_OUTPUT_CAP - s->len) % WINTEST_OUTPUT_CAP;
+		s->evicted_lines += woutput_ring_nl (s, oldest, drop);
 		//NOTE: eviction frees the oldest slots but must NOT move head: head is
 		//NOTE the write cursor, and when the ring is full it points AT the oldest
 		//NOTE byte, so the memcpy below writes the new bytes into exactly the
@@ -451,7 +485,7 @@ woutput_grep_scan (struct wintest_output_stream* s, const char* pat, size_t plen
 		if (j >= len) break;		//NOTE: the last line had no newline
 		i = j + 1;
 	}
-	if (s->evicted != 0) res->dropped_lines = 1;	//NOTE: at most one line is lost
+	if (s->evicted != 0) res->dropped_lines = s->evicted_lines;
 }
 
 
@@ -745,6 +779,7 @@ wintest_output_stats_get (DWORD pid, struct wintest_output_stats* out)
 			out->total[k] = e->streams[k].total;
 			out->kept[k] = e->streams[k].len;
 			out->evicted[k] = e->streams[k].evicted;
+			out->evicted_lines[k] = e->streams[k].evicted_lines;
 			out->lines[k] = woutput_ring_count_lines (&e->streams[k]);
 		}
 	}
@@ -848,12 +883,14 @@ wintest_output_clear (DWORD pid, int which)
 		s->head = 0;
 		s->total = 0;
 		s->evicted = 0;
+		s->evicted_lines = 0;
 	} else {
 		for (int k = 0; k < 2; k++) {
 			e->streams[k].len = 0;
 			e->streams[k].head = 0;
 			e->streams[k].total = 0;
 			e->streams[k].evicted = 0;
+			e->streams[k].evicted_lines = 0;
 		}
 	}
 	bool release = woutput_cleared_empty (e);
@@ -944,6 +981,7 @@ wintest_output_list (struct wintest_output_entry* out, size_t cap)
 			o->total[k] = e->streams[k].total;
 			o->kept[k] = e->streams[k].len;
 			o->evicted[k] = e->streams[k].evicted;
+			o->evicted_lines[k] = e->streams[k].evicted_lines;
 		}
 	}
 	woutput_unlock ();

@@ -104,9 +104,9 @@ for.
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
-| `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `mode` (`lines` default — `line` (1-based first line, negative from the end) and `count` (how many, default to the end); or `bytes` — `offset`, `length`, `tail` (newest N bytes); the wrong mode family's parameters are an error), `peek` (1: sizes/counts only), `clear` (1: drop the buffers — a finished app with both streams empty is released at once), `clear_after_read` (1: clear the returned streams in the same call); every reply carries `seq` (the entry's clear counter) so a poller can tell "cleared under me" from "new output" |
-| `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `line`/`count` (scan only this line range), `max_lines` (default 256); matching lines come with their line number and byte offset — `@line` feeds `get_output {line}`, `@off` its bytes mode |
-| `list_outputs` | no arguments; every app whose output this session has captured — pid, exe, running state, `seq` and per-stream line/byte counts |
+| `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `mode` (`lines` default — `line` (1-based first line, negative from the end) and `count` (how many, default to the end); or `bytes` — `offset`, `length`, `tail` (newest N bytes); the wrong mode family's parameters are an error), `peek` (1: sizes/counts only, dropped bytes reported with their `evicted_lines` count), `clear` (1: drop the buffers — a finished app with both streams empty is released at once), `clear_after_read` (1: clear the returned streams in the same call); every reply carries `seq` (the entry's clear counter) so a poller can tell "cleared under me" from "new output" |
+| `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `line`/`count` (scan only this line range), `max_lines` (default 256); matching lines come with their line number and byte offset — `@line` feeds `get_output {line}`, `@off` its bytes mode; the reply counts the lines ring eviction lost at the head |
+| `list_outputs` | no arguments; every app whose output this session has captured — pid, exe, running state, `seq` and per-stream line/byte counts (dropped bytes with their line counts) |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
 | `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also child-control texts and a one-level UI Automation tree) |
 | `hit_test` | `hwnd*`, `x*`, `y*` (which control a click at that image point would hit) |
@@ -339,7 +339,10 @@ ends it with everything at once (a single still grab is just `screenshot`):
 - `make echo` — an output probe (writes known lines to stdout/stderr, with
   `--hold`, `--flood N` and `--crash` modes) for exercising `get_output`,
   `grep_output` and `list_outputs` by hand; `tst/test_output.c` pins the ring,
-  line-range, grep and sanitizer logic as a unit test.
+  line-range, grep and sanitizer logic as a unit test — including a
+  content-integrity test that fills the ring with a per-offset pattern (the
+  eviction bug it caught was invisible to uniform fill bytes) and a test
+  pinning the evicted-lines tally at both drop sites.
 
 ## Limitations
 

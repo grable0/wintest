@@ -2066,13 +2066,20 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		if (which >= 0 && which != k) continue;
 		const char* name = k ? "stderr" : "stdout";
 		if (peek) {
+			//NOTE: the evicted-lines count rides along with the byte count
+			//NOTE when anything was dropped, so a poller can tell how much
+			//NOTE context the ring no longer holds.
+			char drops[48] = "";
+			if (st.evicted_lines[k])
+				snprintf (drops, sizeof drops, " (%llu lines)",
+					  (unsigned long long) st.evicted_lines[k]);
 			snprintf (head, sizeof head,
 				  "%s: %llu lines, %llu bytes written, %llu kept, %llu "
-				  "dropped, next_line=%llu, next_offset=%llu\n",
+				  "dropped%s, next_line=%llu, next_offset=%llu\n",
 				  name, (unsigned long long) st.lines[k],
 				  (unsigned long long) st.total[k],
 				  (unsigned long long) st.kept[k],
-				  (unsigned long long) st.evicted[k],
+				  (unsigned long long) st.evicted[k], drops,
 				  (unsigned long long) st.lines[k] + 1,
 				  (unsigned long long) st.total[k]);
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
@@ -2115,11 +2122,13 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			//NOTE: the partial-head note: line 1 is partial when bytes were
 			//NOTE evicted at the head, and a negative line that reached behind
 			//NOTE the ring clamped onto it.
-			char note[96] = "";
+			char note[128] = "";
 			if (first == 1 && st.evicted[k])
 				snprintf (note, sizeof note,
-					  "line 1 is partial: %llu bytes dropped at the "
-					  "head, ", (unsigned long long) st.evicted[k]);
+					  "line 1 is partial: %llu bytes across %llu lines "
+					  "dropped at the head, ",
+					  (unsigned long long) st.evicted[k],
+					  (unsigned long long) st.evicted_lines[k]);
 			else if (clamped)
 				snprintf (note, sizeof note, "reached behind the ring, ");
 			snprintf (head, sizeof head,
@@ -2158,12 +2167,18 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 			continue;
 		}
+		//NOTE: the stream's evicted-lines tally rides along when anything was
+		//NOTE dropped, so the reply says how many lines went with the bytes.
+		char drops[48] = "";
+		if (st.evicted_lines[k])
+			snprintf (drops, sizeof drops, "/%llu lines",
+				  (unsigned long long) st.evicted_lines[k]);
 		snprintf (head, sizeof head,
 			  "%s: %llu bytes kept of %llu written (bytes %llu..%llu, "
-			  "next_offset=%llu, dropped=%llu%s)\n",
+			  "next_offset=%llu, dropped=%llu%s%s)\n",
 			  name, (unsigned long long) n, (unsigned long long) st.total[k],
 			  (unsigned long long) from, (unsigned long long) to,
-			  (unsigned long long) to, (unsigned long long) dropped,
+			  (unsigned long long) to, (unsigned long long) dropped, drops,
 			  has_tail ? ", tail" : "");
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", wout_buf);
@@ -2271,7 +2286,8 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		}
 		if (r->dropped_lines)
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr,
-				"  (a line was lost to ring eviction at the head)\n");
+				"  (%llu lines were lost to ring eviction at the head)\n",
+				(unsigned long long) r->dropped_lines);
 	}
 }
 
@@ -2307,14 +2323,18 @@ list_outputs_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 				  (unsigned long long) ents[i].seq);
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 		for (int k = 0; k < 2; k++) {
+			char drops[48] = "";
+			if (ents[i].evicted_lines[k])
+				snprintf (drops, sizeof drops, " (%llu lines)",
+					  (unsigned long long) ents[i].evicted_lines[k]);
 			snprintf (head, sizeof head,
 				  "  %s: %llu lines, %llu bytes written, %llu kept, %llu "
-				  "dropped\n",
+				  "dropped%s\n",
 				  k ? "stderr" : "stdout",
 				  (unsigned long long) ents[i].lines[k],
 				  (unsigned long long) ents[i].total[k],
 				  (unsigned long long) ents[i].kept[k],
-				  (unsigned long long) ents[i].evicted[k]);
+				  (unsigned long long) ents[i].evicted[k], drops);
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 		}
 	}
@@ -3200,8 +3220,9 @@ static const struct wintest_tprop output_props[] = {
 		      "'offset' — the cheap 'what did it just print?' query for a chatty "
 		      "app (cannot be combined with 'offset')."),
 	P_IO ("peek", "1 = sizes only, no text: each stream's line count and "
-		      "written/kept/dropped counts plus next_line/next_offset — the cheap "
-		      "'is there anything worth reading?' query (default 0)."),
+		      "written/kept/dropped counts (dropped carries its line count too) "
+		      "plus next_line/next_offset — the cheap 'is there anything worth "
+		      "reading?' query (default 0)."),
 	P_IO ("clear", "1 = drop the buffers after reading (default 0). A finished app whose "
 		       "both streams are then empty is released at once; a running app keeps "
 		       "capturing into its cleared rings."),
@@ -3376,14 +3397,18 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "mode:'bytes' switches to offset/length/tail paging. peek=1 answers with sizes "
 	  "only; clear=1 drops the buffers; clear_after_read=1 clears after the text. Every "
 	  "reply carries seq — the entry's clear counter — so a poller can tell 'cleared "
-	  "under me' from 'new output'.",
+	  "under me' from 'new output'. For incremental reads: peek reports per-stream counts "
+	  "for change detection; next_offset is the stable anchor (line numbers shift when "
+	  "bytes are evicted at the cap, byte offsets never do).",
 	  get_output_call, output_props),
 	T ("grep_output",
 	  "Search a launched app's captured stdout/stderr line by line for a "
 	  "case-insensitive substring (no regex). Hits carry both their line number and "
 	  "their byte offset — feed @line into get_output {line} or @off into its bytes "
 	  "mode for the surrounding context. 'line'/'count' limit the scan to a line "
-	  "range. For output too large or too chatty to page through.",
+	  "range. For output too large or too chatty to page through. For incremental "
+	  "reads: get_output's peek reports per-stream counts for change detection; "
+	  "next_offset is the stable anchor (line numbers shift when bytes are evicted).",
 	  grep_output_call, grep_props),
 	T ("list_outputs",
 	  "List every app whose stdout/stderr wintest has captured this session — pid, "

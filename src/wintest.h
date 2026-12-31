@@ -417,6 +417,8 @@ struct wintest_output_stats {
 	uint64_t total[2];		// bytes ever written per stream
 	uint64_t kept[2];		// bytes in the ring per stream
 	uint64_t evicted[2];		// bytes dropped at the head per stream
+	uint64_t evicted_lines[2];	// complete lines (counted by their '\n') among
+					// the dropped bytes per stream
 	uint64_t lines[2];		// lines kept per stream (1-based numbering's
 					// total; line 1 is partial when evicted)
 };
@@ -432,7 +434,8 @@ struct woutput_grep_hit {
 };
 
 // One stream's grep result: hits (up to WOUTPUT_GREP_MAX), how many more were
-// left unshown, and whether a line was lost to ring eviction at the head.
+// left unshown, and how many complete lines ring eviction at the head lost
+// (0 when nothing was dropped).
 #define WOUTPUT_GREP_MAX 256
 struct woutput_grep_result {
 	struct woutput_grep_hit hits[WOUTPUT_GREP_MAX];
@@ -515,6 +518,7 @@ struct wintest_output_entry {
 	uint64_t total[2];		// bytes ever written per stream
 	uint64_t kept[2];		// bytes in the ring per stream
 	uint64_t evicted[2];		// bytes dropped at the head per stream
+	uint64_t evicted_lines[2];	// complete lines among the dropped bytes per stream
 };
 
 // Fill out[] with up to cap entries of the table's inventory and return how
