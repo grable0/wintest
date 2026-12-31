@@ -539,6 +539,90 @@ extern DWORD wintest_output_root_for (DWORD pid);
 // True when pid has an output entry (running, finished or retained).
 extern bool wintest_output_has (DWORD pid);
 
+
+//
+//	debug sessions (debug.c)
+//
+//	`launch debug:1` resumes the app on its normal schedule, then gdb is
+//	spawned on the agent desktop and attaches to the running process (the
+//	app keeps its real pid, its launch job, its hook and its output capture);
+//	one -exec-continue puts it back on its schedule and the `debug` tool
+//	drives gdb from here. Resume-then-attach, never run-model: attaching to a
+//	CREATE_SUSPENDED process is broken on this stack, and gdb running the app
+//	itself would move every pid the session knows.
+
+// The session table's cap: debugged apps are the exception, not the rule.
+#ifndef WINTEST_MAX_DEBUG
+	#define WINTEST_MAX_DEBUG	32
+#endif
+
+// The gdb override main.c's --gdb= stores; debug.c keeps it (NULL = not
+// given, resolve via PATH then the w64devkit fallback).
+extern void wintest_debug_set_gdb (const char* path);
+
+// Resolve the gdb path (override, then PATH, then the fallback) into out;
+// false when there is none. The launch probes this BEFORE resuming the app,
+// so a debug:1 launch with no gdb fails outright instead of silently running
+// un-debugged.
+extern bool wintest_debug_probe_gdb (char* out, size_t cap);
+
+// One session's state for the status reply and the launch note.
+struct wintest_debug_info {
+	bool have;			// the pid resolved to a session
+	bool app_alive;			// the app's pid is still alive
+	bool gdb_alive;			// the gdb process is still alive
+	DWORD gdb_pid;			// the gdb process behind the session (0 = none)
+	char state[16];			// attaching/running/stopped/exited/failed
+	char fail[256];			// why FAILED ("" otherwise)
+	uint64_t stop_total;		// stops since the session started
+	uint64_t stop_seen;		// stops since the last drain
+	size_t nevents;			// async events held, pre-drain
+	uint64_t dropped;		// events dropped at the ring's cap, ever
+};
+
+// Start the session for pid (the app is already resumed): spawn gdb on the
+// agent desktop, attach, continue. `job` is the launch's job object (gdb
+// joins it through a handle of its own). 0 attached and running; -1 no gdb
+// (the launch fails); -2 the attach failed — the app keeps running
+// un-debugged and the entry stays FAILED for status.
+extern int wintest_debug_start (DWORD pid, HANDLE job);
+
+// True when pid has a debug session (exact match on the launch's root pid;
+// the tool layer maps descendant pids through the launch tree first).
+extern bool wintest_debug_has (DWORD pid);
+
+// Fill out with pid's session state (liveness answered with OpenProcess
+// outside the lock, the output tools' pattern).
+extern void wintest_debug_info_get (DWORD pid, struct wintest_debug_info* out);
+
+// Send one gdb command (console-style or MI) and wait (bounded) for its
+// response record. 0 with the record's body in out, -1 no session, -2 the
+// write failed or a command is already in flight, -3 the response did not
+// arrive in time (a late one lands in the event ring, never in the next
+// command's slot: tokens are unique per session).
+extern int wintest_debug_exec (DWORD pid, const char* cmd, char* out, size_t cap,
+			       int timeout_ms);
+
+// Wait up to timeout_ms for the next inferior stop. True when one arrived,
+// with how many stops it counted in *new_stops (the caller's baseline is the
+// stop_seen counter the drains reset).
+extern bool wintest_debug_wait_stop (DWORD pid, int timeout_ms, uint64_t* new_stops);
+
+// Copy the session's async events (stops, signals, console text — the noise
+// gdb emits on attach is filtered at the source) into buf as one "<kind>
+// <text>" line each, then the dropped/stop counters since the last call, and
+// reset them — the replies' leading note. Returns the bytes written.
+extern size_t wintest_debug_drain (DWORD pid, char* buf, size_t cap);
+
+// Detach and drop one session (the app keeps running, un-debugged): a clean
+// console `detach` first, then the deterministic terminate. 0 done, -1 no
+// such session.
+extern int wintest_debug_detach_pid (DWORD pid);
+
+// Drop every session (shutdown calls it; no console detach — the terminate is
+// the guarantee).
+extern void wintest_debug_detach_all (void);
+
 // The agent desktop's name. main() always sets it: a pid-suffixed default when
 // --desktop= was not given (two servers on one desktop would fight over its
 // foreground and tear down each other's windows), or the name asked for, which
@@ -546,6 +630,13 @@ extern bool wintest_output_has (DWORD pid);
 // opened (err 5), so a second server picks its own. Wide, like the Win32
 // desktop API.
 extern const wchar_t* wintest_desktop_name;
+
+// The si.lpDesktop string desktop_init built: station-qualified
+// "<station>\<desktop>" when the station name is known, the bare desktop name
+// otherwise (see wintest_make_lpdesktop). Children — launched apps and the
+// gdb debug sessions — are pointed at it by CreateProcess's STARTUPINFOW;
+// exported because debug.c spawns gdb the same way the launch spawns apps.
+extern wchar_t wintest_lp_desktop[160];
 
 // True when hwnd is a top-level window of the agent desktop.
 extern bool wintest_window_on_desktop (HWND hwnd);

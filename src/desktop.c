@@ -24,8 +24,9 @@ static wchar_t wintest_station_name[64];
 //NOTE: the si.lpDesktop string: station-qualified "<station>\<desktop>", or
 //NOTE: the bare desktop name when the station name is unavailable. Verified
 //NOTE: equivalent on Win11 (probe: 300/300 bare, 100/100 qualified), but the
-//NOTE: qualified form leaves no name-resolution ambiguity.
-static wchar_t wintest_lp_desktop[160];
+//NOTE: qualified form leaves no name-resolution ambiguity. Exported (see
+//NOTE: wintest.h): debug.c points the gdb session at the same desktop.
+wchar_t wintest_lp_desktop[160];
 
 // Launched process table, filled by launch jobs on the agent thread and read
 // by cleanup on the server thread once the queue is idle. The handles stay
