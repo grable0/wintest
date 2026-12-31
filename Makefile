@@ -67,7 +67,7 @@ HOOK_PROBE_SRC := smoke/poll/poll.c
 HOOK_PROBE := smoke/poll/poll.exe
 
 SRC := src/main.c src/desktop.c src/winops.c src/input.c src/hook.c src/scale.c \
-	src/capture.c src/text.c src/audio.c src/rec.c src/tools.c
+	src/capture.c src/text.c src/audio.c src/rec.c src/output.c src/tools.c
 
 #NOTE: the mcpc translation units we link statically — the full set minus the
 #NOTE: networking ones (net/http/httpd), excluded by MCPC_NO_NET anyway.
@@ -284,8 +284,26 @@ hangwin:
 HUEWIN_DIR := smoke/huewin
 HUEWIN_BIN := $(HUEWIN_DIR)/huewin.exe
 
+#NOTE: the output-capture probe: writes known lines to stdout/stderr and can
+# hold, flood or crash on purpose (get_output/grep_output verification).
+ECHO_SRC := smoke/echo.c
+ifeq ($(OS),Windows_NT)
+ECHO_BIN := smoke/echo.exe
+else
+ECHO_BIN := smoke/echo
+endif
+
 huewin:
 	$(MAKE) -C $(HUEWIN_DIR)
+
+#NOTE: the output-capture probe (standalone Win32+libc like anim: no mcpc, no
+# libpng). Launched through wintest it has no window, so launch times out and
+# the app keeps running — exactly the state get_output polls.
+$(ECHO_BIN): $(ECHO_SRC)
+	@mkdir -p smoke
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32
+
+echo: $(ECHO_BIN)
 
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
@@ -324,7 +342,7 @@ release:
 #NOTE another directory, and they are regenerable).
 clean:
 	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
-	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) \
+	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) $(ECHO_BIN) \
 	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
@@ -340,6 +358,7 @@ help:
 	@echo "  msglog   build $(MSGLOG_BIN), the message-conformance probe"
 	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
 	@echo "  huewin    build $(HUEWIN_BIN), the tiny window a launch is aimed at"
+	@echo "  echo      build smoke/$(notdir $(ECHO_BIN)), the stdout/stderr capture probe"
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
@@ -355,4 +374,4 @@ help:
 -include $(DEP) $(wildcard obj/tst/*.d)
 
 .PHONY: all test smoke smoke-input smoke-hook hook poll anim pad gfx vpad msglog \
-	hangwin huewin release clean help
+	hangwin huewin echo release clean help

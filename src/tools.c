@@ -49,6 +49,13 @@ static _Thread_local char wread_buf[WINTEST_READ_BUF];
 static _Thread_local char wclip_buf[163840];
 static _Thread_local uint8_t wclip_read[WINTEST_HOOK_CLIP_CAP];
 
+//NOTE: get_output/grep_output's reply buffers, per thread like the two above and
+//NOTE for the same reasons: a ring holds up to WINTEST_OUTPUT_CAP bytes and the
+//NOTE reply goes straight out through add_text_printf8 (textf stages 8 KiB).
+//NOTE wout_scratch is grep's line-scan copy of one ring.
+static _Thread_local char wout_buf[WINTEST_OUTPUT_CAP + 64];
+static _Thread_local char wout_scratch[WINTEST_OUTPUT_CAP + 1];
+
 
 //
 //	result helpers
@@ -1889,6 +1896,191 @@ kill_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 
 //
+//	output capture (output.c)
+//
+
+//NOTE: get_output and grep_output read wintest's own buffers — nothing touches
+//NOTE the app — so neither posts a job to the agent thread: a wedged app must
+//NOTE not be able to block reading its output. Both run on the server thread
+//NOTE under output.c's lock, which is held only for bounded memcpys.
+
+// The stream argument: 0 stdout, 1 stderr, -1 both (the default). INT32_MIN on
+// a malformed value, with the error already reported.
+static int
+get_stream (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	if (!mcpc_tool_has_tpropval (tool, "stream")) return WOUT_BOTH;
+	char s[16] = { 0 };
+	if (!get_str (tool, ucbr, "stream", s, sizeof s, false)) return INT32_MIN;
+	if (!s[0] || !strcmp (s, "both")) return WOUT_BOTH;
+	if (!strcmp (s, "stdout")) return WOUT_STDOUT;
+	if (!strcmp (s, "stderr")) return WOUT_STDERR;
+	errf (ucbr, "'stream' must be one of: stdout, stderr, both");
+	return INT32_MIN;
+}
+
+static void
+get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int32_t pid = 0;
+	if (mcpc_tool_get_tpropval_i32 (tool, "pid", &pid) != MCPC_EC_0 || pid <= 0) {
+		errf (ucbr, "'pid' is a required positive integer");
+		return;
+	}
+	int which = get_stream (tool, ucbr);
+	if (which == INT32_MIN) return;
+	int64_t off = 0;
+	if (mcpc_tool_has_tpropval (tool, "offset")) {
+		int32_t v = get_i32 (tool, ucbr, "offset", 0);
+		if (v == INT32_MIN) return;
+		if (v < 0) { errf (ucbr, "'offset' cannot be negative"); return; }
+		off = v;
+	}
+	int64_t want = 0;			//NOTE: 0 = to the end of the ring
+	if (mcpc_tool_has_tpropval (tool, "length")) {
+		int32_t v = get_i32 (tool, ucbr, "length", 0);
+		if (v == INT32_MIN) return;
+		if (v < 0) { errf (ucbr, "'length' cannot be negative"); return; }
+		want = v;
+	}
+	int peek = get_i32 (tool, ucbr, "peek", 0);
+	if (peek == INT32_MIN) return;
+	int clear = get_i32 (tool, ucbr, "clear", 0);
+	if (clear == INT32_MIN) return;
+
+	DWORD root = wintest_output_root_for ((DWORD) pid);
+	if (!root) {
+		errf (ucbr, "no captured output for pid=%d (never launched here, or its "
+		      "output was already released)", (int) pid);
+		return;
+	}
+	struct wintest_output_stats st;
+	wintest_output_stats_get (root, &st);
+	char head[256];
+	snprintf (head, sizeof head, "pid=%d running=%s", (int) root,
+		  st.running ? "yes" : "no");
+	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", head);
+
+	for (int k = 0; k < 2; k++) {
+		if (which >= 0 && which != k) continue;
+		const char* name = k ? "stderr" : "stdout";
+		if (peek) {
+			snprintf (head, sizeof head,
+				  "%s: %llu written, %llu kept in ring, %llu dropped, "
+				  "next_offset=%llu\n",
+				  name, (unsigned long long) st.total[k],
+				  (unsigned long long) st.kept[k],
+				  (unsigned long long) st.evicted[k],
+				  (unsigned long long) st.total[k]);
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+			continue;
+		}
+		uint64_t from = 0, to = 0;
+		uint64_t n = wintest_output_read (root, k, (uint64_t) off, (size_t) want,
+						  wout_buf, sizeof wout_buf, &from, &to);
+		if (n == (uint64_t) -1) {
+			errf (ucbr, "internal: output entry vanished for pid=%d", (int) root);
+			return;
+		}
+		uint64_t dropped = from > (uint64_t) off ? from - (uint64_t) off : 0;
+		if (!n) {
+			snprintf (head, sizeof head, "%s: nothing new (next_offset=%llu)\n",
+				  name, (unsigned long long) to);
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+			continue;
+		}
+		snprintf (head, sizeof head,
+			  "%s: %llu bytes kept of %llu written (bytes %llu..%llu, "
+			  "next_offset=%llu, dropped=%llu)\n",
+			  name, (unsigned long long) n, (unsigned long long) st.total[k],
+			  (unsigned long long) from, (unsigned long long) to,
+			  (unsigned long long) to, (unsigned long long) dropped);
+		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+		//NOTE: the text itself, straight out (see wout_buf): a ring can hold
+		//NOTE WINTEST_OUTPUT_CAP bytes and textf would cut it at 8 KiB.
+		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", wout_buf);
+	}
+
+	if (clear) {
+		int rc = wintest_output_clear (root, which);
+		if (!rc) {
+			errf (ucbr, "internal: output entry vanished for pid=%d", (int) root);
+			return;
+		}
+		textf (ucbr, "cleared=yes%s", rc == 1 ? " (released: the app had exited and "
+				"both streams are empty)" : "");
+	}
+}
+
+static void
+grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int32_t pid = 0;
+	if (mcpc_tool_get_tpropval_i32 (tool, "pid", &pid) != MCPC_EC_0 || pid <= 0) {
+		errf (ucbr, "'pid' is a required positive integer");
+		return;
+	}
+	char pat[256] = { 0 };
+	if (!get_str (tool, ucbr, "pattern", pat, sizeof pat, true)) return;
+	if (!pat[0]) { errf (ucbr, "'pattern' cannot be empty"); return; }
+	int which = get_stream (tool, ucbr);
+	if (which == INT32_MIN) return;
+	int max_lines = get_i32 (tool, ucbr, "max_lines", WOUTPUT_GREP_MAX);
+	if (max_lines == INT32_MIN) return;
+	if (max_lines < 1) max_lines = 1;
+	if (max_lines > WOUTPUT_GREP_MAX) max_lines = WOUTPUT_GREP_MAX;
+
+	DWORD root = wintest_output_root_for ((DWORD) pid);
+	if (!root) {
+		errf (ucbr, "no captured output for pid=%d (never launched here, or its "
+		      "output was already released)", (int) pid);
+		return;
+	}
+	struct wintest_output_stats st;
+	wintest_output_stats_get (root, &st);
+	char head[256];
+	snprintf (head, sizeof head, "pid=%d pattern='%s' (case-insensitive)\n",
+		  (int) root, pat);
+	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+
+	struct woutput_grep_result res[2];
+	memset (res, 0, sizeof res);
+	int nstreams = wintest_output_grep (root, pat, which, wout_scratch,
+					    which == WOUT_STDERR ? NULL : &res[WOUT_STDOUT],
+					    which == WOUT_STDOUT ? NULL : &res[WOUT_STDERR]);
+	if (nstreams < 0) {
+		errf (ucbr, "internal: output entry vanished for pid=%d", (int) root);
+		return;
+	}
+	for (int k = 0; k < 2; k++) {
+		if (which >= 0 && which != k) continue;
+		const char* name = k ? "stderr" : "stdout";
+		struct woutput_grep_result* r = &res[k];
+		if (!r->nhits && !r->more) {
+			snprintf (head, sizeof head, "%s: no matches\n", name);
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+			continue;
+		}
+		uint64_t shown = r->nhits < (size_t) max_lines ? r->nhits : (uint64_t) max_lines;
+		snprintf (head, sizeof head, "%s: %llu matches%s\n", name,
+			  (unsigned long long) (r->nhits + r->more),
+			  shown < r->nhits + r->more ? " (capped)" : "");
+		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+		for (size_t i = 0; i < shown && i < r->nhits; i++) {
+			//NOTE: "@offset" is the line's absolute byte offset — feed it
+			//NOTE straight into get_output for the surrounding context.
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "  @%llu %s\n",
+							     (unsigned long long) r->hits[i].off,
+							     r->hits[i].text);
+		}
+		if (r->dropped_lines)
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr,
+				"  (a line was lost to ring eviction at the head)\n");
+	}
+}
+
+
+//
 //	capture
 //
 
@@ -2742,6 +2934,32 @@ static const struct wintest_tprop kill_props[] = {
 	P_I ("pid", "Process id to terminate."),
 };
 
+static const struct wintest_tprop output_props[] = {
+	P_I ("pid", "Any pid of the app (the launch's, a window's or a child's): it is "
+		    "resolved to the launch whose captured output it is."),
+	P_SO ("stream", "stdout, stderr or both (default)."),
+	P_IO ("offset", "Byte offset to read from in the stream's offset space (default 0; "
+			"the next_offset a previous reply reported). Bytes before the ring's "
+			"head were dropped and are reported as 'dropped'."),
+	P_IO ("length", "Maximum bytes of text to return (default: everything available). "
+			"The reply's next_offset advances only as far as the returned slice, "
+			"so large output is paged with repeated calls."),
+	P_IO ("peek", "1 = sizes only, no text: each stream's written/kept/dropped counts "
+		      "and its next_offset — the cheap 'is there anything worth reading?' "
+		      "query (default 0)."),
+	P_IO ("clear", "1 = drop the buffers after reading (default 0). A finished app whose "
+		       "both streams are then empty is released at once; a running app keeps "
+		       "capturing into its cleared rings."),
+};
+
+static const struct wintest_tprop grep_props[] = {
+	P_I ("pid", "Any pid of the app, resolved like get_output's."),
+	P_S ("pattern", "Case-insensitive substring to look for, per line (no regex)."),
+	P_SO ("stream", "stdout, stderr or both (default)."),
+	P_IO ("max_lines", "Cap on matches returned (default 256, max 256); the reply says "
+			   "when more were left."),
+};
+
 static const struct wintest_tprop wait_props[] = {
 	P_IO ("pid", "Match windows of this process id."),
 	P_SO ("title_contains", "Match windows whose title contains this substring."),
@@ -2885,6 +3103,20 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "Ask the window to close (WM_CLOSE); terminates its process if it lingers.",
 	  close_window_call, close_props),
 	T ("kill", "Terminate a process by pid.", kill_call, kill_props),
+	T ("get_output",
+	  "Read what a launched app wrote to its stdout/stderr. Every launch captures both "
+	  "into per-app ring buffers (64 KiB each, oldest bytes dropped at the cap); the "
+	  "output outlives the app — 5 minutes after it exits, longer only until then — so a "
+	  "crashed app's last words are still readable. Pages with offset/length; peek=1 "
+	  "answers with sizes only; clear=1 drops the buffers (a finished app with both "
+	  "streams empty is released at once).",
+	  get_output_call, output_props),
+	T ("grep_output",
+	  "Search a launched app's captured stdout/stderr line by line for a "
+	  "case-insensitive substring (no regex) and list the matching lines with their byte "
+	  "offsets — feed an @offset into get_output for the surrounding context. For output "
+	  "too large or too chatty to page through.",
+	  grep_output_call, grep_props),
 	T ("wait_for_window",
 	  "Poll until a window matches pid, title_contains or class (at least one).",
 	  wait_for_window_call, wait_props),

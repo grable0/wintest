@@ -382,6 +382,116 @@ extern size_t wintest_app_pids (DWORD* out, size_t cap);
 extern void wintest_audio_start (void);
 extern void wintest_audio_stop (void);
 
+//
+//	output capture (output.c)
+//
+//	Every launched app's stdout/stderr go to anonymous pipes whose write ends
+//	the child inherits; this section owns the read ends, drains them into
+//	per-app ring buffers on reader threads, and serves get_output/grep_output.
+//	An entry outlives its app: after both streams EOF it retires to pure data
+//	(only the rings) and is kept WINTEST_OUTPUT_KEEP_MS after the exit — a
+//	crashed app's output is exactly what the agent wants to inspect afterwards.
+
+// The ring cap per stream and the post-exit keep time; both overridable so a
+// test build can run the sweep in seconds (like WINTEST_IDLE_MS).
+#ifndef WINTEST_OUTPUT_CAP
+	#define WINTEST_OUTPUT_CAP		65536
+#endif
+#ifndef WINTEST_OUTPUT_KEEP_MS
+	#define WINTEST_OUTPUT_KEEP_MS	(5 * 60 * 1000)
+#endif
+
+// The two streams, as the tools name them.
+enum wintest_output_stream_id {
+	WOUT_STDOUT = 0,
+	WOUT_STDERR = 1,
+	WOUT_BOTH	= -1,		// both streams, stdout first
+};
+
+// One stream's accounting, for the peek/stats replies.
+struct wintest_output_stats {
+	bool running;			// the root pid is still alive
+	uint64_t total[2];		// bytes ever written per stream
+	uint64_t kept[2];		// bytes in the ring per stream
+	uint64_t evicted[2];		// bytes dropped at the head per stream
+};
+
+// One grep hit: a matching line's absolute offset and its text.
+struct woutput_grep_hit {
+	uint64_t off;
+	const char* text;
+};
+
+// One stream's grep result: hits (up to WOUTPUT_GREP_MAX), how many more were
+// left unshown, and whether a line was lost to ring eviction at the head.
+#define WOUTPUT_GREP_MAX 256
+struct woutput_grep_result {
+	struct woutput_grep_hit hits[WOUTPUT_GREP_MAX];
+	size_t nhits;
+	uint64_t more;
+	uint64_t dropped_lines;
+};
+
+// Register pid's capture: the read ends of its stdout/stderr pipes (desktop.c
+// made them at launch and hands them over after CreateProcessW) and one reader
+// thread per pipe. 0 on success, negative on failure — a failure only means the
+// app runs uncaptured, never that the launch failed. A pid already in the table
+// (system pid reuse) has its stale entry dropped first; table pressure evicts
+// the oldest finished entry.
+extern int wintest_output_attach (DWORD pid, HANDLE out_rd, HANDLE err_rd);
+
+// Tear one entry down completely (threads, handles, rings) and forget it. Safe
+// on an unknown or already-retired pid. detach_all does every entry — shutdown
+// calls it; the keep-timer tick and the expedited clear call neither directly.
+extern void wintest_output_detach_pid (DWORD pid);
+extern void wintest_output_detach_all (void);
+
+// The keep-timer sweep, from the agent thread's idle tick: drop every finished
+// entry kept at least WINTEST_OUTPUT_KEEP_MS after its exit. Running entries
+// never expire.
+extern void wintest_output_tick (ULONGLONG now);
+
+// Fill out with pid's per-stream accounting and whether its root is alive.
+extern void wintest_output_stats_get (DWORD pid, struct wintest_output_stats* out);
+
+// Copy the sanitized slice of one stream from absolute byte offset `off`, at
+// most `want` bytes (0 = to the end), into buf (NUL-terminated). *from_off is
+// where the slice really starts (>= off when bytes were dropped at the head),
+// *to_off one past its last byte — the next page's offset. Returns the bytes
+// copied, or (uint64_t) -1 when pid has no entry.
+extern uint64_t wintest_output_read (DWORD pid, int which, uint64_t off, size_t want,
+				     char* buf, size_t cap, uint64_t* from_off,
+				     uint64_t* to_off);
+
+// Empty one stream's ring (which == WOUT_BOTH empties both) and reset its
+// offset space. 0 = unknown pid; 1 = the entry was released on the spot (it
+// was finished and both streams are now empty — the timer is not consulted);
+// 2 = it stays until the keep-timer says otherwise.
+extern int wintest_output_clear (DWORD pid, int which);
+
+// Grep one stream's ring (or both) for lines containing pat, case-insensitive
+// ASCII-folded substring per line — no regex. res0/res1 receive stdout's and
+// stderr's results (pass NULL for a stream not asked for); scratch must hold
+// WINTEST_OUTPUT_CAP + 1 bytes. Returns the streams scanned, or -1 when pid
+// has no entry.
+extern int wintest_output_grep (DWORD pid, const char* pat, int which, char* scratch,
+				struct woutput_grep_result* res0,
+				struct woutput_grep_result* res1);
+
+// The root pid an entry is keyed by for a pid the agent knows (exact match;
+// entries outlive their launch trees), or 0 when there is none. desktop.c's
+// tree scan maps descendant pids to their root before calling in here.
+extern DWORD wintest_output_root (DWORD pid);
+
+// The root pid whose captured output belongs to pid: an exact match in the
+// output table first, else the live launch tree that holds pid mapped to its
+// root (a descendant pid), 0 when neither knows it. Every get_output /
+// grep_output call resolves through here.
+extern DWORD wintest_output_root_for (DWORD pid);
+
+// True when pid has an output entry (running, finished or retained).
+extern bool wintest_output_has (DWORD pid);
+
 // The agent desktop's name. main() always sets it: a pid-suffixed default when
 // --desktop= was not given (two servers on one desktop would fight over its
 // foreground and tear down each other's windows), or the name asked for, which

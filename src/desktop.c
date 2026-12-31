@@ -510,6 +510,32 @@ wintest_launch_of (DWORD pid)
 }
 
 
+// The root pid whose captured output belongs to pid: an exact match in the
+// output table first (entries outlive their launch trees, so this is the common
+// case — including after the tree is gone), else the live launch tree that holds
+// pid mapped to its root. 0 when neither knows the pid. tools.c resolves every
+// get_output/grep_output pid through here.
+DWORD
+wintest_output_root_for (DWORD pid)
+{
+	if (!pid) return 0;
+	DWORD root = wintest_output_root (pid);
+	if (root) return root;
+	//NOTE: under the session lock like every wlaunch[] read (see wsession_cs).
+	wintest_session_lock ();
+	DWORD found = 0;
+	for (size_t i = 0; i < wlaunch_n && !found; i++) {
+		if (wlaunch[i].root == pid) { found = wlaunch[i].root; break; }
+		DWORD pids[WINTEST_MAX_TREE];
+		size_t n = wintest_job_pids (wlaunch[i].job, pids, WINTEST_MAX_TREE);
+		for (size_t j = 0; j < n; j++)
+			if (pids[j] == pid) { found = wlaunch[i].root; break; }
+	}
+	wintest_session_unlock ();
+	return found;
+}
+
+
 // The agent asked this app to end (a close, a kill, an idle close): its exit is
 // then not news, unless it crashed on the way out.
 void
@@ -861,6 +887,9 @@ wintest_session_reset (void)
 	//NOTE: the hook's blocks go with the session: their apps are gone, and a feed
 	//NOTE aimed at a recycled pid would be input to a process that is not ours.
 	wintest_hook_drop_all ();
+	//NOTE: the captured output does NOT go with the session: its whole point is
+	//NOTE outliving the app (a crash's output is what the agent inspects after),
+	//NOTE so the entries stay until their own keep-timer sweeps them (output.c).
 	//NOTE: the next session's wheel aim is a first again: the remembered point
 	//NOTE belongs to a window that is gone, and its handle may be handed out
 	//NOTE again (see wintest_forget_point).
@@ -904,6 +933,10 @@ wintest_agent_main (void* arg)
 			wintest_watch ();
 			//NOTE: close what the agent has forgotten (see wintest_reap_idle).
 			wintest_reap_idle ();
+			//NOTE: drop finished apps' captured output once its keep time has
+			//NOTE run (output.c): the rings outlive the app so a crash's output
+			//NOTE can still be inspected, but not forever.
+			wintest_output_tick (GetTickCount64 ());
 			//NOTE: late spawns join the session's tree here (an app that
 			//NOTE: starts a helper minutes later still gets its windows in
 			//NOTE: the reported set), and its exit is watched from now on.
@@ -1705,28 +1738,56 @@ wintest_launch_job (void* arg)
 	//NOTE: lpDesktop is non-const in the SDK; we never write through it. The
 	//NOTE: station-qualified name leaves no resolution ambiguity.
 	si.lpDesktop = (LPWSTR) wintest_lp_desktop;
-	//NOTE: the child's stdio go to NUL, and the handles are inherited only for
-	//NOTE this. The server's own stdout *is* the JSON-RPC stream: an app that
-	//NOTE prints there puts its text where a response is expected, and the
-	//NOTE client reads "wintest: myapp: hello" as a malformed reply (measured
-	//NOTE 2026-12-29 with smoke/gfx/sdlinput.exe, whose log lines came back as
-	//NOTE the answer to list_windows). An app that wants to say something says
-	//NOTE it in a file or on the agent desktop, not in the protocol.
-	//NOTE: bInheritHandles is TRUE only because STARTF_USESTDHANDLES needs the
-	//NOTE three handles below to be inheritable; nothing else is marked, and
-	//NOTE the protocol pipe ends are not (a caller that marks them its own
-	//NOTE business, and the child's stdio are NUL either way).
+	//NOTE: the child's stdin goes to NUL and its stdout/stderr to per-app capture
+	//NOTE pipes (output.c): the server's own stdout *is* the JSON-RPC stream, so an
+	//NOTE app that printed there put its text where a response is expected — a
+	//NOTE client read "wintest: myapp: hello" as the answer to list_windows
+	//NOTE (measured 2026-12-29 with smoke/gfx/sdlinput.exe). The pipes keep that
+	//NOTE fixed and make the output readable afterwards through get_output /
+	//NOTE grep_output; nothing is ever forwarded to wintest's own stdout or stderr
+	//NOTE (its stderr is an undrained pipe a chatty writer could block — see
+	//NOTE wsession_cs). The read ends are kept here and handed to
+	//NOTE wintest_output_attach once the process exists; the write ends are
+	//NOTE inheritable for the child only. bInheritHandles is TRUE because
+	//NOTE STARTF_USESTDHANDLES needs them; nothing else is marked, and the
+	//NOTE protocol pipe ends are not (a caller that marks them its own business).
 	HANDLE nul = CreateFileW (L"NUL:", GENERIC_READ | GENERIC_WRITE,
 				  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 				  OPEN_EXISTING, 0, NULL);
+	HANDLE out_rd = INVALID_HANDLE_VALUE, err_rd = INVALID_HANDLE_VALUE;
+	HANDLE out_wr = INVALID_HANDLE_VALUE, err_wr = INVALID_HANDLE_VALUE;
 	BOOL inherit = FALSE;
 	if (nul != INVALID_HANDLE_VALUE) {
 		si.hStdInput = nul;
-		si.hStdOutput = nul;
-		si.hStdError = nul;
 		si.dwFlags |= STARTF_USESTDHANDLES;
 		SetHandleInformation (nul, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 		inherit = TRUE;
+	}
+	if (CreatePipe (&out_rd, &out_wr, NULL, 0)
+	    && CreatePipe (&err_rd, &err_wr, NULL, 0)) {
+		//NOTE: the write ends go to the child; the read ends stay here, made
+		//NOTE non-inheritable so no grandchild ever holds them open (a held
+		//NOTE read end would keep the pipe alive after the app exits and the
+		//NOTE reader would never see EOF).
+		SetHandleInformation (out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+		SetHandleInformation (err_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+		SetHandleInformation (out_rd, HANDLE_FLAG_INHERIT, 0);
+		SetHandleInformation (err_rd, HANDLE_FLAG_INHERIT, 0);
+		si.hStdOutput = out_wr;
+		si.hStdError = err_wr;
+		si.dwFlags |= STARTF_USESTDHANDLES;
+		inherit = TRUE;
+	} else {
+		//NOTE: no pipes: fall back to NUL for stdout/stderr like before —
+		//NOTE capture is best effort, the launch is not.
+		if (out_rd != INVALID_HANDLE_VALUE) { CloseHandle (out_rd); out_rd = INVALID_HANDLE_VALUE; }
+		if (out_wr != INVALID_HANDLE_VALUE) { CloseHandle (out_wr); out_wr = INVALID_HANDLE_VALUE; }
+		if (err_rd != INVALID_HANDLE_VALUE) { CloseHandle (err_rd); err_rd = INVALID_HANDLE_VALUE; }
+		if (err_wr != INVALID_HANDLE_VALUE) { CloseHandle (err_wr); err_wr = INVALID_HANDLE_VALUE; }
+		if (nul != INVALID_HANDLE_VALUE) {
+			si.hStdOutput = nul;
+			si.hStdError = nul;
+		}
 	}
 	PROCESS_INFORMATION pi = { 0 };
 	//NOTE: called from the agent thread, so the child and its primary thread
@@ -1736,6 +1797,8 @@ wintest_launch_job (void* arg)
 				  NULL, wcwd, &si, &pi);
 	if (nul != INVALID_HANDLE_VALUE)
 		CloseHandle (nul);
+	if (out_wr != INVALID_HANDLE_VALUE) CloseHandle (out_wr);
+	if (err_wr != INVALID_HANDLE_VALUE) CloseHandle (err_wr);
 	if (!ok) {
 		DWORD err = GetLastError ();
 		//NOTE: the command line in the message: "file not found" is only
@@ -1745,9 +1808,22 @@ wintest_launch_job (void* arg)
 		fprintf (stderr, "wintest: CreateProcess failed (err %lu) for '%ls' "
 			 "(lpDesktop '%ls')\n",
 			 (unsigned long) err, wcmd, wintest_lp_desktop);
+		if (out_rd != INVALID_HANDLE_VALUE) CloseHandle (out_rd);
+		if (err_rd != INVALID_HANDLE_VALUE) CloseHandle (err_rd);
 		free (wcmd);
 		free (wcwd);
 		return -(int) err;	//NOTE: negative rc carries the Win32 error.
+	}
+	//NOTE: capture is best effort, never a launch failure: hand the read ends to
+	//NOTE output.c (one reader thread per pipe) and let the app run uncaptured on
+	//NOTE any failure, exactly like before the pipes existed.
+	if (out_rd != INVALID_HANDLE_VALUE && err_rd != INVALID_HANDLE_VALUE) {
+		if (wintest_output_attach (pi.dwProcessId, out_rd, err_rd))
+			fprintf (stderr, "wintest: cannot start output capture for pid=%lu; "
+				 "it runs uncaptured\n", (unsigned long) pi.dwProcessId);
+	} else {
+		if (out_rd != INVALID_HANDLE_VALUE) CloseHandle (out_rd);
+		if (err_rd != INVALID_HANDLE_VALUE) CloseHandle (err_rd);
 	}
 	free (wcmd);
 	free (wcwd);
@@ -1971,6 +2047,9 @@ wintest_desktop_cleanup (void)
 	wlaunch_n = 0;
 	//NOTE: the hook's blocks with them: the apps are being closed.
 	wintest_hook_drop_all ();
+	//NOTE: the captured output goes too: the server is done, and its rings die
+	//NOTE with it (output.c keeps them only to outlive an app, not a server).
+	wintest_output_detach_all ();
 	if (wintest_desktop) {
 		CloseDesktop (wintest_desktop);
 		wintest_desktop = NULL;

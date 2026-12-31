@@ -29,6 +29,10 @@ release build). No installation: build it, point an MCP client at it.
 - **Real captures.** `PrintWindow` grabs (DWM frame included), PNG-encoded in
   memory, optionally downscaled, with a recording mode that captures before
   and after every state-changing tool call and drops duplicate frames.
+- **Apps talk back.** Every launch captures the app's stdout and stderr into
+  per-app ring buffers (64 KiB each); `get_output` pages through them and
+  `grep_output` searches them line by line. The output outlives the app — a
+  crash's last words are still readable for 5 minutes after it exits.
 - **Robust against the weird.** A hung app cannot take the server down (bounded
   capture, retired agent threads), forgotten apps are closed, and an app that
   dies on its own is reported to the agent instead of vanishing.
@@ -98,6 +102,8 @@ for.
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
+| `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `offset`, `length` (paging; the reply's `next_offset` advances only as far as the slice), `peek` (1: sizes only), `clear` (1: drop the buffers — a finished app with both streams empty is released at once) |
+| `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `max_lines` (default 256); matching lines come with their byte offsets for `get_output` context |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
 | `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also child-control texts and a one-level UI Automation tree) |
 | `hit_test` | `hwnd*`, `x*`, `y*` (which control a click at that image point would hit) |
@@ -327,6 +333,10 @@ ends it with everything at once (a single still grab is just `screenshot`):
   for comparing synthesized input against real interaction by hand.
 - `make hangwin` — a window that never answers, for checking the hang bounds
   above.
+- `make echo` — an output probe (writes known lines to stdout/stderr, with
+  `--hold`, `--flood N` and `--crash` modes) for exercising `get_output` and
+  `grep_output` by hand; `tst/test_output.c` pins the ring, grep and sanitizer
+  logic as a unit test.
 
 ## Limitations
 
@@ -389,6 +399,7 @@ ends it with everything at once (a single still grab is just `screenshot`):
   `winops.c` (window ops), `input.c` (message synthesis), `hook.c` (the
   hook's half: state block, injection, import detector), `scale.c`,
   `capture.c` (PrintWindow + PNG), `text.c`, `rec.c` (recorder),
+  `output.c` (stdout/stderr capture: pipes, reader threads, rings),
   `tools.c` (the MCP tool layer).
 - `hook/` — `wintest_hook.dll` (the patches, the stubs, the `WM_INPUT` pump),
   `wintest_hook.h` (the shared ABI), `hookpe.c` (the PE import walker both
