@@ -176,6 +176,93 @@ poll_foreground (void)
 #define POLL_HOTKEY_VK	VK_F13
 static int hotkey_reg;
 
+// The clipboard half's state: how many WM_CLIPBOARDUPDATE the app has heard.
+static unsigned clip_updates;
+
+//NOTE: read the clipboard's CF_UNICODETEXT as it stands and log it — the way an
+//NOTE app pasting would. Through the hook this answers from the app's block and
+//NOTE the machine's clipboard is never read; the driver only asks for the writes
+//NOTE once the hook is known alive, so an unhooked run never gets here.
+static void
+poll_clip_read (const char* tag)
+{
+	if (!OpenClipboard (NULL)) {
+		logline ("%s open failed err=%lu", tag, GetLastError ());
+		return;
+	}
+	if (IsClipboardFormatAvailable (CF_UNICODETEXT)) {
+		HANDLE h = GetClipboardData (CF_UNICODETEXT);
+		if (h) {
+			void* p = GlobalLock (h);
+			if (p) {
+				char utf8[256];
+				int n = WideCharToMultiByte (CP_UTF8, 0, (LPCWSTR) p, -1,
+							     utf8, (int) sizeof utf8,
+							     NULL, NULL);
+				if (n <= 0) n = 0;
+				if (n >= (int) sizeof utf8) n = (int) sizeof utf8 - 1;
+				utf8[n] = '\0';
+				logline ("clipget text=%s", utf8);
+				GlobalUnlock (h);
+			}
+		}
+	} else
+		logline ("clipget none");
+	CloseClipboard ();
+}
+
+// The round trip the way an app writes: empty, set a marker, read it back, and
+// the answers the format questions give. Through the hook this lands entirely in
+// the app's block — the machine's clipboard never hears of it — and the marker is
+// what the driver then reads back through the set_clipboard tool.
+static void
+poll_clip_rt (void)
+{
+	if (!OpenClipboard (NULL)) {
+		logline ("clip rt open failed err=%lu", GetLastError ());
+		return;
+	}
+	int empty = EmptyClipboard () ? 1 : 0;
+	const wchar_t marker[] = L"poll-marker";
+	int set = 0;
+	HGLOBAL hg = GlobalAlloc (GMEM_MOVEABLE, sizeof marker);
+	if (hg) {
+		void* p = GlobalLock (hg);
+		if (p) {
+			memcpy (p, marker, sizeof marker);
+			GlobalUnlock (hg);
+		}
+		set = SetClipboardData (CF_UNICODETEXT, hg) ? 1 : 0;
+	}
+	int avail = IsClipboardFormatAvailable (CF_UNICODETEXT) ? 1 : 0;
+	int enumc = 0;
+	{
+		UINT fmt = 0;
+		while ((fmt = EnumClipboardFormats (fmt)) && enumc < 8) enumc++;
+	}
+	int get = 0;
+	char text[64] = "?";
+	if (avail) {
+		HANDLE h = GetClipboardData (CF_UNICODETEXT);
+		if (h) {
+			void* p = GlobalLock (h);
+			if (p) {
+				int n = WideCharToMultiByte (CP_UTF8, 0, (LPCWSTR) p, -1,
+							     text, (int) sizeof text,
+							     NULL, NULL);
+				if (n <= 0) n = 0;
+				if (n >= (int) sizeof text) n = (int) sizeof text - 1;
+				text[n] = '\0';
+				get = 1;
+				GlobalUnlock (h);
+			}
+		}
+	}
+	CloseClipboard ();
+	logline ("clip rt set=%d get=%d text=%s empty=%d avail=%d enum=%d",
+		 set, get, text, empty, avail, enumc);
+}
+
 // The polled keys: one GetAsyncKeyState per key per frame, and the marker moves
 // while one is down. No message is involved anywhere in this. The idiom is the
 // documented one — bit 0x8000, "down" — which is what the hook's per-API mapping
@@ -263,6 +350,20 @@ poll_proc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		//NOTE line. wParam is the id, lParam the key, as the stubs' table
 		//NOTE says they are.
 		logline ("hotkey id=%d vk=%d", (int) wp, (int) lp);
+		return 0;
+	case WM_CLIPBOARDUPDATE:
+		//NOTE: what the set_clipboard tool posts at the app's windows after
+		//NOTE a write: the app hears the change the way a listener hears it,
+		//NOTE and reads the text back through the stubs — the agent's bytes,
+		//NOTE from the app's own block.
+		clip_updates++;
+		logline ("clipupdate n=%u", clip_updates);
+		poll_clip_read ("clipget");
+		return 0;
+	case WM_APP + 1:
+		//NOTE: the driver's ask for the round trip, sent only once describe_window
+		//NOTE has said the hook is alive — see poll_clip_rt.
+		poll_clip_rt ();
 		return 0;
 	case WM_KEYDOWN:
 	case WM_KEYUP:

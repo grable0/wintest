@@ -659,6 +659,50 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 		note ("hook leg: the hotkey registered and the chord fired");
 	}
 
+	//NOTE: the clipboard half. set_clipboard writes text into the app's virtual
+	//NOTE clipboard and posts WM_CLIPBOARDUPDATE at its windows; the probe hears
+	//NOTE it and reads the text back through the stubs — the agent's bytes from
+	//NOTE the app's own block, the machine's clipboard nowhere in it. Then the
+	//NOTE driver asks for the app's own round trip (WM_APP+1, sent only now that
+	//NOTE the hook is known alive), which leaves the probe's marker in the block,
+	//NOTE and the tool reads that back: both directions of the virtual clipboard.
+	note ("hook leg: set_clipboard set (the app's virtual clipboard)");
+	resp = call_tool (s, "set_clipboard",
+			  "{\"action\":\"set\",\"text\":\"poll-from-agent\"}");
+	if (!strstr (resp, "1 hooked app"))
+		die ("hook leg: set_clipboard did not reach the probe: %.300s", resp);
+	free (resp);
+	Sleep (300);
+	if (applog) {
+		if (!count_hits (applog, "poll: clipupdate"))
+			die ("hook leg: the probe never heard WM_CLIPBOARDUPDATE — the "
+			     "write's notification did not reach the app");
+		if (!count_hits (applog, "poll: clipget text=poll-from-agent"))
+			die ("hook leg: the probe did not read back the text the tool wrote — "
+			     "the write did not land in the app's block");
+		note ("hook leg: the agent's text reached the app and it read it back");
+	}
+	note ("hook leg: send_message WM_APP+1 (the app's clipboard round trip)");
+	resp = call_tool (s, "send_message",
+			  xfmt ("{\"hwnd\":%lld,\"msg\":32769}", hwnd));
+	free (resp);
+	Sleep (200);
+	if (applog) {
+		if (!count_hits (applog, "poll: clip rt set=1 get=1"))
+			die ("hook leg: the probe's clipboard round trip failed — SetClipboardData "
+			     "or GetClipboardData did not go through the hook");
+		if (!count_hits (applog, "poll: clip rt set=1 get=1 text=poll-marker"))
+			die ("hook leg: the probe read back text its own write did not put "
+			     "there");
+		note ("hook leg: the app's own clipboard write round-tripped through the block");
+	}
+	resp = call_tool (s, "set_clipboard", "{\"action\":\"get\"}");
+	if (!strstr (resp, "poll-marker"))
+		die ("hook leg: set_clipboard get did not return the app's own write: %.300s",
+		     resp);
+	note ("hook leg: set_clipboard get read the app's write back");
+	free (resp);
+
 	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
 	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
 	//NOTE probe reads as raw input and turns its crosshair with. Three moves: the

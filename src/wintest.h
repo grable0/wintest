@@ -647,6 +647,20 @@ extern void wintest_screen_profile_clear (void);
 extern bool wintest_screen_profile_get (int* width, int* height);
 extern void wintest_screen_notify (int width, int height);
 
+// The virtual clipboard (set_clipboard): the app's own clipboard, answered from
+// its block alone — the DLL's stubs never fall through, so the user's clipboard
+// is never the app's to read or write. One format at a time, the last write
+// wins; the bytes are capped at WINTEST_HOOK_CLIP_CAP (hook/wintest_hook.h).
+// The set writes post WM_CLIPBOARDUPDATE at the app's top-level windows, the
+// way a real clipboard change reaches a listening app.
+extern int wintest_clip_set (DWORD pid, uint32_t fmt, const uint8_t* bytes, size_t len);
+extern int wintest_clip_set_all (uint32_t fmt, const uint8_t* bytes, size_t len);
+extern int wintest_clip_get (DWORD pid, uint32_t* fmt, uint32_t* len, uint8_t* buf, size_t cap);
+
+// The pids that have a block, up to cap; how many were copied. A broadcast's
+// walk: the pid list a set-all or a per-app read goes around.
+extern size_t wintest_hook_pids (DWORD* pids, size_t cap);
+
 // The two lines describe_window appends. Both take the running length of the
 // buffer (wintest_append's convention) and append a whole line, or nothing at
 // all: detect says which input APIs the app imports (read out of its images, so

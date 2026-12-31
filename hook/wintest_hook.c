@@ -236,6 +236,24 @@ wintest_hook_write_end_quiet (struct wintest_hook_abi* b)
 	InterlockedExchange ((LONG*) &b->lock, 0);
 }
 
+//NOTE: the plain lock: mutual exclusion with the writers, without the sequence
+//NOTE dance. For the stubs that copy the clipboard bytes, which live past the
+//NOTE snapshot's header: a writer holds the lock across its whole write, so a
+//NOTE reader that takes it too cannot catch the bytes half-changed — and the
+//NOTE seqlock's retry would not help, the bytes not being in the snapshot.
+static void
+wintest_hook_read_lock (struct wintest_hook_abi* b)
+{
+	while (InterlockedExchange ((LONG*) &b->lock, 1))
+		Sleep (0);
+}
+
+static void
+wintest_hook_read_unlock (struct wintest_hook_abi* b)
+{
+	InterlockedExchange ((LONG*) &b->lock, 0);
+}
+
 
 //
 //	the stubs
@@ -1212,6 +1230,234 @@ wintest_hook_unreghotkey (HWND hwnd, int id)
 
 
 //
+//	the clipboard
+//
+
+//NOTE: every stub here answers from the block alone and never falls through to
+//NOTE the real API: the user's clipboard is the one leak that is *data*, not
+//NOTE state, so an app's reads and writes stay inside its own virtual one. Open
+//NOTE and Close always succeed (there is no real open to fail), one format is
+//NOTE stored at a time and the last write wins, and rendering is immediate —
+//NOTE SetClipboardData copies the bytes here at once, so no app is ever asked
+//NOTE to render on demand: WM_RENDERFORMAT never comes, and a delayed-rendering
+//NOTE app's data is simply its bytes at the moment it sets them.
+
+//NOTE: the clipboard's memory lives in kernel32's heap, and the handles the app
+//NOTE gets back must come from the heap the app's own GlobalLock reads — the
+//NOTE entries are pulled here, on the app's thread at first use, never in
+//NOTE DllMain (the loader lock is no place to call GetProcAddress), and kernel32
+//NOTE is mapped by the time any stub can run (the DLL's own import guarantees
+//NOTE it).
+typedef HGLOBAL (WINAPI *wintest_hook_galloc_t) (UINT, SIZE_T);
+typedef void* (WINAPI *wintest_hook_glock_t) (HGLOBAL);
+typedef BOOL (WINAPI *wintest_hook_gunlock_t) (HGLOBAL);
+typedef SIZE_T (WINAPI *wintest_hook_gsize_t) (HGLOBAL);
+typedef HGLOBAL (WINAPI *wintest_hook_gfree_t) (HGLOBAL);
+
+struct wintest_hook_glob {
+	wintest_hook_galloc_t alloc;
+	wintest_hook_glock_t lock;
+	wintest_hook_gunlock_t unlock;
+	wintest_hook_gsize_t size;
+	wintest_hook_gfree_t free;
+	bool tried;
+};
+
+static struct wintest_hook_glob wintest_clip_glob;
+
+static bool
+wintest_hook_glob_resolve (void)
+{
+	if (wintest_clip_glob.tried) return wintest_clip_glob.alloc != NULL;
+	wintest_clip_glob.tried = true;
+	HMODULE k32 = GetModuleHandleW (L"kernel32.dll");
+	if (!k32) return false;
+	wintest_clip_glob.alloc = (wintest_hook_galloc_t) (void*) GetProcAddress (k32, "GlobalAlloc");
+	wintest_clip_glob.lock = (wintest_hook_glock_t) (void*) GetProcAddress (k32, "GlobalLock");
+	wintest_clip_glob.unlock = (wintest_hook_gunlock_t) (void*) GetProcAddress (k32, "GlobalUnlock");
+	wintest_clip_glob.size = (wintest_hook_gsize_t) (void*) GetProcAddress (k32, "GlobalSize");
+	wintest_clip_glob.free = (wintest_hook_gfree_t) (void*) GetProcAddress (k32, "GlobalFree");
+	return wintest_clip_glob.alloc && wintest_clip_glob.lock && wintest_clip_glob.unlock &&
+	       wintest_clip_glob.size && wintest_clip_glob.free;
+}
+
+//NOTE: the HGLOBAL GetClipboardData hands out, cached per contents: the
+//NOTE clipboard owns it (the app must not free it — the real API's contract,
+//NOTE kept), so it is built once and reused while the bytes are the same ones.
+//NOTE clip_seq is what "the same" means: it bumps on every write and every
+//NOTE empty, so a handle tagged with a sequence *is* the contents of that
+//NOTE sequence. The old handle is freed when a rebuild replaces it, which
+//NOTE bounds the cache to the one block the clipboard owns — a write that
+//NOTE invalidates it without a following read leaks nothing but that block.
+static HGLOBAL wintest_clip_hg;
+static uint32_t wintest_clip_hg_seq;
+
+//NOTE: the bytes on their way to a handle: out of the mapping under the lock,
+//NOTE into the handle after it. 64 KiB of BSS, far cheaper than holding a
+//NOTE cross-process spinlock across a GlobalAlloc.
+static uint8_t wintest_clip_scratch[WINTEST_HOOK_CLIP_CAP];
+
+static BOOL WINAPI
+wintest_hook_clipopen (HWND hwnd)
+{
+	(void) hwnd;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPOPEN]);
+	return TRUE;
+}
+
+static BOOL WINAPI
+wintest_hook_clipclose (void)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPCLOSE]);
+	return TRUE;
+}
+
+static BOOL WINAPI
+wintest_hook_clipempty (void)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPEMPTY]);
+	if (!b) return FALSE;
+	wintest_hook_write_begin (b);
+	b->clip_valid = 0;
+	b->clip_hg = 0;		//NOTE: the cached handle is the old contents' now.
+	b->clip_seq += 1;
+	wintest_hook_write_end_quiet (b);
+	return TRUE;
+}
+
+//NOTE: the app's handle is locked before the write lock is taken (the copy is
+//NOTE of *its* bytes) and the bytes and the header land in one go under it, so
+//NOTE a reader snapshotting mid-write cannot catch the new length over the old
+//NOTE bytes. Past the cap the data truncates — the truncated length is what the
+//NOTE app reads back, never a silent drop. The real API hands back a handle it
+//NOTE may have reallocated; the app's own is still the valid one here, so it
+//NOTE is the answer.
+static HANDLE WINAPI
+wintest_hook_clipset (UINT fmt, HANDLE hmem)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPSET]);
+	if (!b || !hmem) return NULL;
+	if (!wintest_hook_glob_resolve ()) return NULL;
+	void* p = wintest_clip_glob.lock (hmem);
+	if (!p) return NULL;
+	SIZE_T sz = wintest_clip_glob.size (hmem);
+	size_t n = sz > (SIZE_T) WINTEST_HOOK_CLIP_CAP ? (SIZE_T) WINTEST_HOOK_CLIP_CAP
+		                       : (size_t) sz;
+	wintest_hook_write_begin (b);
+	b->clip_valid = 1;
+	b->clip_fmt = fmt;
+	b->clip_len = (uint32_t) n;
+	if (n) memcpy (b->clip_data, p, n);
+	b->clip_seq += 1;
+	b->clip_hg = 0;		//NOTE: the cached handle is the old contents' now.
+	wintest_hook_write_end_quiet (b);
+	wintest_clip_glob.unlock (hmem);
+	return hmem;
+}
+
+static HANDLE WINAPI
+wintest_hook_clipget (UINT fmt)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPGET]);
+	if (!b || !fmt) return NULL;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	//NOTE: a mismatch is the real API's answer — NULL, meaning "no data in that
+	//NOTE format" — and emphatically not the real clipboard's data: this app's
+	//NOTE clipboard is the block's, and only the block's.
+	if (!snap.clip_valid || snap.clip_fmt != fmt) return NULL;
+	//NOTE: the cached handle, when the contents it was built from are still the
+	//NOTE contents: the sequence match *is* the contents match (see above).
+	if (wintest_clip_hg && wintest_clip_hg_seq == snap.clip_seq)
+		return (HANDLE) wintest_clip_hg;
+	if (!wintest_hook_glob_resolve ()) return NULL;
+	//NOTE: the bytes leave the mapping under the plain lock, and the handle is
+	//NOTE built after it is back: GlobalAlloc is no place to hold a spinlock
+	//NOTE other processes' stubs spin on. The handle is tagged with the
+	//NOTE sequence the bytes were read at, so a write that landed meanwhile
+	//NOTE mismatches on the next read and rebuilds — the stale handle is never
+	//NOTE handed out.
+	wintest_hook_read_lock (b);
+	uint32_t cvalid = b->clip_valid;
+	uint32_t cfmt = b->clip_fmt;
+	uint32_t clen = b->clip_len;
+	uint32_t cseq = b->clip_seq;
+	if (clen > (uint32_t) WINTEST_HOOK_CLIP_CAP) clen = (uint32_t) WINTEST_HOOK_CLIP_CAP;
+	if (clen) memcpy (wintest_clip_scratch, b->clip_data, clen);
+	wintest_hook_read_unlock (b);
+	if (!cvalid || cfmt != fmt) return NULL;
+	HGLOBAL old = wintest_clip_hg;
+	HGLOBAL hg = wintest_clip_glob.alloc (GMEM_MOVEABLE, clen ? clen : 1);
+	if (!hg) return NULL;
+	void* p = wintest_clip_glob.lock (hg);
+	if (!p) {
+		wintest_clip_glob.free (hg);
+		return NULL;
+	}
+	if (clen) memcpy (p, wintest_clip_scratch, clen);
+	wintest_clip_glob.unlock (hg);
+	wintest_clip_hg = hg;
+	wintest_clip_hg_seq = cseq;
+	wintest_hook_read_lock (b);
+	if (b->clip_seq == cseq) b->clip_hg = (uintptr_t) hg;
+	wintest_hook_read_unlock (b);
+	if (old) wintest_clip_glob.free (old);
+	//NOTE: the clipboard owns the handle, as the real API's contract goes: the
+	//NOTE app locks and reads it and must not free it. An app that does breaks
+	//NOTE the contract the real clipboard states the same way.
+	return (HANDLE) hg;
+}
+
+static UINT WINAPI
+wintest_hook_clipenum (UINT fmt)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPENUM]);
+	if (!b) return 0;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	//NOTE: the single-format walk the real API's loop expects: the stored format
+	//NOTE first, then the end. There is nothing else to enumerate — one format
+	//NOTE is stored at a time, and the last write wins.
+	if (!snap.clip_valid) return 0;
+	if (!fmt) return snap.clip_fmt;
+	if (fmt == snap.clip_fmt) return 0;
+	return 0;
+}
+
+static BOOL WINAPI
+wintest_hook_clipavail (UINT fmt)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPAVAIL]);
+	if (!b) return FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	return (snap.clip_valid && snap.clip_fmt == fmt) ? TRUE : FALSE;
+}
+
+static DWORD WINAPI
+wintest_hook_clipseq (void)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CLIPSEQ]);
+	if (!b) return 0;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	return snap.clip_seq;
+}
+
+
+//
 //	the pump: delivering raw input
 //
 // RegisterRawInputDevices is a promise of *events*: the app waits for WM_INPUT
@@ -1377,6 +1623,14 @@ wintest_hook_stub (int id, const char* name)
 	case WINTEST_HOOK_SETDC:		return (void*) wintest_hook_setdc;
 	case WINTEST_HOOK_REGHOTKEY:		return (void*) wintest_hook_reghotkey;
 	case WINTEST_HOOK_UNREGHOTKEY:	return (void*) wintest_hook_unreghotkey;
+	case WINTEST_HOOK_CLIPOPEN:		return (void*) wintest_hook_clipopen;
+	case WINTEST_HOOK_CLIPCLOSE:		return (void*) wintest_hook_clipclose;
+	case WINTEST_HOOK_CLIPEMPTY:		return (void*) wintest_hook_clipempty;
+	case WINTEST_HOOK_CLIPSET:		return (void*) wintest_hook_clipset;
+	case WINTEST_HOOK_CLIPGET:		return (void*) wintest_hook_clipget;
+	case WINTEST_HOOK_CLIPENUM:		return (void*) wintest_hook_clipenum;
+	case WINTEST_HOOK_CLIPAVAIL:		return (void*) wintest_hook_clipavail;
+	case WINTEST_HOOK_CLIPSEQ:		return (void*) wintest_hook_clipseq;
 	default:				return NULL;
 	}
 }

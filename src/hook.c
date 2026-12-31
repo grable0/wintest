@@ -671,6 +671,150 @@ wintest_screen_notify (int width, int height)
 
 
 //
+//	the virtual clipboard (the set_clipboard tool's half)
+//
+
+//NOTE: the write path, as the stubs' inverse: under each target block's write
+//NOTE lock the bytes and the format land in the block and clip_seq bumps, so
+//NOTE the app's GetClipboardData stub sees a coherent new clipboard — and the
+//NOTE sequence bump is what invalidates the DLL's cached HGLOBAL for it, the
+//NOTE stub rebuilding the handle on the app's next read. wintest never touches
+//NOTE that handle (see the block's note on clip_hg).
+
+//NOTE: the plain lock, the DLL's reader side mirrored here: the writers — the
+//NOTE feeds above and the DLL's own stubs — hold it across their whole write,
+//NOTE so the tool's clipboard read takes it too and cannot catch the header and
+//NOTE the bytes from two different states. No sequence dance: a read changes
+//NOTE nothing, and the bytes live past the snapshot's header.
+static void
+wintest_hook_read_lock (struct wintest_hook_abi* b)
+{
+	while (InterlockedExchange ((volatile LONG*) &b->lock, 1))
+		Sleep (0);
+}
+
+static void
+wintest_hook_read_unlock (struct wintest_hook_abi* b)
+{
+	InterlockedExchange ((volatile LONG*) &b->lock, 0);
+}
+
+// The pids that have a block, up to cap; how many were copied. The tool walks
+// these for a broadcast; a pid that goes away in between costs its step a
+// lookup that finds nothing, which the steps below already handle.
+size_t
+wintest_hook_pids (DWORD* pids, size_t cap)
+{
+	wintest_hook_lock ();
+	size_t n = 0;
+	for (size_t i = 0; i < wintest_hook_n && n < cap; i++)
+		pids[n++] = wintest_hooks[i].pid;
+	wintest_hook_unlock ();
+	return n;
+}
+
+//NOTE: the notification the real clipboard makes to windows that listen for
+//NOTE format changes: posted at the app's top-level windows after a write, the
+//NOTE way a real clipboard change reaches an app that asked with
+//NOTE AddClipboardFormatListener. The stubs do not track listeners, so every
+//NOTE top-level window hears it — an app that did not ask ignores a message
+//NOTE DefWindowProc knows nothing of. The walk is by pid through the desktop's
+//NOTE top-level windows, never EnumThreadWindows: that one takes a thread id,
+//NOTE and a pid handed to it enumerates nothing (measured 2026-12-29 — the
+//NOTE probe never heard the write it was sent).
+static BOOL CALLBACK
+wintest_clip_enum_cb (HWND hwnd, LPARAM lp)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId (hwnd, &pid);
+	if (pid != (DWORD) lp) return TRUE;
+	PostMessageW (hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+	return TRUE;
+}
+
+static void
+wintest_clip_notify (DWORD pid)
+{
+	EnumWindows (wintest_clip_enum_cb, (LPARAM) (uintptr_t) pid);
+}
+
+// The write itself, under the block's lock: bytes, format, sequence bump, and
+// the DLL's cached handle dropped.
+static void
+wintest_clip_write (struct wintest_hook_abi* b, uint32_t fmt, const uint8_t* bytes, size_t len)
+{
+	wintest_hook_begin (b);
+	b->clip_valid = 1;
+	b->clip_fmt = fmt;
+	b->clip_len = (uint32_t) len;
+	if (len) memcpy (b->clip_data, bytes, len);
+	b->clip_seq += 1;
+	b->clip_hg = 0;
+	wintest_hook_end (b);
+}
+
+// Set one app's clipboard and tell its windows. 0 ok; -1 no block for the pid;
+// -2 the bytes do not fit the block's cap (the tool refuses those first).
+int
+wintest_clip_set (DWORD pid, uint32_t fmt, const uint8_t* bytes, size_t len)
+{
+	if (len > WINTEST_HOOK_CLIP_CAP) return -2;
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	if (!b) return -1;
+	wintest_clip_write (b, fmt, bytes, len);
+	wintest_clip_notify (pid);
+	return 0;
+}
+
+// Set every hooked app's clipboard and tell their windows: the same write, once
+// per block. How many apps were written; 0 when none is hooked, or the bytes do
+// not fit.
+int
+wintest_clip_set_all (uint32_t fmt, const uint8_t* bytes, size_t len)
+{
+	if (len > WINTEST_HOOK_CLIP_CAP) return 0;
+	DWORD pids[WINTEST_MAX_HOOKS];
+	size_t n = wintest_hook_pids (pids, WINTEST_MAX_HOOKS);
+	int written = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (wintest_clip_set (pids[i], fmt, bytes, len)) continue;
+		written++;
+	}
+	return written;
+}
+
+// Read one app's clipboard out: *fmt and *len say what is stored (0/0 when
+// nothing is), and up to cap bytes are copied. 0 ok; -1 no block for the pid;
+// -2 nothing stored; -3 the buffer is smaller than what is stored — *len then
+// says how much it would need.
+int
+wintest_clip_get (DWORD pid, uint32_t* fmt, uint32_t* len, uint8_t* buf, size_t cap)
+{
+	if (fmt) *fmt = 0;
+	if (len) *len = 0;
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	if (!b) return -1;
+	wintest_hook_read_lock (b);
+	uint32_t valid = b->clip_valid;
+	uint32_t f = b->clip_fmt;
+	uint32_t n = b->clip_len;
+	if (n > (uint32_t) WINTEST_HOOK_CLIP_CAP) n = (uint32_t) WINTEST_HOOK_CLIP_CAP;
+	if (valid && n && buf && n > cap) {
+		wintest_hook_read_unlock (b);
+		if (fmt) *fmt = f;
+		if (len) *len = n;
+		return -3;
+	}
+	if (valid && n && buf) memcpy (buf, b->clip_data, n);
+	wintest_hook_read_unlock (b);
+	if (!valid) return -2;
+	if (fmt) *fmt = f;
+	if (len) *len = n;
+	return 0;
+}
+
+
+//
 //	the report describe_window prints
 //
 

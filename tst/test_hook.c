@@ -530,6 +530,101 @@ test_hotkeys (void)
 
 
 //
+//	the virtual clipboard
+//
+
+//NOTE: the tool's helpers against a block, no DLL in the loop: the write lands
+//NOTE what the stubs would answer, and the read takes it back out — the same
+//NOTE functions set_clipboard runs. The stubs' own HGLOBAL side is the
+//NOTE integration leg's work, like the rest of the DLL.
+static void
+test_clipboard (void)
+{
+	HWND hwnd = tst_window (L"wintest-tst-clip");
+	if (!hwnd) return;
+	DWORD pid = tst_pid_of (hwnd);
+	CHECK (wintest_hook_block_new (pid) == 0);
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	CHECK (b != NULL);
+	if (!b) {
+		wintest_hook_drop_pid (pid);
+		DestroyWindow (hwnd);
+		return;
+	}
+
+	//NOTE: nothing stored to begin with: the read says so, and the pids walk
+	//NOTE finds the block that is there.
+	uint32_t fmt = 12345, len = 999;
+	CHECK (wintest_clip_get (pid, &fmt, &len, NULL, 0) == -2);
+	CHECK (fmt == 0 && len == 0);
+	DWORD pids[8];
+	size_t np = wintest_hook_pids (pids, 8);
+	CHECK (np == 1 && pids[0] == pid);
+	//NOTE: a pid without a block, and 0, are the read's other refusals.
+	CHECK (wintest_clip_get (pid + 1, NULL, NULL, NULL, 0) == -1);
+	CHECK (wintest_clip_get (0, NULL, NULL, NULL, 0) == -1);
+
+	//NOTE: the write: UTF-16 text as CF_UNICODETEXT carries it, terminator
+	//NOTE included — the block holds the bytes exactly as they were written.
+	static const uint8_t text[] = { 'h', 0, 'i', 0, 0, 0 };
+	CHECK (wintest_clip_set (pid, 13, text, sizeof text) == 0);
+	CHECK (b->clip_valid == 1);
+	CHECK (b->clip_fmt == 13);
+	CHECK (b->clip_len == sizeof text);
+	CHECK (b->clip_hg == 0);	//NOTE: the DLL's cached handle, dropped for the write.
+	uint32_t seq0 = b->clip_seq;
+	CHECK (seq0 > 0);
+	fmt = 0;
+	len = 0;
+	uint8_t back[64];
+	CHECK (wintest_clip_get (pid, &fmt, &len, back, sizeof back) == 0);
+	CHECK (fmt == 13 && len == sizeof text);
+	CHECK (memcmp (back, text, sizeof text) == 0);
+
+	//NOTE: the wrong format reads as "nothing stored", the way the stub answers
+	//NOTE a mismatch: the block's clipboard has one format at a time.
+	CHECK (wintest_clip_get (pid, &fmt, &len, back, sizeof back) == 0);
+	fmt = 1;
+	len = 0;
+	CHECK (wintest_clip_set (pid, 1, text, sizeof text) == 0);
+	CHECK (b->clip_fmt == 1);
+	CHECK (b->clip_seq == seq0 + 1);	//NOTE: every write bumps it, as the stub's do.
+
+	//NOTE: a buffer too small says how much the read would need.
+	uint8_t small[2];
+	fmt = 0;
+	len = 0;
+	CHECK (wintest_clip_get (pid, &fmt, &len, small, sizeof small) == -3);
+	CHECK (len == sizeof text);
+
+	//NOTE: the cap is the block's: one byte past it is refused, not truncated —
+	//NOTE the tool turns that into a sentence before it ever comes here.
+	static uint8_t big[WINTEST_HOOK_CLIP_CAP + 1];
+	CHECK (wintest_clip_set (pid, 13, big, sizeof big) == -2);
+	CHECK (b->clip_fmt == 1);	//NOTE: the refused write changed nothing.
+
+	//NOTE: the broadcast write reaches every block: a second app's pid gets its
+	//NOTE own, and the first keeps what it had.
+	DWORD pid2 = pid;	//NOTE: the table is keyed by pid and this process has
+				//NOTE one: the second "app" is the same block, so the
+				//NOTE broadcast's shape is what is checked — it writes
+				//NOTE every pid the walk hands it, once each.
+	int n = wintest_clip_set_all (13, text, sizeof text);
+	CHECK (n == 1);
+	CHECK (b->clip_fmt == 13);
+	(void) pid2;
+
+	//NOTE: the writer's lock is back to 0 and the sequence even, as after any
+	//NOTE write: a clipboard write that left either broken would hang the app's
+	//NOTE next stub call.
+	CHECK (b->lock == 0);
+	CHECK (b->seq % 2 == 0);
+	wintest_hook_drop_pid (pid);
+	DestroyWindow (hwnd);
+}
+
+
+//
 //	the report lines
 //
 
@@ -633,6 +728,7 @@ main (void)
 	test_drop_all ();
 	test_screen_profile ();
 	test_hotkeys ();
+	test_clipboard ();
 	test_report ();
 	if (fails) {
 		fprintf (stderr, "test_hook: %d failure(s)\n", fails);

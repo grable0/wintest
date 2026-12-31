@@ -5,6 +5,10 @@
 // every geometry report gives scaled-space and real-pixel values.
 
 #include "wintest.h"
+//NOTE: the hook block's clipboard cap (WINTEST_HOOK_CLIP_CAP), which the tool's
+//NOTE buffers are sized from: the block and the tool must never disagree about
+//NOTE how much a clipboard holds.
+#include "wintest_hook.h"
 
 #include <mcpc/mcpc.h>
 
@@ -35,6 +39,15 @@ static mcpc_server_t* wintest_sv;	// kept for the shutdown tool
 //NOTE thread that owns it, and a wedged one takes its own with it instead of
 //NOTE leaking a malloc nobody can name.
 static _Thread_local char wread_buf[WINTEST_READ_BUF];
+
+//NOTE: set_clipboard's two big buffers, per thread like wread_buf and for the
+//NOTE same reasons. The reply quotes whole clipboards — a broadcast reads every
+//NOTE hooked app's, and a 64 KiB binary is 87384 characters of base64 — so it
+//NOTE goes out through mcpc_ucbr_toolcall_add_text_printf8 directly: textf
+//NOTE stages through 8 KiB and would cut the content. The read buffer holds one
+//NOTE app's block bytes on their way into the reply.
+static _Thread_local char wclip_buf[163840];
+static _Thread_local uint8_t wclip_read[WINTEST_HOOK_CLIP_CAP];
 
 
 //
@@ -2087,6 +2100,430 @@ set_screen_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 
 //
+//	set_clipboard
+//
+// The app's virtual clipboard: the bytes its clipboard stubs answer from and the
+// ones its writes land in, in the hook block and nowhere else — the stubs never
+// fall through, so neither the tool nor the app can reach the machine's
+// clipboard from here, and the user's clipboard is never the app's. set stores
+// text (UTF-8, as CF_UNICODETEXT by default) or base64 bytes for an explicit
+// format, in the target app's block or every hooked app's, and the write posts
+// WM_CLIPBOARDUPDATE at the app's windows the way a real clipboard change
+// reaches a listening one. get reads a block's clipboard back: text formats
+// decoded to UTF-8, anything else base64.
+
+enum wintest_clip_action { WT_CLIP_SET, WT_CLIP_GET };
+
+struct wintest_clip_job {
+	int action;
+	HWND hwnd;		//NULL: every hooked app
+	uint32_t fmt;
+	uint8_t* bytes;		//set: the wire bytes — owned by the caller's frame,
+				//NOT freed by the job (an abandoned one still points
+				//at them, the way launch's strings are)
+	size_t len;
+	char* text;		//the reply: wclip_buf, as the big reads do
+	size_t textcap;
+};
+
+//NOTE: the base64 the binary formats travel as: the tool's arguments and replies
+//NOTE are text, and a format's bytes are opaque to it.
+static const char wintest_b64_chars[] =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+// Encode len bytes into out (NUL-terminated); how many characters were written,
+// or 0 when out is too small (the caller sizes it 4/3 of the data plus slack).
+static size_t
+wintest_b64_encode (const uint8_t* src, size_t len, char* out, size_t cap)
+{
+	size_t need = ((len + 2) / 3) * 4 + 1;
+	if (cap < need) return 0;
+	size_t k = 0;
+	for (size_t i = 0; i < len; i += 3) {
+		uint32_t v = (uint32_t) src[i] << 16;
+		if (i + 1 < len) v |= (uint32_t) src[i + 1] << 8;
+		if (i + 2 < len) v |= (uint32_t) src[i + 2];
+		out[k++] = wintest_b64_chars[(v >> 18) & 0x3f];
+		out[k++] = wintest_b64_chars[(v >> 12) & 0x3f];
+		out[k++] = i + 1 < len ? wintest_b64_chars[(v >> 6) & 0x3f] : '=';
+		out[k++] = i + 2 < len ? wintest_b64_chars[v & 0x3f] : '=';
+	}
+	out[k] = '\0';
+	return k;
+}
+
+// Decode in into out (up to cap bytes); *len gets how many. false on anything
+// that is not base64: a length that cannot stand fours, a character outside the
+// alphabet, padding anywhere but the end, or more bytes than cap holds.
+static bool
+wintest_b64_decode (const char* in, uint8_t* out, size_t cap, size_t* len)
+{
+	static int tab[256];
+	static bool tab_ready;
+	if (!tab_ready) {
+		for (int i = 0; i < 256; i++) tab[i] = -1;
+		for (int i = 0; i < 64; i++) tab[(unsigned char) wintest_b64_chars[i]] = i;
+		tab_ready = true;
+	}
+	size_t n = strlen (in);
+	if (!n || n % 4) return false;
+	size_t k = 0;
+	for (size_t i = 0; i < n; i += 4) {
+		int v0 = tab[(unsigned char) in[i]];
+		int v1 = tab[(unsigned char) in[i + 1]];
+		if (v0 < 0 || v1 < 0) return false;
+		bool p2 = in[i + 2] == '=';
+		bool p3 = in[i + 3] == '=';
+		//NOTE: padding only as the trailing pair: "A===" and "AB=A" are not
+		//NOTE base64, whatever a lenient decoder might say.
+		if (p3 && !p2) return false;
+		int v2 = p2 ? 0 : tab[(unsigned char) in[i + 2]];
+		int v3 = p3 ? 0 : tab[(unsigned char) in[i + 3]];
+		if (v2 < 0 || v3 < 0) return false;
+		size_t take = (p2 && p3) ? 1 : p2 ? 2 : 3;
+		if (k + take > cap) return false;
+		uint32_t v = ((uint32_t) v0 << 18) | ((uint32_t) v1 << 12) |
+			     ((uint32_t) v2 << 6) | (uint32_t) v3;
+		if (take > 1) out[k++] = (uint8_t) (v >> 16);
+		if (take > 2) out[k++] = (uint8_t) (v >> 8);
+		if (!p3) out[k++] = (uint8_t) v;
+	}
+	*len = k;
+	return true;
+}
+
+// UTF-8 text to the wire bytes of a text format, terminator included: the
+// format's own encoding on the way out (UTF-16 for CF_UNICODETEXT, the ANSI
+// code page for CF_TEXT). The bytes are malloc'd — the job writes them into the
+// block as they stand — and *len is their size. false when the text does not
+// convert or does not fit the block's cap.
+static bool
+wintest_clip_text_encode (uint32_t fmt, const char* utf8, uint8_t** out, size_t* len)
+{
+	int wlen = MultiByteToWideChar (CP_UTF8, 0, utf8, -1, NULL, 0);
+	if (wlen <= 0) return false;
+	if ((size_t) wlen * sizeof (wchar_t) > WINTEST_HOOK_CLIP_CAP) return false;
+	wchar_t* w = malloc ((size_t) wlen * sizeof *w);
+	if (!w) return false;
+	if (MultiByteToWideChar (CP_UTF8, 0, utf8, -1, w, wlen) != wlen) {
+		free (w);
+		return false;
+	}
+	if (fmt == CF_UNICODETEXT) {
+		*out = (uint8_t*) w;	//NOTE: the UTF-16 *is* the wire format: handed on.
+		*len = (size_t) wlen * sizeof *w;
+		return true;
+	}
+	int alen = WideCharToMultiByte (CP_ACP, 0, w, -1, NULL, 0, NULL, NULL);
+	if (alen <= 0 || (size_t) alen > WINTEST_HOOK_CLIP_CAP) {
+		free (w);
+		return false;
+	}
+	uint8_t* a = malloc ((size_t) alen);
+	if (!a) {
+		free (w);
+		return false;
+	}
+	if (WideCharToMultiByte (CP_ACP, 0, w, -1, (char*) a, alen, NULL, NULL) != alen) {
+		free (w);
+		free (a);
+		return false;
+	}
+	free (w);
+	*out = a;
+	*len = (size_t) alen;
+	return true;
+}
+
+// The wire bytes of a text format to UTF-8 text, as the tool quotes it: the
+// format's own encoding on the way in, its terminator stripped (a wire detail,
+// not content). How many characters were written, NUL aside; 0 when it does not
+// convert or does not fit.
+static size_t
+wintest_clip_text_decode (uint32_t fmt, const uint8_t* bytes, size_t len, char* out,
+			  size_t cap)
+{
+	if (fmt == CF_UNICODETEXT) {
+		//NOTE: the terminator is a whole UTF-16 unit, so the zeros come off in
+		//NOTE pairs: stripping single bytes would take the high byte of a last
+		//NOTE ASCII character with it, the length would go odd, and the text
+		//NOTE would lose its final character (measured 2026-12-29 — "…89"
+		//NOTE read back as "…8"). The real API's -1 reads stop at the unit.
+		while (len >= 2 && bytes[len - 1] == 0 && bytes[len - 2] == 0) len -= 2;
+		if (len % 2) len -= len % 2;	//NOTE: a malformed odd length: whole units.
+		if (!len) return 0;
+		int mlen = WideCharToMultiByte (CP_UTF8, 0, (LPCWSTR) bytes, (int) (len / 2),
+						NULL, 0, NULL, NULL);
+		if (mlen <= 0 || (size_t) mlen + 1 > cap) return 0;
+		if (WideCharToMultiByte (CP_UTF8, 0, (LPCWSTR) bytes, (int) (len / 2), out,
+					 mlen, NULL, NULL) != mlen)
+			return 0;
+		out[mlen] = '\0';
+		return (size_t) mlen;
+	}
+	//NOTE: CF_TEXT: one NUL byte at the end, and no DBCS trail byte is ever 0, so
+	//NOTE the byte-wise strip is safe here. The ANSI code page's spelling, through
+	//NOTE the wide middle the conversion pair wants.
+	while (len && bytes[len - 1] == 0) len--;
+	int wlen = MultiByteToWideChar (CP_ACP, 0, (LPCSTR) bytes, (int) len, NULL, 0);
+	if (wlen <= 0) return 0;
+	wchar_t* w = malloc ((size_t) wlen * sizeof *w);
+	if (!w) return 0;
+	if (MultiByteToWideChar (CP_ACP, 0, (LPCSTR) bytes, (int) len, w, wlen) != wlen) {
+		free (w);
+		return 0;
+	}
+	int mlen = WideCharToMultiByte (CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
+	if (mlen <= 0 || (size_t) mlen + 1 > cap) {
+		free (w);
+		return 0;
+	}
+	if (WideCharToMultiByte (CP_UTF8, 0, w, wlen, out, mlen, NULL, NULL) != mlen) {
+		free (w);
+		return 0;
+	}
+	free (w);
+	out[mlen] = '\0';
+	return (size_t) mlen;
+}
+
+// Append a fixed tail to the reply at off; the new offset, or off unchanged when
+// the reply is full — the walk then ends, the way list_windows' does.
+static size_t
+wclip_put (struct wintest_clip_job* j, size_t off, const char* s)
+{
+	size_t n = strlen (s);
+	if (off + n + 1 > j->textcap) return off;
+	memcpy (j->text + off, s, n + 1);
+	return off + n;
+}
+
+static int
+wintest_clip_job_run (void* a)
+{
+	struct wintest_clip_job* j = a;
+	if (j->action == WT_CLIP_GET) {
+		//NOTE: the read: the named app's block, or every hooked app's, a line
+		//NOTE each — pid, title, format, length, and the content: text formats
+		//NOTE decoded to UTF-8, anything else base64.
+		static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+		ssize_t nw = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
+		DWORD pids[WINTEST_MAX_TREE];
+		size_t np;
+		if (j->hwnd) {
+			DWORD pid = 0;
+			GetWindowThreadProcessId (j->hwnd, &pid);
+			pids[0] = pid;
+			np = 1;
+		} else {
+			np = wintest_hook_pids (pids, WINTEST_MAX_TREE);
+		}
+		size_t off = 0;
+		for (size_t i = 0; i < np; i++) {
+			const char* title = "?";
+			for (ssize_t k = 0; k < nw; k++)
+				if (wins[k].pid == pids[i]) {
+					title = wins[k].title;
+					break;
+				}
+			uint32_t fmt = 0;
+			uint32_t len = 0;
+			int rc = wintest_clip_get (pids[i], &fmt, &len, wclip_read,
+						   sizeof wclip_read);
+			char head[1024];
+			int hn;
+			if (rc == -1)
+				hn = snprintf (head, sizeof head,
+					       "clipboard pid=%u \"%s\": no hook block (the app "
+					       "was not launched hooked)\n",
+					       (unsigned) pids[i], title);
+			else if (rc == -2)
+				hn = snprintf (head, sizeof head,
+					       "clipboard pid=%u \"%s\": nothing stored\n",
+					       (unsigned) pids[i], title);
+			else
+				hn = snprintf (head, sizeof head,
+					       "clipboard pid=%u \"%s\": format=%u, len=%u\n",
+					       (unsigned) pids[i], title, fmt, len);
+			if (hn < 0 || (size_t) hn >= j->textcap - off) break;
+			memcpy (j->text + off, head, (size_t) hn);
+			off += (size_t) hn;
+			if (rc) continue;
+			if (!len) {
+				off = wclip_put (j, off, "(empty)\n");
+				continue;
+			}
+			if (fmt == CF_UNICODETEXT || fmt == CF_TEXT) {
+				size_t wr = wintest_clip_text_decode (fmt, wclip_read, len,
+								      j->text + off,
+								      j->textcap - off - 1);
+				if (!wr)
+					off = wclip_put (j, off, "(text did not convert)\n");
+				else {
+					off += wr;
+					off = wclip_put (j, off, "\n");
+				}
+				continue;
+			}
+			size_t need = ((size_t) len + 2) / 3 * 4 + 1;
+			if (j->textcap - off - 1 < need) {
+				off = wclip_put (j, off, "(base64 does not fit the reply)\n");
+				continue;
+			}
+			size_t wl = wintest_b64_encode (wclip_read, len, j->text + off,
+							j->textcap - off);
+			if (!wl)
+				off = wclip_put (j, off, "(base64 failed)\n");
+			else {
+				off += wl;
+				off = wclip_put (j, off, "\n");
+			}
+		}
+		if (!off) {
+			snprintf (j->text, j->textcap,
+				  np ? "clipboard: nothing read"
+				    : "no hooked apps to read — launch one with hook, or name "
+				      "an hwnd");
+			return 0;
+		}
+		j->text[off] = '\0';
+		return 0;
+	}
+	//NOTE: the write: the named app's block, or every hooked app's — the bytes
+	//NOTE land under each block's write lock and the app's windows hear
+	//WM_CLIPBOARDUPDATE, the way a real clipboard change reaches a listener.
+	if (j->hwnd) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId (j->hwnd, &pid);
+		if (wintest_clip_set (pid, j->fmt, j->bytes, j->len)) {
+			snprintf (j->text, j->textcap,
+				  "pid %u has no hook block — the app was not launched hooked, "
+				  "and its clipboard is the machine's, which set_clipboard never "
+				  "touches", (unsigned) pid);
+			return 0;
+		}
+		snprintf (j->text, j->textcap,
+			  "clipboard set for pid %u: format=%u, %llu bytes; its windows were "
+			  "notified with WM_CLIPBOARDUPDATE",
+			  (unsigned) pid, j->fmt, (unsigned long long) j->len);
+		return 0;
+	}
+	int n = wintest_clip_set_all (j->fmt, j->bytes, j->len);
+	if (!n) {
+		snprintf (j->text, j->textcap,
+			  "no hooked app to write to — launch one with hook, or name an hwnd");
+		return 0;
+	}
+	snprintf (j->text, j->textcap,
+		  "clipboard set for %d hooked app(s): format=%u, %llu bytes; their windows "
+		  "were notified with WM_CLIPBOARDUPDATE",
+		  n, j->fmt, (unsigned long long) j->len);
+	return 0;
+}
+
+static void
+set_clipboard_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	char action[32] = { 0 };
+	if (!get_str (tool, ucbr, "action", action, sizeof action, true)) return;
+	struct wintest_clip_job j = { WT_CLIP_SET, NULL, 0, NULL, 0, wclip_buf,
+				      sizeof wclip_buf };
+	j.text[0] = '\0';
+	HWND hwnd = NULL;
+	if (mcpc_tool_has_tpropval (tool, "hwnd")) {
+		hwnd = get_hwnd (tool, ucbr);
+		if (!hwnd) return;
+		hwnd = touch_hwnd (hwnd);
+	}
+	j.hwnd = hwnd;
+	int fmt = get_i32 (tool, ucbr, "format", CF_UNICODETEXT);
+	if (fmt == INT32_MIN) return;
+	if (fmt < 0) {
+		errf (ucbr, "'format' is a clipboard format number and cannot be negative");
+		return;
+	}
+	j.fmt = (uint32_t) fmt;
+	if (!strcmp (action, "get")) {
+		j.action = WT_CLIP_GET;
+		int rc = wintest_agent_run (wintest_clip_job_run, &j, sizeof j);
+		if (wedge_failure (ucbr, "set_clipboard", rc)) return;
+		agent_failure_text (j.text, j.textcap, rc);
+		//NOTE: straight to the reply, not through textf: the content is big
+		//NOTE (see wclip_buf), and textf stages through 8 KiB.
+		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", j.text);
+		return;
+	}
+	if (strcmp (action, "set")) {
+		errf (ucbr, "'action' must be one of: set, get");
+		return;
+	}
+	//NOTE: set's payload: one of the two, converted here so the job writes into
+	//NOTE the block exactly what the block's stubs will answer back.
+	bool has_text = mcpc_tool_has_tpropval (tool, "text") != 0;
+	bool has_b64 = mcpc_tool_has_tpropval (tool, "data_b64") != 0;
+	if (has_text == has_b64) {
+		errf (ucbr, "'set' takes one of: 'text' (UTF-8, stored as 'format' — "
+		       "CF_UNICODETEXT by default) or 'data_b64' (base64 bytes for an "
+		       "explicit format)");
+		return;
+	}
+	if (has_text) {
+		char* text = malloc (WINTEST_HOOK_CLIP_CAP + 64);
+		if (!text) {
+			errf (ucbr, "out of memory");
+			return;
+		}
+		if (!get_str (tool, ucbr, "text", text, WINTEST_HOOK_CLIP_CAP + 64, true)) {
+			free (text);
+			return;
+		}
+		if (!wintest_clip_text_encode (j.fmt, text, &j.bytes, &j.len)) {
+			errf (ucbr, "the text does not fit or convert for format %u (the block "
+			       "holds %d bytes)", j.fmt, WINTEST_HOOK_CLIP_CAP);
+			free (text);
+			return;
+		}
+		free (text);
+	} else {
+		char* b64 = malloc ((size_t) WINTEST_HOOK_CLIP_CAP * 2);
+		if (!b64) {
+			errf (ucbr, "out of memory");
+			return;
+		}
+		if (!get_str (tool, ucbr, "data_b64", b64, (size_t) WINTEST_HOOK_CLIP_CAP * 2,
+			      true)) {
+			free (b64);
+			return;
+		}
+		j.bytes = malloc (WINTEST_HOOK_CLIP_CAP);
+		if (!j.bytes) {
+			errf (ucbr, "out of memory");
+			free (b64);
+			return;
+		}
+		if (!wintest_b64_decode (b64, j.bytes, WINTEST_HOOK_CLIP_CAP, &j.len)) {
+			errf (ucbr, "'data_b64' is not base64, or is longer than the %d-byte "
+			       "block cap", WINTEST_HOOK_CLIP_CAP);
+			free (b64);
+			free (j.bytes);
+			j.bytes = NULL;
+			return;
+		}
+		free (b64);
+	}
+	int rc = wintest_agent_run (wintest_clip_job_run, &j, sizeof j);
+	if (wedge_failure (ucbr, "set_clipboard", rc)) {
+		//NOTE: abandoned at the deadline: the wedged job still points at the
+		//NOTE bytes, which are left standing the way launch's strings are.
+		return;
+	}
+	agent_failure_text (j.text, j.textcap, rc);
+	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", j.text);
+	free (j.bytes);
+}
+
+
+//
 //	registration
 //
 
@@ -2272,6 +2709,14 @@ static const struct wintest_tprop screen_props[] = {
 	P_IO ("height", "Virtual primary-screen height in pixels (required for set; 16..16384)."),
 };
 
+static const struct wintest_tprop clip_props[] = {
+	P_S ("action", "set or get."),
+	P_JO ("hwnd", "Target the app this window belongs to; omit to reach every hooked app on the desktop."),
+	P_IO ("format", "Clipboard format number for set (default 13, CF_UNICODETEXT; 1 is CF_TEXT, the ANSI code page). Text formats take 'text'; any other format's bytes travel base64 in 'data_b64'."),
+	P_SO ("text", "For set: the UTF-8 text to store. The wire bytes of the format (UTF-16 for CF_UNICODETEXT, ANSI for CF_TEXT, terminator included) are built from it."),
+	P_SO ("data_b64", "For set: the bytes to store, base64-encoded, for an explicit 'format'."),
+};
+
 struct wintest_toolent {
 	const char* name;
 	const char* desc;
@@ -2414,6 +2859,16 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "never touched either way, and an app cannot change it: display-change calls from a "
 	  "hooked app are refused.",
 	  set_screen_call, screen_props),
+	T ("set_clipboard",
+	  "Send to or read from a hooked app's virtual clipboard — its own, answered from "
+	  "its hook block and never the user's: the clipboard stubs never fall through, so "
+	  "nothing an app reads or writes here reaches the machine's clipboard. set stores "
+	  "text (UTF-8, as CF_UNICODETEXT by default) or base64 bytes for an explicit "
+	  "format, in the target app's block or every hooked app's, and posts "
+	  "WM_CLIPBOARDUPDATE at their windows; get reads a block's clipboard back — text "
+	  "decoded, other formats base64. One format at a time, last write wins, 64 KiB "
+	  "cap; rendering is immediate, so no app is ever asked to render on demand.",
+	  set_clipboard_call, clip_props),
 	T ("shutdown",
 	  "Close every app launched on the agent desktop, destroy the desktop and stop the "
 	  "server.",
