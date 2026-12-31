@@ -1215,6 +1215,13 @@ struct wintest_shot_job {
 	int real_h;
 	double scale;		// session scale in effect
 	bool scaled_down;
+	//NOTE: the desktop mode's half: a flag, how many windows were composited,
+	//NOTE and the "; "-joined names of the ones left out (gone, failed, or their
+	//NOTE thread not answering). The canvas size is real_w/real_h like the window
+	//NOTE mode's, so the text line reports one thing either way.
+	bool desktop;
+	int nwindows;
+	char skip[512];
 };
 
 
@@ -1222,6 +1229,41 @@ static int
 wintest_shot_run (void* a)
 {
 	struct wintest_shot_job* j = (struct wintest_shot_job*) a;
+	if (j->desktop) {
+		//NOTE: the whole agent desktop as one picture: the virtual screen's
+		//NOTE canvas (or the real desktop's), every visible window composited
+		//NOTE onto it. One frame, so no slideshow pacing; the payload guard is
+		//NOTE the slideshow's, applied to the canvas before the encode.
+		struct wintest_bmp bmp = { 0 };
+		int crc = wintest_capture_desktop (&bmp, &j->nwindows, j->skip, sizeof j->skip);
+		if (crc) return -1;
+		double scale = wintest_scale;
+		j->scaled_down = false;
+		size_t raw = bmp.w * bmp.h * 4;
+		while (raw > WINTEST_CAPTURE_MAX_BYTES && scale > WINTEST_MIN_SCALE) {
+			scale /= 2.0;
+			j->scaled_down = true;
+			raw /= 4;	//NOTE: halving each dimension quarters the pixels.
+		}
+		if (scale < 1.0 && wintest_bmp_scale (&bmp, scale)) {
+			//NOTE: out of memory for the scaled buffer: keep the canvas at
+			//NOTE its real size rather than report one the pixels lack.
+			scale = 1.0;
+			j->scaled_down = false;
+		}
+		j->real_w = (int) bmp.w;
+		j->real_h = (int) bmp.h;
+		uint8_t* png = NULL;
+		size_t len = 0;
+		int rc = wintest_bmp_png (&bmp, &png, &len);
+		free (bmp.px);
+		if (rc) return -1;
+		j->pngs[0] = png;
+		j->lens[0] = len;
+		j->total = len;
+		j->scale = scale;
+		return 0;
+	}
 	if (!IsWindow (j->hwnd) || !wintest_window_on_desktop (j->hwnd)) return WT_EH_NOT_ON_DESKTOP;
 
 	double scale = wintest_scale;
@@ -1269,13 +1311,34 @@ wintest_shot_run (void* a)
 static void
 shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int fps_default)
 {
-	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
-	if (!hwnd) return;
-	//NOTE: only a caller that can ask for a slideshow reads fps and frames. The
-	//NOTE one that cannot (screenshot: one frame, and no fps or frames in its
-	//NOTE schema) must not have them read at all: a client sending an fps it
-	//NOTE cannot use used to fail the whole call on that parameter.
+	//NOTE: the mode: window (the default — the window every caller before the
+	//NOTE desktop mode had in mind) or desktop (the whole agent desktop composited
+	//NOTE onto the virtual screen's canvas). Only a caller that can ask for a
+	//NOTE slideshow reads fps and frames. The one that cannot (screenshot: one
+	//NOTE frame, and no fps or frames in its schema) must not have them read at
+	//NOTE all: a client sending an fps it cannot use used to fail the whole call
+	//NOTE on that parameter.
+	char mode[16] = { 0 };
+	if (!get_str (tool, ucbr, "mode", mode, sizeof mode, false)) return;
 	bool slideshow = !frames_default;
+	bool desktop = !strcmp (mode, "desktop");
+	if (mode[0] && !desktop && strcmp (mode, "window")) {
+		errf (ucbr, "'mode' must be one of: window, desktop");
+		return;
+	}
+	HWND hwnd = NULL;
+	if (!desktop) {
+		//NOTE: window mode needs the window; the schema lets it be omitted (the
+		//NOTE desktop mode does not), so the refusal says why rather than leaving
+		//NOTE the client to guess from a bare "missing 'hwnd'".
+		if (!mcpc_tool_has_tpropval (tool, "hwnd")) {
+			errf (ucbr, "'hwnd' is required in window mode (the default) — pass one, "
+				   "or 'mode':'desktop' for the whole agent desktop");
+			return;
+		}
+		hwnd = touch_hwnd (get_hwnd (tool, ucbr));
+		if (!hwnd) return;
+	}
 	int fps = fps_default ? fps_default : (slideshow ? get_i32 (tool, ucbr, "fps", 5) : 1);
 	int frames = frames_default ? frames_default
 				   : (slideshow ? get_i32 (tool, ucbr, "frames", 5) : 1);
@@ -1285,7 +1348,12 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 	if (frames < 1) frames = 1;
 	if (frames > WINTEST_CAPTURE_FRAMES_CAP) frames = WINTEST_CAPTURE_FRAMES_CAP;
 
-	struct wintest_shot_job j = { hwnd, frames, fps, NULL, NULL, 0, 0, 0, wintest_scale, false };
+	struct wintest_shot_job j = { 0 };
+	j.hwnd = hwnd;
+	j.frames = frames;
+	j.fps = fps;
+	j.scale = wintest_scale;
+	j.desktop = desktop;
 	j.pngs = calloc ((size_t) frames, sizeof *j.pngs);
 	j.lens = calloc ((size_t) frames, sizeof *j.lens);
 	if (!j.pngs || !j.lens) {
@@ -1300,17 +1368,33 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 	if (v == 1) return;
 	if (v == 0) goto done;
 	if (rc) {
-		errf (ucbr, "capture failed (window too large, or gone?)");
+		errf (ucbr, j.desktop ? "desktop capture failed (canvas too large, or no "
+					  "desktop to composite?)"
+				      : "capture failed (window too large, or gone?)");
 		goto done;
 	}
 	for (int i = 0; i < frames; i++) {
-		char head[256];
-		snprintf (head, sizeof head,
-			  "frame %d/%d: %dx%d image, %llu bytes (window %dx%d real, scale %g%s)",
-			  i + 1, frames, wintest_scaled_coord (j.real_w), wintest_scaled_coord (j.real_h),
-			  (unsigned long long) j.lens[i], j.real_w, j.real_h, j.scale,
-			  j.scaled_down ? ", auto-halved" : "");
-		textf (ucbr, "%s", head);
+		char head[768];
+		if (j.desktop) {
+			int n = snprintf (head, sizeof head,
+					  "desktop: %dx%d image, %llu bytes (canvas %dx%d real, "
+					  "%d window(s) composited, scale %g%s)",
+					  wintest_scaled_coord (j.real_w), wintest_scaled_coord (j.real_h),
+					  (unsigned long long) j.lens[i], j.real_w, j.real_h,
+					  j.nwindows, j.scale,
+					  j.scaled_down ? ", auto-halved" : "");
+			if (n > 0 && (size_t) n < sizeof head && j.skip[0])
+				n += snprintf (head + n, sizeof head - (size_t) n,
+					       " — skipped: %s", j.skip);
+			textf (ucbr, "%s", head);
+		} else {
+			snprintf (head, sizeof head,
+				  "frame %d/%d: %dx%d image, %llu bytes (window %dx%d real, scale %g%s)",
+				  i + 1, frames, wintest_scaled_coord (j.real_w), wintest_scaled_coord (j.real_h),
+				  (unsigned long long) j.lens[i], j.real_w, j.real_h, j.scale,
+				  j.scaled_down ? ", auto-halved" : "");
+			textf (ucbr, "%s", head);
+		}
 		mcpc_ucbr_toolcall_add_image (ucbr, j.pngs[i], j.lens[i], "image/png");
 	}
 done:
@@ -2559,7 +2643,10 @@ static const struct wintest_tprop launch_props[] = {
 		      "since the hook DLL is 64-bit. describe_window says which it is."),
 };
 
-static const struct wintest_tprop shot_props[] = { HWND_PROP };
+static const struct wintest_tprop shot_props[] = {
+	P_JO ("hwnd", "Window handle (decimal), exactly as list_windows reports it. Required in window mode (the default); not used in desktop mode."),
+	P_SO ("mode", "window (the default) or desktop: desktop composites every visible window of the session's apps onto the virtual screen's canvas — the set_screen profile, or the real desktop when none is set — drawn where each window really sits, and returns the whole picture."),
+};
 
 // Which path an input tool takes. Every input tool carries it.
 #define MODE_PROP P_IO ("mode", "Which path this input takes: 0 or omitted = auto (posted " \
@@ -2741,7 +2828,12 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "an activation state, and input does not need a window to be [front].",
 	  list_windows_call, none_props),
 	T ("screenshot",
-	  "Capture the window as a PNG image (PrintWindow, works off-screen).",
+	  "Capture the window as a PNG image (PrintWindow, works off-screen), or — with "
+	  "'mode':'desktop' — composite the whole agent desktop: every visible window of "
+	  "the session's apps drawn onto the virtual screen's canvas (the set_screen "
+	  "profile, or the real desktop when none is set) where each window really sits, "
+	  "clipped at the canvas edge. The reply's text line carries the canvas size and "
+	  "the number of windows composited.",
 	  screenshot_call, shot_props),
 	T ("mouse_move", "Move the pointer to an image point of the window (screenshot-pixel "
 	  "space; the hidden desktop has no cursor of its own).",

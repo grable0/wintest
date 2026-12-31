@@ -695,6 +695,18 @@ extern int wintest_bmp_scale (struct wintest_bmp* bmp, double factor);
 	#define WINTEST_CAPTURE_DEADLINE_MS	3000
 #endif
 extern int wintest_capture_window (HWND hwnd, struct wintest_bmp* out);
+
+// Composite the agent desktop: a canvas at the virtual screen's size when a
+// set_screen profile is set, else the real desktop's bounds, filled opaque
+// black, with every visible top-level window of the session's apps PrintWindow'd
+// and blitted at its real position in z-order (back to front), clipped at the
+// canvas edge — partial and fully-outside windows both handled. *nwindows gets
+// how many were composited; skipped (name + reason) writes a "; "-joined list of
+// the windows left out, truncated to skipcap. Runs on the calling (agent) thread;
+// each window's grab is bounded like wintest_capture_window's, so one that stops
+// answering is skipped and named rather than hanging the picture. 0 success.
+extern int wintest_capture_desktop (struct wintest_bmp* out, int* nwindows,
+				    char* skipped, size_t skipcap);
 // Encode bmp as PNG into a malloc'd buffer; 0 success, negative failure.
 extern int wintest_bmp_png (const struct wintest_bmp* bmp, uint8_t** png_out, size_t* len_out);
 

@@ -192,6 +192,158 @@ wintest_capture_window (HWND hwnd, struct wintest_bmp* out)
 
 
 //
+//	the desktop composite
+//
+// The whole agent desktop as one picture: the virtual screen's canvas (the
+// set_screen profile when one is set, the real desktop's bounds when none is),
+// every visible window of the session's apps drawn onto it where it really sits.
+// This is what the screenshot tool's desktop mode answers with.
+
+// Append one skipped window's name and reason to the "; "-joined list, leaving
+// room for the NUL; the list truncates rather than overruns when it fills.
+static void
+wintest_desktop_skip (char* buf, size_t cap, size_t* used, const char* title,
+		      const char* why)
+{
+	if (!buf || !used || *used + 1 >= cap) return;
+	int n = snprintf (buf + *used, cap - *used, "%s%s (%s)",
+			  *used ? "; " : "", title && title[0] ? title : "?", why);
+	if (n > 0 && (size_t) n < cap - *used) *used += (size_t) n;
+	else *used = cap - 1;
+}
+
+int
+wintest_capture_desktop (struct wintest_bmp* out, int* nwindows,
+			 char* skipped, size_t skipcap)
+{
+	if (!out) return -1;
+	out->px = NULL;
+	out->w = out->h = 0;
+	size_t used = 0;
+	if (skipped && skipcap) skipped[0] = '\0';
+
+	//NOTE: the canvas: the virtual screen when a profile is set — the picture an
+	//NOTE app sees and places its windows within — else the real desktop's bounds,
+	//NOTE which is what an unprofiled app sees (the server is not hooked, so these
+	//NOTE are the machine's own metrics). Bounded like every capture: a profile
+	//NOTE past the cap is clamped to it, and the tool's text line reports the
+	//NOTE canvas the pixels actually have (out->w/h).
+	int cw = 0;
+	int ch = 0;
+	if (!wintest_screen_profile_get (&cw, &ch)) {
+		cw = GetSystemMetrics (SM_CXSCREEN);
+		ch = GetSystemMetrics (SM_CYSCREEN);
+	}
+	if (cw < 1 || ch < 1) return -1;
+	if (cw > WINTEST_CAPTURE_MAX_DIM) cw = WINTEST_CAPTURE_MAX_DIM;
+	if (ch > WINTEST_CAPTURE_MAX_DIM) ch = WINTEST_CAPTURE_MAX_DIM;
+
+	size_t npx = (size_t) cw * (size_t) ch;
+	uint8_t* px = malloc (npx * 4);
+	if (!px) return -1;
+	//NOTE: opaque black ground: a region of the desktop with no window over it
+	//NOTE shows black, not transparent, and the PNG must not read it as such.
+	for (size_t i = 0; i < npx; i++) {
+		px[i * 4 + 0] = 0;
+		px[i * 4 + 1] = 0;
+		px[i * 4 + 2] = 0;
+		px[i * 4 + 3] = 255;
+	}
+	out->px = px;
+	out->w = (size_t) cw;
+	out->h = (size_t) ch;
+
+	//NOTE: the session's visible windows (list_windows already keeps only those
+	//NOTE that show), minus the minimized ones, which have nothing to composite.
+	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+	ssize_t nw = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
+	if (nw < 0) nw = 0;
+	int idx[WINTEST_MAX_WINDOWS];	// indices into wins[], the paintable set
+	int n = 0;
+	for (ssize_t i = 0; i < nw; i++) {
+		if (wins[i].minimized) continue;
+		idx[n++] = (int) i;
+	}
+
+	//NOTE: order the set top-first by z — a window is topmost when no unpainted
+	//NOTE member sits above it — the same walk list_windows' front marker uses,
+	//NOTE because the enumeration order is not a z-order to trust.
+	int topfirst[WINTEST_MAX_WINDOWS];
+	bool left[WINTEST_MAX_WINDOWS];
+	for (int i = 0; i < n; i++) left[i] = true;
+	int nt = 0;
+	for (;;) {
+		int top = -1;
+		for (int i = 0; i < n; i++) {
+			if (!left[i]) continue;
+			bool above = false;
+			HWND w = GetWindow (wins[idx[i]].hwnd, GW_HWNDPREV);
+			for (int s = 0; w && s < 128 && !above; s++) {
+				for (int j = 0; j < n; j++)
+					if (left[j] && wins[idx[j]].hwnd == w) { above = true; break; }
+				if (!above) w = GetWindow (w, GW_HWNDPREV);
+			}
+			if (!above) { top = i; break; }
+		}
+		if (top < 0) break;
+		left[top] = false;
+		topfirst[nt++] = top;
+	}
+
+	//NOTE: paint bottom-first — the reverse of the top-first order — so each
+	//NOTE window lands over the ones beneath it the way the desktop stacks them.
+	int ncomp = 0;
+	for (int t = nt - 1; t >= 0; t--) {
+		const struct wintest_window* w = &wins[idx[topfirst[t]]];
+		RECT r = { 0 };
+		if (!wintest_frame_rect (w->hwnd, &r)) {
+			wintest_desktop_skip (skipped, skipcap, &used, w->title, "no frame rect");
+			continue;
+		}
+		//NOTE: the part of the window that lands on the canvas, in canvas
+		//NOTE coordinates; a window wholly off it simply is not in the picture.
+		LONG x0 = r.left < 0 ? 0 : r.left;
+		LONG y0 = r.top < 0 ? 0 : r.top;
+		LONG x1 = r.right > cw ? cw : r.right;
+		LONG y1 = r.bottom > ch ? ch : r.bottom;
+		if (x0 >= x1 || y0 >= y1) continue;
+		struct wintest_bmp bmp = { 0 };
+		int crc = wintest_capture_window (w->hwnd, &bmp);
+		if (crc == -2) {
+			wintest_desktop_skip (skipped, skipcap, &used, w->title,
+					      "thread not answering");
+			continue;
+		}
+		if (crc) {
+			wintest_desktop_skip (skipped, skipcap, &used, w->title, "capture failed");
+			continue;
+		}
+		//NOTE: blit the intersecting span: the grab is the frame rect's own
+		//NOTE pixels, so a canvas point maps to the window's local one, and
+		//NOTE the bounds checks hold even if the window resized mid-grab.
+		for (LONG y = y0; y < y1; y++) {
+			LONG wy = y - r.top;
+			if (wy < 0 || wy >= (LONG) bmp.h) continue;
+			for (LONG x = x0; x < x1; x++) {
+				LONG wx = x - r.left;
+				if (wx < 0 || wx >= (LONG) bmp.w) continue;
+				const uint8_t* src = bmp.px + ((size_t) wy * bmp.w + (size_t) wx) * 4;
+				uint8_t* dst = px + ((size_t) y * cw + (size_t) x) * 4;
+				dst[0] = src[0];
+				dst[1] = src[1];
+				dst[2] = src[2];
+				dst[3] = src[3];
+			}
+		}
+		free (bmp.px);
+		ncomp++;
+	}
+	if (nwindows) *nwindows = ncomp;
+	return 0;
+}
+
+
+//
 //	PNG encoding (libpng memory write)
 //
 
