@@ -365,6 +365,23 @@ extern void wintest_desktop_cleanup (void);
 // server. The kill-on-close job still makes the server's death end the app.
 extern void wintest_session_reset (void);
 
+//
+//	audio muting (audio.c) and the session's pid set (desktop.c)
+//
+
+// The pids of every launched app and anything it spawned, across all live
+// launches. The audio watcher matches audio sessions' processes against this set
+// and mutes the matches, so a launched app cannot make sound on the user's
+// speakers. Fills out with at most cap pids, deduplicated; returns the count.
+extern size_t wintest_app_pids (DWORD* out, size_t cap);
+
+// Start / stop the background audio-mute watcher. Start is idempotent and best
+// effort (a failure only means apps are not muted); stop waits briefly for the
+// watcher to land and is safe when it never ran. The watcher mutes unconditionally
+// and repeatedly — there is no per-app control and no MCP tool by design.
+extern void wintest_audio_start (void);
+extern void wintest_audio_stop (void);
+
 // The agent desktop's name. main() always sets it: a pid-suffixed default when
 // --desktop= was not given (two servers on one desktop would fight over its
 // foreground and tear down each other's windows), or the name asked for, which

@@ -176,6 +176,45 @@ wintest_job_pids (HANDLE job, DWORD* out, size_t cap)
 }
 
 
+// Add one job's member pids to out (at most cap), skipping pids already there.
+static void
+wintest_app_pids_add (DWORD* out, size_t* n, size_t cap, HANDLE job)
+{
+	if (!job)
+		return;
+	DWORD pids[WINTEST_MAX_TREE];
+	size_t k = wintest_job_pids (job, pids, WINTEST_MAX_TREE);
+	for (size_t m = 0; m < k; m++) {
+		bool seen = false;
+		for (size_t t = 0; t < *n; t++)
+			if (out[t] == pids[m]) { seen = true; break; }
+		if (!seen && *n < cap)
+			out[(*n)++] = pids[m];
+	}
+}
+
+
+// The pids of every launched app and anything it spawned, across all live
+// launches: each launch's job holds its whole tree, so the session's apps are
+// exactly the members of the launch jobs — plus anything a launch that could not
+// get its own job put straight into the session job. The audio watcher matches
+// audio sessions' processes against this set and mutes the matches. Taken under
+// the session lock: the launch table and its job handles are written there, and
+// a reset closes them under the same lock, so a snapshot is always consistent.
+// The caller does its slow work (the COM sweep) after the lock is back.
+size_t
+wintest_app_pids (DWORD* out, size_t cap)
+{
+	size_t n = 0;
+	wintest_session_lock ();
+	for (size_t i = 0; i < wlaunch_n; i++)
+		wintest_app_pids_add (out, &n, cap, wlaunch[i].job);
+	wintest_app_pids_add (out, &n, cap, wintest_job);
+	wintest_session_unlock ();
+	return n;
+}
+
+
 static bool
 wintest_pid_watched (DWORD pid)
 {
@@ -1212,6 +1251,13 @@ wintest_desktop_init (void)
 			wintest_job = NULL;
 		}
 	}
+	//NOTE: the audio-mute watcher reads the launch table under the session lock
+	//NOTE on its first sweep; initialize the lock here so its lazy init cannot
+	//NOTE race the agent thread's first use. The watcher is best effort: a failed
+	//NOTE start only means launched apps are not muted, never that they fail.
+	wintest_session_lock ();
+	wintest_session_unlock ();
+	wintest_audio_start ();
 	return wintest_agent_start ();
 }
 
@@ -1903,6 +1949,9 @@ wintest_pid_close (DWORD pid)
 void
 wintest_desktop_cleanup (void)
 {
+	//NOTE: stop the audio watcher first: it reads the launch jobs below, and
+	//NOTE closing them out from under a sweep would point it at dead handles.
+	wintest_audio_stop ();
 	for (size_t i = 0; i < wintest_nprocs; i++) {
 		wintest_pid_close (wintest_procs[i]);
 		if (wintest_phnd[i]) {
