@@ -2004,6 +2004,89 @@ shutdown_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 
 
 //
+//	set_screen
+//
+// The virtual screen profile: what a hooked app's GetSystemMetrics and display
+// enumeration answer. Session state set before launch (apps launched afterwards
+// inherit it) or changed mid-session (the live blocks are rewritten and the
+// running apps get the display-change notifications a real change would fire).
+// Unset is the default: everything falls through to the real machine.
+
+enum wintest_screen_action { WT_SCREEN_SET, WT_SCREEN_CLEAR, WT_SCREEN_GET };
+
+struct wintest_screen_job {
+	int action;
+	int width;
+	int height;
+	char text[512];
+};
+
+static int
+wintest_screen_job_run (void* arg)
+{
+	struct wintest_screen_job* j = arg;
+	if (j->action == WT_SCREEN_GET) {
+		int w = 0, h = 0;
+		if (wintest_screen_profile_get (&w, &h))
+			snprintf (j->text, sizeof j->text,
+				  "virtual screen is set: %dx%d — hooked apps launched from now on "
+				  "report it, and the running ones were notified of it", w, h);
+		else
+			snprintf (j->text, sizeof j->text,
+				  "virtual screen is not set: hooked apps fall through to the "
+				  "real machine's metrics and enumerations");
+		return 0;
+	}
+	if (j->action == WT_SCREEN_CLEAR) {
+		wintest_screen_profile_clear ();
+		wintest_screen_notify (0, 0);
+		snprintf (j->text, sizeof j->text,
+			  "virtual screen cleared: hooked apps fall through to the real machine's "
+			  "metrics; the running ones were notified");
+		return 0;
+	}
+	if (wintest_screen_profile_set (j->width, j->height)) {
+		snprintf (j->text, sizeof j->text,
+			  "rejected: width and height must both be integers in 16..16384 pixels");
+		return 0;
+	}
+	wintest_screen_notify (j->width, j->height);
+	snprintf (j->text, sizeof j->text,
+		  "virtual screen set to %dx%d: live hooked apps were rewritten and notified; "
+		  "apps launched from now on inherit it", j->width, j->height);
+	return 0;
+}
+
+static void
+set_screen_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	char action[32] = { 0 };
+	if (!get_str (tool, ucbr, "action", action, sizeof action, true)) return;
+	struct wintest_screen_job j = { WT_SCREEN_SET, 0, 0, { 0 } };
+	if (!strcmp (action, "set")) {
+		j.action = WT_SCREEN_SET;
+		int w = get_i32 (tool, ucbr, "width", 0);
+		if (w == INT32_MIN) return;
+		int h = get_i32 (tool, ucbr, "height", 0);
+		if (h == INT32_MIN) return;
+		j.width = w;
+		j.height = h;
+	} else if (!strcmp (action, "clear")) {
+		j.action = WT_SCREEN_CLEAR;
+	} else if (!strcmp (action, "get")) {
+		j.action = WT_SCREEN_GET;
+	} else {
+		errf (ucbr, "'action' must be one of: set, clear, get");
+		return;
+	}
+	int rc = wintest_agent_run (wintest_screen_job_run, &j, sizeof j);
+	if (wedge_failure (ucbr, "set_screen", rc)) return;
+	agent_failure_text (j.text, sizeof j.text, rc);
+	textf (ucbr, "%s", j.text);
+}
+
+
+//
 //	registration
 //
 
@@ -2183,6 +2266,12 @@ static const struct wintest_tprop uact_props[] = {
 	P_JO ("value", "For set_value: the new value; a string for ValuePattern, a number for RangeValuePattern (sliders)."),
 };
 
+static const struct wintest_tprop screen_props[] = {
+	P_S ("action", "set, clear or get."),
+	P_IO ("width", "Virtual primary-screen width in pixels (required for set; 16..16384)."),
+	P_IO ("height", "Virtual primary-screen height in pixels (required for set; 16..16384)."),
+};
+
 struct wintest_toolent {
 	const char* name;
 	const char* desc;
@@ -2316,6 +2405,15 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "kept (until the next capture_start). index is the 1-based frame number from the "
 	  "capture_stop manifest; -1 (default) is the last kept frame.",
 	  capture_frame_call, frame_props),
+	T ("set_screen",
+	  "Set the virtual screen that hooked apps see: their GetSystemMetrics, work area and "
+	  "display enumeration report this geometry instead of the real machine's. Set it before "
+	  "launching (apps inherit it) or mid-session (the running apps are notified with "
+	  "WM_DISPLAYCHANGE, like a real resolution change). clear puts every app back on the "
+	  "real machine's metrics; get reports the current profile. The user's own screen is "
+	  "never touched either way, and an app cannot change it: display-change calls from a "
+	  "hooked app are refused.",
+	  set_screen_call, screen_props),
 	T ("shutdown",
 	  "Close every app launched on the agent desktop, destroy the desktop and stop the "
 	  "server.",
@@ -2388,7 +2486,9 @@ wintest_tools_register (struct mcpc_server* sv_)
 		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
 		"giving its size, the window's real size and the scale factor. Inspect with "
 		"list_windows, describe_window, hit_test, get_pixel and uia_tree; drive "
-		"controls directly with send_message and uia_action. "
+		"controls directly with send_message and uia_action. The screen a hooked "
+		"app sees is virtual and configurable with set_screen; display changes "
+		"from an app are refused. "
 		"An app the agent has not touched for 5 minutes is closed by wintest (and "
 		"terminated if it does not go away); whatever happened to the apps since the last "
 		"call — a crash, an exit of its own, an idle close — is reported in a leading "

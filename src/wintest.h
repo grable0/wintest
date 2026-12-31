@@ -636,6 +636,17 @@ extern void wintest_hook_feed_button (HWND hwnd, int mode, uint8_t edges);
 // moves the cursor between feeds.
 extern void wintest_hook_set_cursor (HWND hwnd, int mode, POINT screen);
 
+// The virtual screen profile (set_screen): the geometry a hooked app's metrics
+// and display-enumeration stubs report. Unset is the default — the stubs fall
+// through to the real machine. A launch snapshots whatever is stored; a change
+// rewrites the live blocks and, through wintest_screen_notify, fires the
+// display-change notifications at the running apps (window by window, never
+// HWND_BROADCAST — the user's desktop must not hear them).
+extern int wintest_screen_profile_set (int width, int height);
+extern void wintest_screen_profile_clear (void);
+extern bool wintest_screen_profile_get (int* width, int* height);
+extern void wintest_screen_notify (int width, int height);
+
 // The two lines describe_window appends. Both take the running length of the
 // buffer (wintest_append's convention) and append a whole line, or nothing at
 // all: detect says which input APIs the app imports (read out of its images, so

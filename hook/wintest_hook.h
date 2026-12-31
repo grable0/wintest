@@ -80,14 +80,20 @@
 // Bumped on any change a reader must know about; the DLL refuses a block whose
 // abi it does not speak rather than misreading it.
 //
-//NOTE: 4 virtualised the cursor (the virtual position, clip and ShowCursor counter
+//NOTE: 5 virtualized the rest of the app's environment: a profiled virtual
+//NOTE screen (the metrics and enumeration stubs answer from it when one is set),
+//NOTE per-app global hotkeys (RegisterHotKey never goes session-wide), and a
+//NOTE per-app virtual clipboard (the clipboard stubs never fall through — the
+//NOTE user's clipboard is never the app's to see); display *changes* are refused
+//NOTE outright, so an agent app can never touch the user's resolution. 4
+//NOTE virtualised the cursor (the virtual position, clip and ShowCursor counter
 //NOTE live in the block now) and grew the keyboard-state APIs (GetKeyboardState,
 //NOTE SetKeyboardState); 3 added the cursor calls (ClipCursor, SetCursorPos,
 //NOTE ShowCursor), which are answered rather than passed on; 2 grew the counter set
 //NOTE (the queue-status and wait APIs, and GetForegroundWindow) and added the wake
 //NOTE budget; 1 was the first layout, with the four input APIs.
 #ifndef WINTEST_HOOK_ABI
-	#define WINTEST_HOOK_ABI	4
+	#define WINTEST_HOOK_ABI	5
 #endif
 
 // Which of the hooked APIs a counter belongs to.
@@ -108,6 +114,23 @@ enum {
 	WINTEST_HOOK_GETCLIPCURSOR,	// GetClipCursor
 	WINTEST_HOOK_GETKBSTATE,	// GetKeyboardState
 	WINTEST_HOOK_SETKBSTATE,	// SetKeyboardState
+	WINTEST_HOOK_SYSMETRICS,	// GetSystemMetrics (filtered: the screen set only)
+	WINTEST_HOOK_SPI,		// SystemParametersInfoA/W (filtered: work area only)
+	WINTEST_HOOK_ENUMMON,		// EnumDisplayMonitors
+	WINTEST_HOOK_MONINFO,		// GetMonitorInfoA/W
+	WINTEST_HOOK_QDC,		// QueryDisplayConfig
+	WINTEST_HOOK_CHANGEDISP,	// ChangeDisplaySettings A/W/ExA/ExW (refused)
+	WINTEST_HOOK_SETDC,		// SetDisplayConfig (refused)
+	WINTEST_HOOK_REGHOTKEY,		// RegisterHotKey (per-app, never session-wide)
+	WINTEST_HOOK_UNREGHOTKEY,	// UnregisterHotKey
+	WINTEST_HOOK_CLIPOPEN,		// OpenClipboard
+	WINTEST_HOOK_CLIPCLOSE,		// CloseClipboard
+	WINTEST_HOOK_CLIPEMPTY,		// EmptyClipboard
+	WINTEST_HOOK_CLIPSET,		// SetClipboardData
+	WINTEST_HOOK_CLIPGET,		// GetClipboardData
+	WINTEST_HOOK_CLIPENUM,		// EnumClipboardFormats
+	WINTEST_HOOK_CLIPAVAIL,		// IsClipboardFormatAvailable
+	WINTEST_HOOK_CLIPSEQ,		// GetClipboardSequenceNumber
 	WINTEST_HOOK_NCOUNTS
 };
 
@@ -149,7 +172,19 @@ enum {
 	#define WINTEST_HOOK_WAKE_BUDGET	64
 #endif
 
-// One page of shared state. A writer takes it by making `seq` odd, writing,
+// The virtual clipboard's byte cap: what SetClipboardData copies into the block
+// and what GetClipboardData hands back. Clipboard content past this is truncated
+// (the truncated length is what the app reads), never silently dropped.
+#ifndef WINTEST_HOOK_CLIP_CAP
+	#define WINTEST_HOOK_CLIP_CAP	65536
+#endif
+
+// How many global hotkeys one app may hold through the hook's table.
+#ifndef WINTEST_HOOK_HOTKEY_MAX
+	#define WINTEST_HOOK_HOTKEY_MAX	16
+#endif
+
+// One block of shared state. A writer takes it by making `seq` odd, writing,
 // then making it even again (a seqlock); a reader retries while `seq` is odd or
 // changed under it. `counts` are written with plain increments — a report that
 // is off by one instruction is not worth a lock.
@@ -205,11 +240,53 @@ struct wintest_hook_abi {
 	//NOTE cursor shown), ++ on show and -- on hide, clamped to [-120, 120]. The
 	//NOTE session's counter is not this app's business.
 	volatile int32_t show_count;
+	//NOTE: the virtual screen (ABI 5): the geometry the metrics and enumeration
+	//NOTE stubs report when wintest has profiled one (set_screen). vscreen_set 0
+	//NOTE is the default and means "the real machine": every stub falls through,
+	//NOTE because the app's screen size is not its secret. When set, the primary
+	//NOTE monitor is vscreen_w x vscreen_h at 0,0, the virtual screen is the same
+	//NOTE rectangle, and there is exactly one monitor. Plain int32_t, as above.
+	volatile int32_t vscreen_w;
+	volatile int32_t vscreen_h;
+	volatile uint32_t vscreen_set;
+	//NOTE: the app's global hotkeys (ABI 5), registered through the hook and
+	//NOTE never session-wide: an agent app can neither collide with nor steal the
+	//NOTE user's. hotkey_fire is index+1 of a chord whose completion wintest has
+	//NOTE just fed (the pump posts WM_HOTKEY for it and clears it), 0 = none.
+	volatile uint32_t hotkey_n;
+	volatile uint32_t hotkey_id[WINTEST_HOOK_HOTKEY_MAX];
+	volatile uint32_t hotkey_mods[WINTEST_HOOK_HOTKEY_MAX];
+	volatile int32_t hotkey_vk[WINTEST_HOOK_HOTKEY_MAX];
+	volatile uintptr_t hotkey_hwnd[WINTEST_HOOK_HOTKEY_MAX];
+	volatile uint32_t hotkey_fire;
+	//NOTE: the virtual clipboard (ABI 5): this app's own, answered from the block
+	//NOTE alone — the stubs never fall through, so the user's clipboard is never
+	//NOTE the app's to read or write. One format at a time (the last write wins),
+	//NOTE immediate rendering only: SetClipboardData copies the bytes here at once,
+	//NOTE so no app is ever asked to render on demand. clip_hg is the DLL's cached
+	//NOTE HGLOBAL for the stored bytes (wintest never touches it). Plain integer
+	//NOTE fields throughout, as above.
+	volatile uint32_t clip_valid;
+	volatile uint32_t clip_fmt;
+	volatile uint32_t clip_len;
+	volatile uint32_t clip_seq;
+	volatile uintptr_t clip_hg;
 	uint64_t counts[WINTEST_HOOK_NCOUNTS];	// calls per hooked API, for the report
 	uint32_t alive;			// the DLL's patches are in
 	uint32_t registered;		// what the app registered for (WINTEST_HOOK_REG_*)
 	uint32_t modules;			// modules whose imports were patched
+	//NOTE: the clipboard bytes, last, as a flexible array: the whole struct is
+	//NOTE copied on every stub's snapshot (*snap = *b), and a 64 KiB member there
+	//NOTE would put a 64 KiB stack copy in the hottest path in the DLL. The block
+	//NOTE is mapped with WINTEST_HOOK_BLOCK_SIZE, header plus cap, and a stub that
+	//NOTE needs the bytes reads them from the mapping under the writer's lock.
+	uint8_t clip_data[];
 };
+
+// The mapped size of the block: the header and the clipboard bytes after it.
+// Both sides map and open with this one expression.
+#define WINTEST_HOOK_BLOCK_SIZE \
+	(sizeof (struct wintest_hook_abi) + WINTEST_HOOK_CLIP_CAP)
 
 //
 //	the block's name

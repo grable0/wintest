@@ -43,6 +43,15 @@ static size_t wintest_hook_n;
 static CRITICAL_SECTION wintest_hook_cs;
 static bool wintest_hook_cs_ready;
 
+// The virtual screen profile set_screen stores (see the section below for the
+// accessors): the geometry a hooked app's metrics and enumeration stubs report.
+// Unset is the default and means "the real machine" — every stub falls through.
+// Session state on the agent thread like everything here; a launch snapshots it
+// into the new block, a change rewrites the live ones.
+static int32_t wintest_screen_w;
+static int32_t wintest_screen_h;
+static bool wintest_screen_in_use;
+
 static void
 wintest_hook_lock (void)
 {
@@ -136,12 +145,12 @@ wintest_hook_block_new (DWORD pid)
 		return -1;
 	}
 	HANDLE map = CreateFileMappingW (INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
-					 (DWORD) sizeof (struct wintest_hook_abi), name);
+					 (DWORD) WINTEST_HOOK_BLOCK_SIZE, name);
 	if (!map) {
 		wintest_hook_unlock ();
 		return -1;
 	}
-	void* view = MapViewOfFile (map, FILE_MAP_WRITE, 0, 0, sizeof (struct wintest_hook_abi));
+	void* view = MapViewOfFile (map, FILE_MAP_WRITE, 0, 0, WINTEST_HOOK_BLOCK_SIZE);
 	if (!view) {
 		CloseHandle (map);
 		wintest_hook_unlock ();
@@ -154,6 +163,14 @@ wintest_hook_block_new (DWORD pid)
 	//NOTE: ShowCursor's counter starts at 1, the cursor shown — the state a fresh
 	//NOTE desktop's app would find, and 0 would read as "hidden once too often".
 	b->show_count = 1;
+	//NOTE: a launch snapshots the screen profile: an app launched while one is set
+	//NOTE sees it from its first GetSystemMetrics, and one launched without sees
+	//NOTE the real machine's.
+	if (wintest_screen_in_use) {
+		b->vscreen_w = wintest_screen_w;
+		b->vscreen_h = wintest_screen_h;
+		b->vscreen_set = 1;
+	}
 	wintest_hooks[wintest_hook_n].pid = pid;
 	wintest_hooks[wintest_hook_n].view = view;
 	wintest_hooks[wintest_hook_n].map = map;
@@ -472,6 +489,99 @@ wintest_hook_set_cursor (HWND hwnd, int mode, POINT screen)
 
 
 //
+//	the virtual screen profile
+//
+// set_screen's state and the two things a change has to do: reach the blocks
+// that already exist (rewrite them under each block's write lock) and reach the
+// apps inside them (the display-change notifications a real resolution change
+// would fire). A launch in between snapshots whatever is stored, so an app that
+// starts mid-session gets the current profile like any other.
+
+// The geometry's bounds: below 16 px nothing renders, above 16384 the numbers
+// stop fitting a RECT's comfortable arithmetic. One place, so the tool and any
+// later caller cannot disagree about what a valid screen is.
+#ifndef WINTEST_SCREEN_MIN
+	#define WINTEST_SCREEN_MIN 16
+#endif
+#ifndef WINTEST_SCREEN_MAX
+	#define WINTEST_SCREEN_MAX 16384
+#endif
+
+// Store a profile and rewrite every live block with it. 0 success, -1 out of
+// range (nothing stored, nothing rewritten).
+int
+wintest_screen_profile_set (int width, int height)
+{
+	if (width < WINTEST_SCREEN_MIN || width > WINTEST_SCREEN_MAX ||
+	    height < WINTEST_SCREEN_MIN || height > WINTEST_SCREEN_MAX)
+		return -1;
+	wintest_screen_w = (int32_t) width;
+	wintest_screen_h = (int32_t) height;
+	wintest_screen_in_use = true;
+	wintest_hook_lock ();
+	for (size_t i = 0; i < wintest_hook_n; i++) {
+		struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_hooks[i].view;
+		if (!b) continue;
+		wintest_hook_begin (b);
+		b->vscreen_w = wintest_screen_w;
+		b->vscreen_h = wintest_screen_h;
+		b->vscreen_set = 1;
+		wintest_hook_end (b);
+	}
+	wintest_hook_unlock ();
+	return 0;
+}
+
+// Drop the profile: every live block goes back to fall-through, the real
+// machine's metrics.
+void
+wintest_screen_profile_clear (void)
+{
+	wintest_screen_in_use = false;
+	wintest_hook_lock ();
+	for (size_t i = 0; i < wintest_hook_n; i++) {
+		struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_hooks[i].view;
+		if (!b) continue;
+		wintest_hook_begin (b);
+		b->vscreen_set = 0;
+		wintest_hook_end (b);
+	}
+	wintest_hook_unlock ();
+}
+
+// The stored profile, and whether one is stored at all.
+bool
+wintest_screen_profile_get (int* width, int* height)
+{
+	if (width) *width = wintest_screen_in_use ? (int) wintest_screen_w : 0;
+	if (height) *height = wintest_screen_in_use ? (int) wintest_screen_h : 0;
+	return wintest_screen_in_use;
+}
+
+// The notifications a real display change fires, at the apps that are running:
+// WM_DISPLAYCHANGE (the packed geometry the message carries, 0,0 for a clear —
+// an app re-queries either way) and WM_SETTINGCHANGE with "DisplaySettings",
+// to every top-level window of every hooked app on the agent desktop.
+//
+//NOTE: window by window, never HWND_BROADCAST: a broadcast reaches the user's
+//NOTE own desktop too, which is the one audience these messages must not have.
+void
+wintest_screen_notify (int width, int height)
+{
+	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
+	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
+	static const wchar_t settings[] = L"DisplaySettings";
+	LPARAM wp = 0;
+	LPARAM lp = MAKELPARAM ((WORD) (int16_t) width, (WORD) (int16_t) height);
+	for (ssize_t i = 0; i < n; i++) {
+		if (!wintest_hook_for_pid (wins[i].pid)) continue;
+		PostMessageW (wins[i].hwnd, WM_DISPLAYCHANGE, wp, lp);
+		PostMessageW (wins[i].hwnd, WM_SETTINGCHANGE, 0, (LPARAM) settings);
+	}
+}
+
+
+//
 //	the report describe_window prints
 //
 
@@ -657,6 +767,10 @@ wintest_hook_report (DWORD pid, char* out, size_t cap, size_t* n)
 	static const char* const shortnames[WINTEST_HOOK_NCOUNTS] = {
 		"async", "keystate", "raw", "reg", "rawbuf", "qstatus", "msgwait", "msgwaitex",
 		"foreground", "clip", "curpos", "show", "getcur", "getclip", "kbstate", "setkb",
+		"sysmetrics", "spi", "enummon", "moninfo", "qdc", "chgdisp", "setdc",
+		"reghotkey", "unreghotkey",
+		"clipopen", "clipclose", "clipempty", "clipset", "clipget", "clipenum",
+		"clipavail", "clipseq",
 	};
 	k = wintest_append (out, cap, k,
 			    "input: hook=alive modules=%u registered=%s counts",

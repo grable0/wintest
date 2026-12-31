@@ -53,25 +53,55 @@ static void* wintest_real[WINTEST_HOOK_NCOUNTS];
 // other process state.
 static volatile HWND wintest_target;
 
-static const char* const wintest_hook_apis[WINTEST_HOOK_NCOUNTS] = {
-	"GetAsyncKeyState",
-	"GetKeyState",
-	"GetRawInputData",
-	"RegisterRawInputDevices",
-	"GetRawInputBuffer",
-	"GetQueueStatus",
-	"MsgWaitForMultipleObjects",
+// The import names this DLL patches, each with the counter it feeds: one name
+// per API, except the A/W families — one API in several spellings, sharing the
+// counter the report speaks of (the API, not the spelling).
+struct wintest_hook_apient {
+	const char* name;
+	int id;
+};
+
+static const struct wintest_hook_apient wintest_hook_apis[] = {
+	{ "GetAsyncKeyState", WINTEST_HOOK_ASYNC },
+	{ "GetKeyState", WINTEST_HOOK_KEYSTATE },
+	{ "GetRawInputData", WINTEST_HOOK_RAWDATA },
+	{ "RegisterRawInputDevices", WINTEST_HOOK_REGDEV },
+	{ "GetRawInputBuffer", WINTEST_HOOK_RAWBUF },
+	{ "GetQueueStatus", WINTEST_HOOK_QUEUESTATUS },
+	{ "MsgWaitForMultipleObjects", WINTEST_HOOK_MSGWAIT },
 	//NOTE: the Ex form shares one counter with the plain one: they are the same
 	//NOTE wait, and an app that calls the Ex form is the same app waiting.
-	"MsgWaitForMultipleObjectsEx",
-	"GetForegroundWindow",
-	"ClipCursor",
-	"SetCursorPos",
-	"ShowCursor",
-	"GetCursorPos",
-	"GetClipCursor",
-	"GetKeyboardState",
-	"SetKeyboardState",
+	{ "MsgWaitForMultipleObjectsEx", WINTEST_HOOK_MSGWAITEMS },
+	{ "GetForegroundWindow", WINTEST_HOOK_FOREGROUND },
+	{ "ClipCursor", WINTEST_HOOK_CLIPCURSOR },
+	{ "SetCursorPos", WINTEST_HOOK_SETCURSORPOS },
+	{ "ShowCursor", WINTEST_HOOK_SHOWCURSOR },
+	{ "GetCursorPos", WINTEST_HOOK_GETCURSORPOS },
+	{ "GetClipCursor", WINTEST_HOOK_GETCLIPCURSOR },
+	{ "GetKeyboardState", WINTEST_HOOK_GETKBSTATE },
+	{ "SetKeyboardState", WINTEST_HOOK_SETKBSTATE },
+	{ "GetSystemMetrics", WINTEST_HOOK_SYSMETRICS },
+	{ "SystemParametersInfoA", WINTEST_HOOK_SPI },
+	{ "SystemParametersInfoW", WINTEST_HOOK_SPI },
+	{ "EnumDisplayMonitors", WINTEST_HOOK_ENUMMON },
+	{ "GetMonitorInfoA", WINTEST_HOOK_MONINFO },
+	{ "GetMonitorInfoW", WINTEST_HOOK_MONINFO },
+	{ "QueryDisplayConfig", WINTEST_HOOK_QDC },
+	{ "ChangeDisplaySettingsA", WINTEST_HOOK_CHANGEDISP },
+	{ "ChangeDisplaySettingsW", WINTEST_HOOK_CHANGEDISP },
+	{ "ChangeDisplaySettingsExA", WINTEST_HOOK_CHANGEDISP },
+	{ "ChangeDisplaySettingsExW", WINTEST_HOOK_CHANGEDISP },
+	{ "SetDisplayConfig", WINTEST_HOOK_SETDC },
+	{ "RegisterHotKey", WINTEST_HOOK_REGHOTKEY },
+	{ "UnregisterHotKey", WINTEST_HOOK_UNREGHOTKEY },
+	{ "OpenClipboard", WINTEST_HOOK_CLIPOPEN },
+	{ "CloseClipboard", WINTEST_HOOK_CLIPCLOSE },
+	{ "EmptyClipboard", WINTEST_HOOK_CLIPEMPTY },
+	{ "SetClipboardData", WINTEST_HOOK_CLIPSET },
+	{ "GetClipboardData", WINTEST_HOOK_CLIPGET },
+	{ "EnumClipboardFormats", WINTEST_HOOK_CLIPENUM },
+	{ "IsClipboardFormatAvailable", WINTEST_HOOK_CLIPAVAIL },
+	{ "GetClipboardSequenceNumber", WINTEST_HOOK_CLIPSEQ },
 };
 
 static void
@@ -110,9 +140,10 @@ wintest_hook_block_name (wchar_t* buf, size_t cap, unsigned long pid)
 static int
 wintest_hook_api_index (const char* name)
 {
-	for (int i = 0; i < WINTEST_HOOK_NCOUNTS; i++)
-		if (strcmp (wintest_hook_apis[i], name) == 0)
-			return i;
+	size_t n = sizeof (wintest_hook_apis) / sizeof *wintest_hook_apis;
+	for (size_t i = 0; i < n; i++)
+		if (strcmp (wintest_hook_apis[i].name, name) == 0)
+			return wintest_hook_apis[i].id;
 	return -1;
 }
 
@@ -134,7 +165,7 @@ wintest_hook_block_open (void)
 	HANDLE map = OpenFileMappingW (FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
 	if (!map) return -1;
 	void* view = MapViewOfFile (map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
-				    sizeof (struct wintest_hook_abi));
+				    WINTEST_HOOK_BLOCK_SIZE);
 	if (!view) {
 		CloseHandle (map);
 		return -1;
@@ -803,6 +834,116 @@ wintest_hook_setkbstate (const BYTE* lpKeyState)
 
 
 //
+//	the screen
+//
+// Session-wide display state, in two halves. The reads answer from the profiled
+// virtual screen when wintest has one (set_screen) and fall through to the real
+// machine otherwise — the app's screen size is not its secret, and the default
+// is the machine the agent is standing in. The writes are refused outright,
+// whichever way the profile goes: the resolution the user's screen runs at is
+// not an agent app's to change, and a refusal is honest where a fake answer
+// would only be believed by the app and wrong everywhere else.
+
+// GetSystemMetrics: the metrics that say how big *this app's screen* is answer
+// from the virtual screen when one is set; every other index — frame sizes, DPI,
+// mouse button counts — is a machine constant, not this app's business, and goes
+// to the real API untouched.
+typedef int (WINAPI *wintest_hook_sysmetrics_t) (int);
+
+static int WINAPI
+wintest_hook_sysmetrics (int index)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_sysmetrics_t real =
+		(wintest_hook_sysmetrics_t) wintest_real[WINTEST_HOOK_SYSMETRICS];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SYSMETRICS]);
+	if (!b) return real ? real (index) : 0;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.vscreen_set) return real ? real (index) : 0;
+	switch (index) {
+	case SM_CXSCREEN:		return (int) snap.vscreen_w;
+	case SM_CYSCREEN:		return (int) snap.vscreen_h;
+	//NOTE: the virtual screen is the primary monitor's rectangle at 0,0: one
+	//NOTE monitor, no negative origins, nothing for a multi-monitor layout to
+	//NOTE disagree with.
+	case SM_XVIRTUALSCREEN:	return 0;
+	case SM_YVIRTUALSCREEN:	return 0;
+	case SM_CXVIRTUALSCREEN:	return (int) snap.vscreen_w;
+	case SM_CYVIRTUALSCREEN:	return (int) snap.vscreen_h;
+	case SM_CMONITORS:		return 1;
+	default:			return real ? real (index) : 0;
+	}
+}
+
+// SystemParametersInfoA/W: the work area is the one setting that is *the app's
+// screen* — it answers the full virtual screen (the private desktop has no
+// taskbar to subtract, and an app that sizes a window to the work area should
+// get the whole screen it believes it has). Everything else, the setter forms
+// included, goes to the real API with its arguments untouched.
+typedef BOOL (WINAPI *wintest_hook_spi_t) (UINT, UINT, PVOID, UINT);
+
+static BOOL WINAPI
+wintest_hook_spi (UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_spi_t real = (wintest_hook_spi_t) wintest_real[WINTEST_HOOK_SPI];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SPI]);
+	if (!b) return real ? real (uiAction, uiParam, pvParam, fWinIni) : FALSE;
+	if (uiAction != SPI_GETWORKAREA)
+		return real ? real (uiAction, uiParam, pvParam, fWinIni) : FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.vscreen_set) return real ? real (uiAction, uiParam, pvParam, fWinIni) : FALSE;
+	//NOTE: the sizing call (pvParam NULL) asks whether the setting exists; the
+	//NOTE real API answers yes for a known action, and so do we.
+	if (pvParam) {
+		RECT* rc = (RECT*) pvParam;
+		rc->left = 0;
+		rc->top = 0;
+		rc->right = (LONG) snap.vscreen_w;
+		rc->bottom = (LONG) snap.vscreen_h;
+	}
+	return TRUE;
+}
+
+//NOTE: the refusal code the plain form answers with; w64devkit's winuser.h may
+//NOTE not carry it, and the value is the documented one.
+#ifndef DISP_CHANGE_BADFLAGS
+	#define DISP_CHANGE_BADFLAGS	5
+#endif
+
+// ChangeDisplaySettings A/W/ExA/ExW: refused, one stub for all four spellings.
+// On x64 the calling convention puts arguments in registers and the extra ones
+// are simply not read, so the widest signature serves every form — and nothing
+// is read at all: the refusal does not care what the app asked for. The real API
+// is never called, so the user's resolution is safe whatever an app attempts.
+static LONG WINAPI
+wintest_hook_changedisp (const void* device, const void* devmode, HWND hwnd, DWORD flags,
+			 const void* reserved)
+{
+	(void) device; (void) devmode; (void) hwnd; (void) flags; (void) reserved;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_CHANGEDISP]);
+	return DISP_CHANGE_BADFLAGS;
+}
+
+// SetDisplayConfig: the modern spelling of the same refusal — FALSE, the real
+// API never called, the count saying an app tried.
+static BOOL WINAPI
+wintest_hook_setdc (DWORD numPaths, const DISPLAYCONFIG_PATH_INFO* paths,
+		    DWORD numModes, const DISPLAYCONFIG_MODE_INFO* modes, DWORD flags)
+{
+	(void) numPaths; (void) paths; (void) numModes; (void) modes; (void) flags;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SETDC]);
+	return FALSE;
+}
+
+
+//
 //	the pump: delivering raw input
 //
 // RegisterRawInputDevices is a promise of *events*: the app waits for WM_INPUT
@@ -939,6 +1080,10 @@ wintest_hook_stub (int id)
 	case WINTEST_HOOK_GETCLIPCURSOR:	return (void*) wintest_hook_getclipcursor;
 	case WINTEST_HOOK_GETKBSTATE:		return (void*) wintest_hook_getkbstate;
 	case WINTEST_HOOK_SETKBSTATE:		return (void*) wintest_hook_setkbstate;
+	case WINTEST_HOOK_SYSMETRICS:		return (void*) wintest_hook_sysmetrics;
+	case WINTEST_HOOK_SPI:			return (void*) wintest_hook_spi;
+	case WINTEST_HOOK_CHANGEDISP:		return (void*) wintest_hook_changedisp;
+	case WINTEST_HOOK_SETDC:		return (void*) wintest_hook_setdc;
 	default:				return NULL;
 	}
 }

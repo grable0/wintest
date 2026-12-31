@@ -230,9 +230,9 @@ test_block_and_feeds (void)
 	CHECK (b->magic == WINTEST_HOOK_MAGIC);
 	CHECK (b->abi == WINTEST_HOOK_ABI);
 	//NOTE: the ABI value itself: the DLL refuses a block whose abi it does not
-	//NOTE speak, so a bump that misses a side is a dead hook, not a crash. 4 is
-	//NOTE the virtual cursor and the keyboard-state APIs.
-	CHECK (WINTEST_HOOK_ABI == 4);
+	//NOTE speak, so a bump that misses a side is a dead hook, not a crash. 5 is
+	//NOTE the virtual screen, the per-app hotkeys and the virtual clipboard.
+	CHECK (WINTEST_HOOK_ABI == 5);
 	CHECK (b->alive == 0);	//NOTE: no DLL in this process.
 	//NOTE: a fresh cursor is shown: ShowCursor's counter starts where the OS's
 	//NOTE does for a desktop that never hid anything.
@@ -351,6 +351,72 @@ test_drop_all (void)
 
 
 //
+//	the virtual screen profile
+//
+
+static void
+test_screen_profile (void)
+{
+	//NOTE: a known start: no profile, whatever an earlier run left behind.
+	wintest_screen_profile_clear ();
+	int w = 0, h = 0;
+	CHECK (!wintest_screen_profile_get (&w, &h));
+
+	//NOTE: the bounds are the profile's own, not the tool's: out-of-range is
+	//NOTE refused and stores nothing.
+	CHECK (wintest_screen_profile_set (0, 100) != 0);
+	CHECK (wintest_screen_profile_set (100, 100000) != 0);
+	CHECK (wintest_screen_profile_set (-5, 100) != 0);
+	CHECK (!wintest_screen_profile_get (&w, &h));
+
+	HWND hwnd = tst_window (L"wintest-tst-screen");
+	if (!hwnd) {
+		wintest_screen_profile_clear ();
+		return;
+	}
+	DWORD pid = tst_pid_of (hwnd);
+
+	//NOTE: a launch while a profile is set snapshots it into the block.
+	CHECK (wintest_screen_profile_set (1280, 720) == 0);
+	CHECK (wintest_screen_profile_get (&w, &h) && w == 1280 && h == 720);
+	CHECK (wintest_hook_block_new (pid) == 0);
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	CHECK (b != NULL);
+	if (!b) {
+		wintest_screen_profile_clear ();
+		wintest_hook_drop_pid (pid);
+		DestroyWindow (hwnd);
+		return;
+	}
+	CHECK (b->vscreen_set == 1);
+	CHECK (b->vscreen_w == 1280);
+	CHECK (b->vscreen_h == 720);
+
+	//NOTE: a change mid-session rewrites the live blocks — the half of the tool
+	//NOTE that a launch cannot cover.
+	CHECK (wintest_screen_profile_set (800, 600) == 0);
+	CHECK (b->vscreen_set == 1 && b->vscreen_w == 800 && b->vscreen_h == 600);
+
+	//NOTE: a clear puts the block back on fall-through, and a block created
+	//NOTE after it carries nothing.
+	wintest_screen_profile_clear ();
+	CHECK (b->vscreen_set == 0);
+	CHECK (!wintest_screen_profile_get (&w, &h));
+	wintest_hook_drop_pid (pid);
+	CHECK (wintest_hook_block_new (pid) == 0);
+	b = wintest_hook_for_pid (pid);
+	CHECK (b != NULL && b->vscreen_set == 0);
+
+	//NOTE: the writer's lock is back to 0 and the sequence even: a profile
+	//NOTE change that left either broken would hang the app's next stub call.
+	CHECK (b->lock == 0);
+	CHECK (b->seq % 2 == 0);
+	wintest_hook_drop_pid (pid);
+	DestroyWindow (hwnd);
+}
+
+
+//
 //	the report lines
 //
 
@@ -452,6 +518,7 @@ main (void)
 	test_feed_without_block ();
 	test_block_and_feeds ();
 	test_drop_all ();
+	test_screen_profile ();
 	test_report ();
 	if (fails) {
 		fprintf (stderr, "test_hook: %d failure(s)\n", fails);
