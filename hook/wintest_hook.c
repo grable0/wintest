@@ -930,16 +930,200 @@ wintest_hook_changedisp (const void* device, const void* devmode, HWND hwnd, DWO
 	return DISP_CHANGE_BADFLAGS;
 }
 
-// SetDisplayConfig: the modern spelling of the same refusal — FALSE, the real
-// API never called, the count saying an app tried.
-static BOOL WINAPI
+// SetDisplayConfig: the modern spelling of the same refusal. The return is a
+// Win32 status, not a BOOL — 0 would read as ERROR_SUCCESS — so the refusal is
+// a non-zero code and the real API is never called, whatever an app attempts.
+static LONG WINAPI
 wintest_hook_setdc (DWORD numPaths, const DISPLAYCONFIG_PATH_INFO* paths,
 		    DWORD numModes, const DISPLAYCONFIG_MODE_INFO* modes, DWORD flags)
 {
 	(void) numPaths; (void) paths; (void) numModes; (void) modes; (void) flags;
 	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
 	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_SETDC]);
-	return FALSE;
+	return (LONG) ERROR_ACCESS_DENIED;
+}
+
+// The pseudo-monitor EnumDisplayMonitors hands out when a profile is set: a
+// value no real HMONITOR collides with (real ones are kernel handles, far
+// below), so GetMonitorInfo can tell the virtual monitor from a real one and
+// fall through for the latter.
+#define WINTEST_HOOK_VIRTUAL_MONITOR	((HMONITOR) (uintptr_t) 0x7f0000000001)
+
+// EnumDisplayMonitors: when a profile is set the app is told about the screen
+// it believes it has — one monitor, the profiled rectangle, primary — instead
+// of the machine's real topology; without one it gets the real enumeration.
+// The callback is the app's own, on the app's own thread, called once like the
+// single-monitor configuration it is told about.
+typedef BOOL (WINAPI *wintest_hook_enummon_t) (HDC, LPCRECT, MONITORENUMPROC, LPARAM);
+
+static BOOL WINAPI
+wintest_hook_enummon (HDC hdc, LPCRECT lprcClip, MONITORENUMPROC lpfn, LPARAM data)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_enummon_t real = (wintest_hook_enummon_t) wintest_real[WINTEST_HOOK_ENUMMON];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_ENUMMON]);
+	if (!b || !lpfn) return real ? real (hdc, lprcClip, lpfn, data) : FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.vscreen_set) return real ? real (hdc, lprcClip, lpfn, data) : FALSE;
+	RECT rc = { 0, 0, (LONG) snap.vscreen_w, (LONG) snap.vscreen_h };
+	return lpfn (WINTEST_HOOK_VIRTUAL_MONITOR, hdc, &rc, data) ? TRUE : FALSE;
+}
+
+// GetMonitorInfoA/W: the virtual monitor answers the profiled rectangle as both
+// its monitor and its work area (the private desktop has no taskbar), primary;
+// any other handle is a real monitor's, and its info is the real API's. The
+// device name is written only when the caller's buffer has room for it — the
+// EX spellings carry one, the base struct does not, and cbSize says which.
+typedef BOOL (WINAPI *wintest_hook_moninfo_t) (HMONITOR, LPMONITORINFO);
+
+static BOOL
+wintest_hook_moninfo_fill (struct wintest_hook_abi* snap, LPMONITORINFO mi)
+{
+	if (!mi) return FALSE;
+	mi->rcMonitor.left = 0;
+	mi->rcMonitor.top = 0;
+	mi->rcMonitor.right = (LONG) snap->vscreen_w;
+	mi->rcMonitor.bottom = (LONG) snap->vscreen_h;
+	mi->rcWork = mi->rcMonitor;
+	mi->dwFlags = (DWORD) MONITORINFOF_PRIMARY;
+	return TRUE;
+}
+
+static BOOL WINAPI
+wintest_hook_moninfo_a (HMONITOR hmon, LPMONITORINFO lpmi)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_moninfo_t real = (wintest_hook_moninfo_t) wintest_real[WINTEST_HOOK_MONINFO];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_MONINFO]);
+	if (!b || hmon != WINTEST_HOOK_VIRTUAL_MONITOR)
+		return real ? real (hmon, lpmi) : FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	//NOTE: the profile was cleared after the app enumerated: the virtual monitor
+	//NOTE is gone, and the honest answer is the one the real API would give for
+	//NOTE a handle it does not know.
+	if (!snap.vscreen_set) return FALSE;
+	if (!wintest_hook_moninfo_fill (&snap, lpmi)) return FALSE;
+	//NOTE: the EX spelling's device name, if the buffer has room: CCHDEVICENAME
+	//NOTE characters plus the NUL, at the offset the EX struct puts it at.
+	if (lpmi->cbSize >= sizeof (MONITORINFOEXA)) {
+		MONITORINFOEXA* dst = (MONITORINFOEXA*) lpmi;
+		strncpy (dst->szDevice, "\\\\.\\DISPLAY1", sizeof dst->szDevice);
+		dst->szDevice[sizeof dst->szDevice - 1] = '\0';
+	}
+	return TRUE;
+}
+
+static BOOL WINAPI
+wintest_hook_moninfo_w (HMONITOR hmon, LPMONITORINFO lpmi)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_moninfo_t real = (wintest_hook_moninfo_t) wintest_real[WINTEST_HOOK_MONINFO];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_MONINFO]);
+	if (!b || hmon != WINTEST_HOOK_VIRTUAL_MONITOR)
+		return real ? real (hmon, lpmi) : FALSE;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.vscreen_set) return FALSE;
+	if (!wintest_hook_moninfo_fill (&snap, lpmi)) return FALSE;
+	if (lpmi->cbSize >= sizeof (MONITORINFOEXW)) {
+		MONITORINFOEXW* dst = (MONITORINFOEXW*) lpmi;
+		wcsncpy (dst->szDevice, L"\\\\.\\DISPLAY1", sizeof dst->szDevice / sizeof *dst->szDevice);
+		dst->szDevice[sizeof dst->szDevice / sizeof *dst->szDevice - 1] = L'\0';
+	}
+	return TRUE;
+}
+
+// QueryDisplayConfig: the modern display-configuration API. With a profile set
+// the app is told about the screen it believes it has — one source, one target,
+// one active path, the profiled mode — instead of the machine's real topology
+// (adapter LUIDs, the user's actual resolution); without one it falls through
+// like the metrics do. The sizing protocol is the real API's: NULL arrays get
+// the counts, and the arrays themselves are filled on the call that has them.
+// The flags are not inspected: the synthetic configuration is always the active
+// one, which is what QDC_ONLY_ACTIVE_PATHS would have asked for anyway.
+typedef LONG (WINAPI *wintest_hook_qdc_t) (UINT32, UINT32*, DISPLAYCONFIG_PATH_INFO*,
+					   UINT32*, DISPLAYCONFIG_MODE_INFO*,
+					   DISPLAYCONFIG_TOPOLOGY_ID*);
+
+static LONG WINAPI
+wintest_hook_qdc (UINT32 flags, UINT32* npaths, DISPLAYCONFIG_PATH_INFO* paths,
+		  UINT32* nmodes, DISPLAYCONFIG_MODE_INFO* modes,
+		  DISPLAYCONFIG_TOPOLOGY_ID* topology)
+{
+	(void) flags;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	wintest_hook_qdc_t real = (wintest_hook_qdc_t) wintest_real[WINTEST_HOOK_QDC];
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_QDC]);
+	if (!b) return real ? real (flags, npaths, paths, nmodes, modes, topology)
+			    : (LONG) ERROR_INVALID_PARAMETER;
+	struct wintest_hook_abi snap;
+	uint32_t seq;
+	wintest_hook_snap (&snap, &seq);
+	if (!snap.vscreen_set)
+		return real ? real (flags, npaths, paths, nmodes, modes, topology)
+			    : (LONG) ERROR_INVALID_PARAMETER;
+	//NOTE: one path, two mode infos — the target's mode and the source's, the
+	//NOTE way a single-monitor configuration comes back — and one topology.
+	if (npaths) *npaths = 1;
+	if (nmodes) *nmodes = 2;
+	if (topology) *topology = (DISPLAYCONFIG_TOPOLOGY_ID) DISPLAYCONFIG_TOPOLOGY_INTERNAL;
+	if (!paths || !modes) return (LONG) ERROR_SUCCESS;	//NOTE: the sizing call.
+	//NOTE: a caller that passed counts smaller than the configuration needs would
+	//NOTE overflow the arrays; the real API protects the same way, by refusing.
+	if ((npaths && *npaths < 1) || (nmodes && *nmodes < 2))
+		return (LONG) ERROR_INSUFFICIENT_BUFFER;
+	LUID adapter = { 0 };
+	adapter.LowPart = 0x1337;	//NOTE: obviously not a real adapter's.
+	memset (paths, 0, sizeof *paths);
+	DISPLAYCONFIG_PATH_INFO* p = &paths[0];
+	p->sourceInfo.adapterId = adapter;
+	p->sourceInfo.id = 1;
+	p->sourceInfo.modeInfoIdx = 1;	//NOTE: the source mode is modes[1].
+	p->sourceInfo.statusFlags = (DWORD) DISPLAYCONFIG_SOURCE_IN_USE;
+	p->targetInfo.adapterId = adapter;
+	p->targetInfo.id = 1;
+	p->targetInfo.modeInfoIdx = 0;	//NOTE: the target mode is modes[0].
+	p->targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+	p->targetInfo.rotation = (DISPLAYCONFIG_ROTATION) DISPLAYCONFIG_ROTATION_IDENTITY;
+	p->targetInfo.scaling = (DISPLAYCONFIG_SCALING) DISPLAYCONFIG_SCALING_IDENTITY;
+	p->targetInfo.refreshRate.Numerator = 60;
+	p->targetInfo.refreshRate.Denominator = 1;
+	p->targetInfo.scanLineOrdering =
+		(DISPLAYCONFIG_SCANLINE_ORDERING) DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+	p->targetInfo.targetAvailable = TRUE;
+	p->targetInfo.statusFlags = (DWORD) DISPLAYCONFIG_TARGET_IN_USE;
+	p->flags = (DWORD) DISPLAYCONFIG_PATH_ACTIVE;
+	memset (modes, 0, sizeof modes[0] * 2);
+	modes[0].infoType = (DISPLAYCONFIG_MODE_INFO_TYPE) DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+	modes[0].id = 1;
+	modes[0].adapterId = adapter;
+	modes[0].targetMode.targetVideoSignalInfo.activeSize.cx = (UINT32) snap.vscreen_w;
+	modes[0].targetMode.targetVideoSignalInfo.activeSize.cy = (UINT32) snap.vscreen_h;
+	modes[0].targetMode.targetVideoSignalInfo.totalSize =
+		modes[0].targetMode.targetVideoSignalInfo.activeSize;
+	//NOTE: not left at zero: an app that divides a rate by one of these would
+	//NOTE take a division by zero on a field this stub owns.
+	modes[0].targetMode.targetVideoSignalInfo.pixelRate =
+		(UINT64) snap.vscreen_w * (UINT64) snap.vscreen_h * 60;
+	modes[0].targetMode.targetVideoSignalInfo.hSyncFreq.Numerator = 45000;
+	modes[0].targetMode.targetVideoSignalInfo.hSyncFreq.Denominator = 1;
+	modes[0].targetMode.targetVideoSignalInfo.vSyncFreq.Numerator = 60;
+	modes[0].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 1;
+	modes[0].targetMode.targetVideoSignalInfo.scanLineOrdering =
+		(DISPLAYCONFIG_SCANLINE_ORDERING) DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+	modes[1].infoType = (DISPLAYCONFIG_MODE_INFO_TYPE) DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+	modes[1].id = 1;
+	modes[1].adapterId = adapter;
+	modes[1].sourceMode.width = (UINT32) snap.vscreen_w;
+	modes[1].sourceMode.height = (UINT32) snap.vscreen_h;
+	modes[1].sourceMode.pixelFormat =
+		(DISPLAYCONFIG_PIXELFORMAT) DISPLAYCONFIG_PIXELFORMAT_32BPP;
+	return (LONG) ERROR_SUCCESS;
 }
 
 
@@ -1056,12 +1240,12 @@ struct wintest_hook_patch {
 	int have[WINTEST_HOOK_NCOUNTS];
 };
 
-// The stub for a hooked API, in the table's own order. A switch rather than a
-// chain of ternaries: the chain had grown to the point where the last arm was
-// "whatever is left", which is how a new API would have been patched with the
-// wrong stub.
+// The stub for a hooked API. A switch rather than a chain of ternaries: the
+// chain had grown to the point where the last arm was "whatever is left", which
+// is how a new API would have been patched with the wrong stub. The name comes
+// along for the one API whose spellings need different stubs (see MONINFO).
 static void*
-wintest_hook_stub (int id)
+wintest_hook_stub (int id, const char* name)
 {
 	switch (id) {
 	case WINTEST_HOOK_ASYNC:		return (void*) wintest_hook_async;
@@ -1082,6 +1266,13 @@ wintest_hook_stub (int id)
 	case WINTEST_HOOK_SETKBSTATE:		return (void*) wintest_hook_setkbstate;
 	case WINTEST_HOOK_SYSMETRICS:		return (void*) wintest_hook_sysmetrics;
 	case WINTEST_HOOK_SPI:			return (void*) wintest_hook_spi;
+	case WINTEST_HOOK_ENUMMON:		return (void*) wintest_hook_enummon;
+	case WINTEST_HOOK_MONINFO:
+		//NOTE: the A and W spellings share the counter but not the stub: each
+		//NOTE writes the EX buffer's device name in its own characters.
+		return strcmp (name, "GetMonitorInfoW") == 0 ? (void*) wintest_hook_moninfo_w
+							     : (void*) wintest_hook_moninfo_a;
+	case WINTEST_HOOK_QDC:			return (void*) wintest_hook_qdc;
 	case WINTEST_HOOK_CHANGEDISP:		return (void*) wintest_hook_changedisp;
 	case WINTEST_HOOK_SETDC:		return (void*) wintest_hook_setdc;
 	default:				return NULL;
@@ -1095,7 +1286,7 @@ wintest_hook_patch_cb (void* arg, const char* dll, const char* func, uintptr_t i
 	struct wintest_hook_patch* p = (struct wintest_hook_patch*) arg;
 	int id = wintest_hook_api_index (func);
 	if (id < 0) return;
-	void* stub = wintest_hook_stub (id);
+	void* stub = wintest_hook_stub (id, func);
 	if (!stub) return;
 	void** slot = (void**) iat;
 	void* real = *slot;
@@ -1113,7 +1304,7 @@ wintest_hook_patch_cb (void* arg, const char* dll, const char* func, uintptr_t i
 	DWORD old = 0;
 	DWORD after = 0;
 	if (!VirtualProtect (slot, sizeof (void*), PAGE_READWRITE, &old)) return;
-	*slot = wintest_hook_stub (id);
+	*slot = stub;
 	VirtualProtect (slot, sizeof (void*), old, &after);
 	p->n++;
 }

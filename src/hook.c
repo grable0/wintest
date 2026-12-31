@@ -558,25 +558,35 @@ wintest_screen_profile_get (int* width, int* height)
 	return wintest_screen_in_use;
 }
 
-// The notifications a real display change fires, at the apps that are running:
-// WM_DISPLAYCHANGE (the packed geometry the message carries, 0,0 for a clear —
-// an app re-queries either way) and WM_SETTINGCHANGE with "DisplaySettings",
-// to every top-level window of every hooked app on the agent desktop.
+// The notification a real display change fires, at the apps that are running:
+// WM_DISPLAYCHANGE carrying the packed geometry (0,0 for a clear — an app
+// re-queries either way), to every top-level window of every hooked app on the
+// agent desktop.
 //
 //NOTE: window by window, never HWND_BROADCAST: a broadcast reaches the user's
 //NOTE own desktop too, which is the one audience these messages must not have.
+//
+//NOTE: WM_SETTINGCHANGE is not sent alongside it, though a real display change
+//NOTE fires both, because Windows refuses it cross-process in the only form an
+//NOTE app can usefully send. PostMessage and SendNotifyMessage reject it with
+//NOTE ERROR_MESSAGE_SYNC_ONLY (measured 2026-12-31), and a synchronous send only
+//NOTE goes through with an integer lParam: a string lParam is rejected whether it
+//NOTE points into wintest's address space (not delivered at all) or into the app's
+//NOTE own memory (the sender's pointer check fails — measured the same day). The
+//NOTE integer-lParam form does go through a synchronous send, but it carries no
+//NOTE string and a send to a hung app blocks the notify loop. WM_DISPLAYCHANGE is
+//NOTE the message a display-aware app re-queries on, geometry and all, so the
+//NOTE notification is complete without WM_SETTINGCHANGE.
 void
 wintest_screen_notify (int width, int height)
 {
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
 	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
-	static const wchar_t settings[] = L"DisplaySettings";
 	LPARAM wp = 0;
 	LPARAM lp = MAKELPARAM ((WORD) (int16_t) width, (WORD) (int16_t) height);
 	for (ssize_t i = 0; i < n; i++) {
 		if (!wintest_hook_for_pid (wins[i].pid)) continue;
 		PostMessageW (wins[i].hwnd, WM_DISPLAYCHANGE, wp, lp);
-		PostMessageW (wins[i].hwnd, WM_SETTINGCHANGE, 0, (LPARAM) settings);
 	}
 }
 

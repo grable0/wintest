@@ -397,6 +397,15 @@ test_screen_profile (void)
 	CHECK (wintest_screen_profile_set (800, 600) == 0);
 	CHECK (b->vscreen_set == 1 && b->vscreen_w == 800 && b->vscreen_h == 600);
 
+	//NOTE: the notification leg posts WM_DISPLAYCHANGE at the hooked apps'
+	//NOTE windows. None of this process's windows is in the session tree, so the
+	//NOTE enumerate finds nothing and the call is a no-op — what it must not be
+	//NOTE is a crash, and it must not touch the blocks. (Delivery itself is the
+	//NOTE integration leg's work: a real hooked app hears the message.)
+	wintest_screen_notify (800, 600);
+	wintest_screen_notify (0, 0);
+	CHECK (b->vscreen_set == 1 && b->vscreen_w == 800 && b->vscreen_h == 600);
+
 	//NOTE: a clear puts the block back on fall-through, and a block created
 	//NOTE after it carries nothing.
 	wintest_screen_profile_clear ();
