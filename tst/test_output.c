@@ -69,8 +69,12 @@ test_ring_eviction (void)
 	//NOTE: fill past the cap in chunks smaller than it: the head must drop and
 	//NOTE total/evicted must account for every byte written.
 	size_t chunk = 4096;
+	//NOTE: a real chunk-sized buffer, not a short literal: the append reads
+	//NOTE `chunk` bytes from it, and GCC's array-bounds pass flags a literal.
+	static char chunkbuf[4096];
+	memset (chunkbuf, 'x', sizeof chunkbuf);
 	for (size_t i = 0; i < WINTEST_OUTPUT_CAP / chunk + 2; i++)
-		woutput_ring_append (&s, (const uint8_t*) "x", chunk);
+		woutput_ring_append (&s, (const uint8_t*) chunkbuf, chunk);
 	CHECK (s.len == WINTEST_OUTPUT_CAP);
 	CHECK (s.total > WINTEST_OUTPUT_CAP);
 	CHECK (s.evicted == s.total - s.len);
@@ -83,6 +87,67 @@ test_ring_eviction (void)
 	//NOTE: a slice past the end clamps to the end and is empty.
 	n = woutput_ring_slice (&s, s.total + 5, 0, &from, &to);
 	CHECK (n == 0 && from == s.total && to == s.total);
+	free (s.ring);
+}
+
+// The byte pattern the integrity test fills the ring with: a function of the
+// ABSOLUTE stream offset, so any clobbered or stale byte shows as a mismatch.
+static unsigned char
+ring_pattern (uint64_t abs)
+{
+	return (unsigned char) ((abs / 4096 * 7 + (abs % 4096) / 97) % 251);
+}
+
+//NOTE: the regression test for the eviction content bug (found 2026-12-31):
+//NOTE the drop loop used to advance head before the new chunk was written, so
+//NOTE kept bytes were clobbered and evicted ones read back. The old tests could
+//NOTE not see it — uniform fill bytes and offset-only slice checks. This one
+//NOTE fills with a per-offset pattern and compares the whole linear copy:
+//NOTE aligned appends that wrap the ring, an unaligned drop, and one append
+//NOTE larger than the entire ring.
+static void
+test_ring_content_integrity (void)
+{
+	struct wintest_output_stream s = make_stream ();
+	CHECK (s.ring);
+	char scratch[WINTEST_OUTPUT_CAP + 1];
+	uint64_t written = 0;
+	static char chunk[4096];
+	for (size_t r = 0; r < WINTEST_OUTPUT_CAP / sizeof chunk + 4; r++) {
+		for (size_t i = 0; i < sizeof chunk; i++)
+			chunk[i] = (char) ring_pattern (written + i);
+		woutput_ring_append (&s, (const uint8_t*) chunk, sizeof chunk);
+		written += sizeof chunk;
+	}
+	//NOTE: an unaligned append: the drop lands mid-chunk, not on a boundary.
+	size_t part = 137;
+	for (size_t i = 0; i < part; i++)
+		chunk[i] = (char) ring_pattern (written + i);
+	woutput_ring_append (&s, (const uint8_t*) chunk, part);
+	written += part;
+	//NOTE: one append larger than the whole ring: only its tail is kept.
+	static char big[WINTEST_OUTPUT_CAP + 4096];
+	for (uint64_t i = 0; i < sizeof big; i++)
+		big[i] = (char) ring_pattern (written + i);
+	woutput_ring_append (&s, (const uint8_t*) big, sizeof big);
+	written += sizeof big;
+	CHECK (s.len == WINTEST_OUTPUT_CAP);
+	CHECK (s.evicted == written - s.len);
+	size_t len = woutput_ring_linear (&s, scratch);
+	CHECK (len == s.len);
+	size_t bad = 0;
+	size_t first_bad = (size_t) -1;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char want = ring_pattern (s.evicted + i);
+		if ((unsigned char) scratch[i] != want) {
+			if (bad == 0) first_bad = i;
+			bad++;
+		}
+	}
+	if (bad)
+		fprintf (stderr, "  ring integrity: %lu bad byte(s), first at %lu\n",
+			 (unsigned long) bad, (unsigned long) first_bad);
+	CHECK (bad == 0);
 	free (s.ring);
 }
 
@@ -299,6 +364,7 @@ main (void)
 {
 	test_ring_append_slice ();
 	test_ring_eviction ();
+	test_ring_content_integrity ();
 	test_expired ();
 	test_cleared_empty ();
 	test_grep_scan ();

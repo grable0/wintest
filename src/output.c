@@ -119,7 +119,13 @@ woutput_ring_append (struct wintest_output_stream* s, const uint8_t* data, size_
 	}
 	while (s->len + n > cap) {
 		size_t drop = s->len + n - cap;
-		s->head = (s->head + drop) % cap;
+		//NOTE: eviction frees the oldest slots but must NOT move head: head is
+		//NOTE the write cursor, and when the ring is full it points AT the oldest
+		//NOTE byte, so the memcpy below writes the new bytes into exactly the
+		//NOTE slots being freed (wrapping over them). Advancing head here used to
+		//NOTE write one `drop` bytes too far — clobbering kept bytes and reading
+		//NOTE evicted ones back as if they were kept (content-corruption bug
+		//NOTE found 2026-12-31; pinned by test_ring_content_integrity).
 		s->len -= drop;
 		s->evicted += drop;
 	}
