@@ -703,6 +703,73 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 	note ("hook leg: set_clipboard get read the app's write back");
 	free (resp);
 
+	//NOTE: the display half. The profile was set before launch, so once the hook
+	//NOTE is known alive the probe is asked (WM_APP+2 — a first-frame read would
+	//NOTE land before the injection and answer from the real API) for its screen:
+	//NOTE metrics, work area and the one monitor must all be the profile's, and
+	//NOTE its ChangeDisplaySettingsEx must come back refused. Then a mid-session
+	//NOTE change must re-read the new screen, and a clear must fall back to the
+	//NOTE machine's own — the same numbers this driver reads unhooked.
+	note ("hook leg: send_message WM_APP+2 (the app's display reading)");
+	resp = call_tool (s, "send_message",
+			  xfmt ("{\"hwnd\":%lld,\"msg\":32770}", hwnd));
+	free (resp);
+	Sleep (300);
+	if (applog) {
+		if (!count_hits (applog,
+				 "poll: metrics (asked) cx=1280 cy=720 work=0,0-1280,720 cmonitors=1"))
+			die ("hook leg: the probe's reading is not the profile's");
+		if (!count_hits (applog, "poll: mon (asked) 1280x720 primary=1"))
+			die ("hook leg: the probe's monitor is not the profile's single primary");
+		if (!count_hits (applog, "poll: chgdisp (asked)=-4"))
+			die ("hook leg: ChangeDisplaySettingsEx was not refused (not BADFLAGS)");
+		note ("hook leg: the app's screen is the profile's and the change is refused");
+	}
+	note ("hook leg: set_screen 1024x768 mid-session");
+	resp = call_tool (s, "set_screen",
+			  "{\"action\":\"set\",\"width\":1024,\"height\":768}");
+	free (resp);
+	Sleep (400);
+	if (applog) {
+		if (!count_hits (applog, "poll: displaychange n=1"))
+			die ("hook leg: the probe never heard the mid-session WM_DISPLAYCHANGE");
+		if (!count_hits (applog, "poll: metrics (after change) cx=1024 cy=768"))
+			die ("hook leg: the re-read metrics are not the new profile's");
+		if (!count_hits (applog, "poll: mon (after change) 1024x768 primary=1"))
+			die ("hook leg: the re-read monitor is not the new profile's");
+		note ("hook leg: the mid-session change re-read the new screen");
+	}
+	note ("hook leg: set_screen clear (fall back to the machine)");
+	resp = call_tool (s, "set_screen", "{\"action\":\"clear\"}");
+	free (resp);
+	Sleep (400);
+	if (applog) {
+		int rcx = GetSystemMetrics (SM_CXSCREEN);
+		int rcy = GetSystemMetrics (SM_CYSCREEN);
+		char want[128];
+		_snprintf (want, sizeof want,
+			  "poll: metrics (after change) cx=%d cy=%d", rcx, rcy);
+		if (!count_hits (applog, want))
+			die ("hook leg: after the clear the probe still reads a profiled "
+			     "screen, not the machine's (%s)", want);
+		note ("hook leg: the clear fell back to the machine's own screen");
+	}
+	//NOTE: and the counters: the display stubs were called, not bypassed.
+	resp = call_tool (s, "describe_window", xfmt ("{\"hwnd\":%lld}", hwnd));
+	long long c_sysmetrics = find_num (resp, " sysmetrics=");
+	long long c_spi = find_num (resp, " spi=");
+	long long c_enummon = find_num (resp, " enummon=");
+	long long c_moninfo = find_num (resp, " moninfo=");
+	long long c_chgdisp = find_num (resp, " chgdisp=");
+	if (c_sysmetrics <= 0 || c_spi <= 0 || c_enummon <= 0 || c_moninfo <= 0 ||
+	    c_chgdisp <= 0)
+		die ("hook leg: the display counters did not rise (sysmetrics=%lld spi=%lld "
+		     "enummon=%lld moninfo=%lld chgdisp=%lld) — the stubs were bypassed",
+		     c_sysmetrics, c_spi, c_enummon, c_moninfo, c_chgdisp);
+	note ("hook leg: the display counters rose (sysmetrics=%lld spi=%lld enummon=%lld "
+	     "moninfo=%lld chgdisp=%lld)", c_sysmetrics, c_spi, c_enummon, c_moninfo, c_chgdisp);
+	free (resp);
+
 	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
 	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
 	//NOTE probe reads as raw input and turns its crosshair with. Three moves: the
@@ -919,7 +986,8 @@ static const char* tool_names[] = {
 	"capture_frame", "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
 	"type_text", "press_keys", "set_window_rect", "window_state", "close_window",
 	"kill", "wait_for_window", "describe_window", "hit_test", "get_pixel",
-	"send_message", "uia_tree", "uia_action", "shutdown",
+	"send_message", "uia_tree", "uia_action", "set_screen", "set_clipboard",
+	"shutdown",
 };
 
 
@@ -1060,6 +1128,18 @@ main (int argc, char** argv)
 	}
 	note ("tools/list OK (%zu tools)", sizeof tool_names / sizeof *tool_names);
 	free (resp);
+
+	//NOTE: --check-hook's display leg needs the virtual screen set before the app
+	//NOTE launches, so the probe inherits the profile from its first
+	//NOTE GetSystemMetrics; the leg then changes it mid-session and clears it.
+	if (check_hook) {
+		resp = call_tool (&s, "set_screen",
+			      "{\"action\":\"set\",\"width\":1280,\"height\":720}");
+		if (!strstr (resp, "virtual screen set to 1280x720"))
+			die ("set_screen before launch failed: %.300s", resp);
+		note ("hook leg: virtual screen set to 1280x720 before launch");
+		free (resp);
+	}
 
 	// launch
 	//NOTE: --check-input wants the app's own message log: it is launched with

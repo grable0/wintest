@@ -938,10 +938,11 @@ wintest_hook_spi (UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni)
 	return TRUE;
 }
 
-//NOTE: the refusal code the plain form answers with; w64devkit's winuser.h may
-//NOTE not carry it, and the value is the documented one.
+//NOTE: the refusal code the plain form answers with; w64devkit's winuser.h does
+//NOTE carry it (as -4, the documented value), and this is the fallback for a
+//NOTE toolchain that does not.
 #ifndef DISP_CHANGE_BADFLAGS
-	#define DISP_CHANGE_BADFLAGS	5
+	#define DISP_CHANGE_BADFLAGS	((LONG) -4)
 #endif
 
 // ChangeDisplaySettings A/W/ExA/ExW: refused, one stub for all four spellings.

@@ -263,6 +263,62 @@ poll_clip_rt (void)
 		 set, get, text, empty, avail, enumc);
 }
 
+// The display half: what the app's screen looks like to it, read the way an app
+// reads it — GetSystemMetrics, SPI_GETWORKAREA, EnumDisplayMonitors with
+// GetMonitorInfo — and the refusal a ChangeDisplaySettingsEx gets. Logged when the
+// driver asks (WM_APP+2, once the hook is known alive) and re-logged on every
+// WM_DISPLAYCHANGE, so the driver can see the metrics follow the profile, that a
+// mid-session change re-reads them, and that clearing the profile falls back to
+// the machine's own.
+static unsigned display_changes;
+
+struct poll_mon_acc {
+	int w;
+	int h;
+	int primary;
+};
+
+static BOOL CALLBACK
+poll_mon_cb (HMONITOR hmon, HDC hdc, LPRECT lprc, LPARAM lp)
+{
+	(void) hdc;
+	(void) lprc;
+	MONITORINFO mi = { 0 };
+	mi.cbSize = sizeof mi;
+	if (!GetMonitorInfoW (hmon, &mi)) return TRUE;
+	struct poll_mon_acc* a = (struct poll_mon_acc*) lp;
+	a->w = mi.rcMonitor.right - mi.rcMonitor.left;
+	a->h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+	a->primary = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
+	return TRUE;	// keep enumerating: there is one monitor to see
+}
+
+static void
+poll_display (const char* tag)
+{
+	int cx = GetSystemMetrics (SM_CXSCREEN);
+	int cy = GetSystemMetrics (SM_CYSCREEN);
+	int cmon = GetSystemMetrics (SM_CMONITORS);
+	RECT wa = { 0 };
+	SystemParametersInfoW (SPI_GETWORKAREA, 0, &wa, 0);
+	logline ("metrics%s cx=%d cy=%d work=%ld,%ld-%ld,%ld cmonitors=%d",
+		 tag, cx, cy, (long) wa.left, (long) wa.top, (long) wa.right,
+		 (long) wa.bottom, cmon);
+	struct poll_mon_acc acc = { 0, 0, 0 };
+	EnumDisplayMonitors (NULL, NULL, poll_mon_cb, (LPARAM) &acc);
+	logline ("mon%s %dx%d primary=%d", tag, acc.w, acc.h, acc.primary);
+	//NOTE: the refusal, asked for the safe way (CDS_TEST validates, never applies):
+	//NOTE through the hook it comes back refused whatever was asked, so the user's
+	//NOTE resolution is safe whatever an app attempts; unhooked, CDS_TEST is a
+	//NOTE no-op validation.
+	{
+		DEVMODEW dm = { 0 };
+		dm.dmSize = sizeof dm;
+		LONG cd = ChangeDisplaySettingsExW (NULL, &dm, NULL, CDS_TEST, NULL);
+		logline ("chgdisp%s=%ld", tag, (long) cd);
+	}
+}
+
 // The polled keys: one GetAsyncKeyState per key per frame, and the marker moves
 // while one is down. No message is involved anywhere in this. The idiom is the
 // documented one — bit 0x8000, "down" — which is what the hook's per-API mapping
@@ -364,6 +420,20 @@ poll_proc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		//NOTE: the driver's ask for the round trip, sent only once describe_window
 		//NOTE has said the hook is alive — see poll_clip_rt.
 		poll_clip_rt ();
+		return 0;
+	case WM_APP + 2:
+		//NOTE: the driver's ask for the display reading, sent once the hook is
+		//NOTE known alive: a first-frame read would land before the injection and
+		//NOTE answer from the real API, so the reading is taken on demand instead.
+		poll_display (" (asked)");
+		return 0;
+	case WM_DISPLAYCHANGE:
+		//NOTE: a mid-session screen change: the app re-queries and re-logs, so the
+		//NOTE driver can see the metrics follow the new profile and that the
+		//NOTE notification and the stubs agree.
+		display_changes++;
+		logline ("displaychange n=%u", display_changes);
+		poll_display (" (after change)");
 		return 0;
 	case WM_KEYDOWN:
 	case WM_KEYUP:

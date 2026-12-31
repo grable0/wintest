@@ -21,6 +21,11 @@ release build). No installation: build it, point an MCP client at it.
   cursor and keyboard-state APIs the app is given a **virtual** cursor and
   keyboard of its own, so a relative-mouse app can never capture the user's
   real one.
+- **A hooked app's world is its own.** It gets a virtual screen it can be set
+  to (`set_screen`), its own clipboard (`set_clipboard`) that never touches the
+  user's, its own global-hotkey registrations, and display *changes* are
+  refused — so a hooked app cannot leak input state, disturb the user's
+  resolution, or read or write the user's clipboard.
 - **Real captures.** `PrintWindow` grabs (DWM frame included), PNG-encoded in
   memory, optionally downscaled, with a recording mode that captures before
   and after every state-changing tool call and drops duplicate frames.
@@ -79,7 +84,7 @@ for.
 | --- | --- |
 | `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000), `hook` (default 1; 0 starts the app unhooked — see [Hooking](#hooking-the-input-apis)) |
 | `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
-| `screenshot` | `hwnd*` |
+| `screenshot` | `hwnd` (required in window mode), `mode` (`window` the default, or `desktop`: every visible window composited at its real position on the virtual screen) |
 | `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
 | `capture_stop` | — (final screenshot + the manifest; the images are *not* sent) |
 | `capture_frame` | `index` (1-based frame number from the manifest, `-1` default = last kept frame) |
@@ -100,6 +105,8 @@ for.
 | `send_message` | `hwnd*`, `msg*` (decimal), `wparam`, `lparam`, `text` (UTF-8 → UTF-16 lparam buffer), `timeout_ms` |
 | `uia_tree` | `hwnd*`, `max_depth` (default 6), `max_elements` (default 256), `bounds` (1: each element's screen rect) |
 | `uia_action` | `hwnd*`, `pattern*` (invoke/toggle/set_value/select/expand/collapse/focus), `name` (target a descendant by UIA Name), `value` (for set_value) |
+| `set_screen` | `action*` (`set`, `clear` or `get`), `width`, `height` (`set`: the virtual screen hooked apps see, 16..16384; a change notifies running apps with `WM_DISPLAYCHANGE`, a `clear` falls back to the machine's own) |
+| `set_clipboard` | `action*` (`set` or `get`), `hwnd` (target the app this window belongs to; omit to reach every hooked app), `format` (default 13 `CF_UNICODETEXT`; 1 is `CF_TEXT`), `text` (`set`: UTF-8), `data_b64` (`set`: explicit-format bytes, base64) |
 | `shutdown` | — |
 
 Key names for `press_keys`: `ctrl`/`control`, `alt`/`menu`, `shift`,
@@ -164,14 +171,16 @@ Two paths sit beside the message queue and a posted message cannot reach them:
   absolute `WM_MOUSEMOVE` is meaningless to it.
 
 So `launch` **injects a hook** (`hook/wintest_hook.dll`) into the app once its
-window is up. The DLL patches the import slots of sixteen user32 APIs in every
-loaded module — the key-state and raw-input APIs above, the queue-status and
-wait APIs an SDL raw-input thread blocks on, `GetForegroundWindow` (a private
-desktop has none, and SDL gates raw reports on it), and the cursor and
-keyboard-state APIs — and reads synthetic state from a shared block
-(`Local\wintest_hook_<pid>`) that the input tools write. Where there is
+window is up. The DLL patches the import slots of thirty-three user32 APIs in
+every loaded module — the key-state and raw-input APIs above, the queue-status
+and wait APIs an SDL raw-input thread blocks on, `GetForegroundWindow` (a
+private desktop has none, and SDL gates raw reports on it), the cursor and
+keyboard-state APIs, the display and metrics APIs, global-hotkey registration,
+and the clipboard — and reads synthetic state from a shared block
+(`Local\wintest_hook_<pid>`) that the agent's tools write. Where there is
 nothing synthetic pending, stubs fall through to the real API, so an idle hook
-is invisible.
+is invisible; the screen, clipboard and hotkey stubs below are the deliberate
+exception, and never fall through while a profile or a clipboard is in use.
 
 The cursor and keyboard are the deliberate exception: the app is given
 **hardware of its own**.
@@ -205,12 +214,40 @@ hooked), and the hook's own state:
 
 ```
 input: apis=SDL_GetKeyboardState GetAsyncKeyState GetRawInputData RegisterRawInputDevices SDL2.dll
-input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 ... getcur=52 getclip=50 kbstate=0 setkb=0
+input: hook=alive modules=20 registered=m counts async=10 keystate=8 raw=2 reg=1 ... getcur=52 getclip=50 kbstate=0 setkb=0 sysmetrics=14 spi=15 enummon=3 moninfo=7 chgdisp=3 clipset=1 clipget=2
 ```
 
 The per-API counts are the point: patches in, the app plainly polls, nothing
 fired means an API the app resolved once through `GetProcAddress`, which no
 import-table patch can reach — and the line says so.
+
+### Beyond input: screen, clipboard and hotkeys
+
+The hook gives a hooked app its own world for the system state an app would
+otherwise share with the user's machine:
+
+- **A virtual screen.** `set_screen` sets the screen a hooked app sees:
+  `GetSystemMetrics`, `SystemParametersInfo`'s work area, `EnumDisplayMonitors`
+  and `GetMonitorInfo` answer from the profile, `QueryDisplayConfig` reports a
+  single synthetic monitor, and a running app is notified with `WM_DISPLAYCHANGE`
+  — window by window, never a broadcast, which would reach the user's desktop
+  too. Display *changes* are refused: `ChangeDisplaySettings*` comes back
+  `DISP_CHANGE_BADFLAGS` and `SetDisplayConfig` with access denied, so no app
+  can move the user's real resolution. Unset, every stub falls through to the
+  machine's own. `screenshot mode=desktop` composites the desktop onto the same
+  canvas.
+- **A clipboard of its own.** An app's clipboard calls (`OpenClipboard` through
+  `GetClipboardSequenceNumber`) are answered from a per-app buffer and never
+  open the real one, so a hooked app can neither read nor write the user's
+  clipboard. The agent reaches an app's clipboard with `set_clipboard` — one
+  app, or every hooked app at once — and the app's next read sees it, with a
+  `WM_CLIPBOARDUPDATE` posted to its windows. One format at a time, rendered
+  immediately, 64 KiB at most; an app is never asked to render on demand.
+- **Hotkeys of its own.** `RegisterHotKey`/`UnregisterHotKey` are answered from
+  the block — the real API is never called — so a hooked app's global hotkeys
+  stay on its own desktop and never steal the user's. Chords are matched from
+  the virtual keyboard, and the DLL posts the app its `WM_HOTKEY` when one
+  completes.
 
 ## Capture and recording
 
@@ -299,10 +336,22 @@ ends it with everything at once (a single still grab is just `screenshot`):
   an import-table patch (the counts say so), and XInput/DirectInput/COM
   controllers are not hooked. An app launched with `hook: 0` gets none of the
   hook — including no cursor protection.
-- **The keyboard layout is not virtualisable**: `TranslateMessage` converts a
-  VK to a character inside user32, not through an import slot, so an app's own
-  character generation keeps using the machine's layout. `send_message`
-  posting `WM_CHAR` is the escape hatch.
+- **Audio is not virtualised.** A hooked app can still make sound through the
+  machine's audio device; wintest does not hook audio — that surface is too
+  large to be worth it — and a mechanism beside the hook is the planned route
+  for containing it.
+- **The app's view of the session is not filtered.** A hooked app can still
+  enumerate the session's processes and windows; wintest virtualises input,
+  screen, clipboard and hotkeys, not what an app sees of its own session.
+- **The clipboard is one format, immediate, 64 KiB.** `set_clipboard` stores a
+  single format per app (last write wins), the bytes are copied at set time so
+  an app is never asked to render on demand (`WM_RENDERFORMAT` is not
+  delivered), and 64 KiB is the cap.
+- **The keyboard layout and DPI are not virtualisable**: `TranslateMessage`
+  converts a VK to a character inside user32, not through an import slot, so an
+  app's own character generation keeps using the machine's layout (`send_message`
+  posting `WM_CHAR` is the escape hatch); the virtual screen sets the pixel
+  size, but an app that scales by DPI sees the machine's DPI.
 - **The virtual cursor is the app's own**: coherent with the posted messages
   and `GetCursorPos`, but the user's real cursor never feeds it — it does not
   reach the agent desktop.
