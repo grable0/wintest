@@ -5,6 +5,9 @@
 //   imports it plainly has and invent none;
 //   the block — create, look up, feed, drop: the deltas and key state the input
 //   primitives write are the ones an app's stub reads back;
+//   the hotkeys — the matcher on the wintest side of the feed: a registered
+//   chord fires once per press, on whichever key-down completes it, and re-arms
+//   when its key comes back up;
 //   the no-op paths — every feed with no block for the window's pid must return
 //   without touching anything, which is what lets an unhooked app be driven the
 //   same way.
@@ -426,6 +429,107 @@ test_screen_profile (void)
 
 
 //
+//	the hotkeys
+//
+
+//NOTE: the matcher runs on the wintest side (src/hook.c), so it is unit-testable
+//NOTE here without a DLL: the table entries are written straight into the block,
+//NOTE the way the stubs write them, and the feeds are the real ones. Delivery —
+//NOTE the pump posting WM_HOTKEY for the fire signal — is the integration
+//NOTE leg's work, like the stubs' own.
+static void
+test_hotkeys (void)
+{
+	HWND hwnd = tst_window (L"wintest-tst-hotkey");
+	if (!hwnd) return;
+	DWORD pid = tst_pid_of (hwnd);
+	CHECK (wintest_hook_block_new (pid) == 0);
+	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	CHECK (b != NULL);
+	if (!b) {
+		wintest_hook_drop_pid (pid);
+		DestroyWindow (hwnd);
+		return;
+	}
+	CHECK (b->hotkey_n == 0);
+	CHECK (b->hotkey_fire == 0);
+
+	//NOTE: nothing fires with an empty table, whatever is pressed.
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_CONTROL, true);
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'P', true);
+	CHECK (b->hotkey_fire == 0);
+
+	//NOTE: ctrl+alt+P on slot 0, as the stub would write it.
+	b->hotkey_id[0] = 1;
+	b->hotkey_mods[0] = MOD_CONTROL | MOD_ALT;
+	b->hotkey_vk[0] = 'P';
+	b->hotkey_hwnd[0] = (uintptr_t) hwnd;
+	b->hotkey_n = 1;
+
+	//NOTE: an incomplete chord does not fire: ctrl is down from above, P joins
+	//NOTE it with alt still up.
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'P', true);
+	CHECK (b->hotkey_fire == 0);
+
+	//NOTE: alt completes it — the fire lands on whichever key-down finishes the
+	//NOTE chord, as it does on the real system.
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_MENU, true);
+	CHECK (b->hotkey_fire == 1);
+
+	//NOTE: once per press: the pump would have cleared the signal by now; with
+	//NOTE it cleared, pressing P again while everything is still down must not
+	//NOTE fire again.
+	b->hotkey_fire = 0;
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'P', true);
+	CHECK (b->hotkey_fire == 0);
+
+	//NOTE: the key coming up re-arms: P up, then P down again fires.
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'P', false);
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'P', true);
+	CHECK (b->hotkey_fire == 1);
+
+	//NOTE: a mod let go and pressed again while the key stays down does not
+	//NOTE re-fire — the re-arm is the chord key's, not the chord's.
+	b->hotkey_fire = 0;
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_MENU, false);
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_MENU, true);
+	CHECK (b->hotkey_fire == 0);
+
+	//NOTE: a second entry, a bare key on slot 1: no mods, so the key alone
+	//NOTE fires, and the scan answers with the slot's index+1.
+	b->hotkey_id[1] = 2;
+	b->hotkey_mods[1] = 0;
+	b->hotkey_vk[1] = VK_F12;
+	b->hotkey_hwnd[1] = (uintptr_t) hwnd;
+	b->hotkey_n = 2;
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_F12, true);
+	CHECK (b->hotkey_fire == 2);
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_F12, false);
+	b->hotkey_fire = 0;
+
+	//NOTE: side-specific mod spellings count: shift+win on slot 2, pressed as
+	//NOTE VK_RSHIFT and VK_LWIN, fires on the chord key's down.
+	b->hotkey_id[2] = 3;
+	b->hotkey_mods[2] = MOD_SHIFT | MOD_WIN;
+	b->hotkey_vk[2] = 'Q';
+	b->hotkey_hwnd[2] = (uintptr_t) hwnd;
+	b->hotkey_n = 3;
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_LWIN, true);
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, VK_RSHIFT, true);
+	CHECK (b->hotkey_fire == 0);	//NOTE: the chord key has not been pressed.
+	wintest_hook_feed_key (hwnd, WINTEST_INPUT_MODE_AUTO, 'Q', true);
+	CHECK (b->hotkey_fire == 3);
+
+	//NOTE: the writer's lock is back to 0 and the sequence even, as after any
+	//NOTE feed: a matcher that left either broken would hang the app's next stub.
+	CHECK (b->lock == 0);
+	CHECK (b->seq % 2 == 0);
+	wintest_hook_drop_pid (pid);
+	DestroyWindow (hwnd);
+}
+
+
+//
 //	the report lines
 //
 
@@ -528,6 +632,7 @@ main (void)
 	test_block_and_feeds ();
 	test_drop_all ();
 	test_screen_profile ();
+	test_hotkeys ();
 	test_report ();
 	if (fails) {
 		fprintf (stderr, "test_hook: %d failure(s)\n", fails);

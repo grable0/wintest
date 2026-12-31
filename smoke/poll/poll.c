@@ -166,6 +166,16 @@ poll_foreground (void)
 	logline ("foreground=%p is ours=%d", (void*) fg, (int) (fg == hwnd_main));
 }
 
+// The global hotkey the hook leg checks: registered the first time a polled key
+// proves the hook's key path is alive — so an unhooked run, where no key ever
+// reads down, never reaches the real API — and fired by the driver's chord.
+// F13 with ctrl+shift is obscure enough that even a real registration would
+// collide with nothing, and the exit path gives it back regardless.
+#define POLL_HOTKEY_ID		1
+#define POLL_HOTKEY_MODS	(MOD_CONTROL | MOD_SHIFT)
+#define POLL_HOTKEY_VK	VK_F13
+static int hotkey_reg;
+
 // The polled keys: one GetAsyncKeyState per key per frame, and the marker moves
 // while one is down. No message is involved anywhere in this. The idiom is the
 // documented one — bit 0x8000, "down" — which is what the hook's per-API mapping
@@ -184,6 +194,16 @@ poll_keys (void)
 		if (wdown != was_down) {
 			was_down = wdown;
 			logline ("key W %s", wdown ? "down" : "up");
+			//NOTE: the first key-down through the stub is the proof the hook
+			//NOTE is in: register the hotkey now, through the patched API, so
+			//NOTE the registration lands in the block's table for the DLL's
+			//NOTE pump to fire.
+			if (wdown && !hotkey_reg) {
+				hotkey_reg = RegisterHotKey (hwnd_main, POLL_HOTKEY_ID,
+							     POLL_HOTKEY_MODS, POLL_HOTKEY_VK);
+				logline ("hotkey reg=%d id=%d", (int) hotkey_reg,
+					 POLL_HOTKEY_ID);
+			}
 		}
 	}
 	if (wdown) { marker_y -= 4; moved = 1; }
@@ -236,6 +256,13 @@ poll_proc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		//NOTE message cannot imitate: WM_INPUT arrives because the app
 		//NOTE registered for raw input, and its payload is a device delta.
 		poll_raw ((HRAWINPUT) lp);
+		return 0;
+	case WM_HOTKEY:
+		//NOTE: the driver's chord, delivered by the DLL's pump for the fire
+		//NOTE signal the matcher set: the hook's whole hotkey path in one
+		//NOTE line. wParam is the id, lParam the key, as the stubs' table
+		//NOTE says they are.
+		logline ("hotkey id=%d vk=%d", (int) wp, (int) lp);
 		return 0;
 	case WM_KEYDOWN:
 	case WM_KEYUP:
@@ -350,6 +377,11 @@ main (int argc, char** argv)
 		}
 	}
 done:
+	//NOTE: give the registration back whatever happened. An unhooked run never
+	//NOTE registers, so this is normally a no-op against the real API; a run
+	//NOTE that did register through the hook but lost the block afterwards
+	//NOTE would otherwise leave an entry standing.
+	if (hotkey_reg) UnregisterHotKey (hwnd_main, POLL_HOTKEY_ID);
 	logline ("exited after %llu frames, %llu raw reports", poll_frames, raw_count);
 	if (logf) fclose (logf);
 	UnregisterClassW (POLL_CLASS, hinst);

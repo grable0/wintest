@@ -225,6 +225,17 @@ wintest_hook_write_end (struct wintest_hook_abi* b)
 	InterlockedExchange ((LONG*) &b->lock, 0);
 }
 
+//NOTE: the quiet end: the lock released and the sequence even again, but no
+//NOTE notify bump. For writers whose change is not a feed batch — the hotkey
+//NOTE stubs, the pump clearing a fire — where a bump would make the pump post a
+//NOTE WM_INPUT for state wintest never fed.
+static void
+wintest_hook_write_end_quiet (struct wintest_hook_abi* b)
+{
+	b->seq += 1;		//NOTE: even again.
+	InterlockedExchange ((LONG*) &b->lock, 0);
+}
+
 
 //
 //	the stubs
@@ -1128,6 +1139,79 @@ wintest_hook_qdc (UINT32 flags, UINT32* npaths, DISPLAYCONFIG_PATH_INFO* paths,
 
 
 //
+//	the hotkeys
+//
+
+// RegisterHotKey / UnregisterHotKey: the block's table *is* the registration —
+// the real API is never called, so an agent app can neither collide with nor
+// steal the user's hotkeys, and nothing is ever registered session-wide. The
+// table is per-process like the real one: WINTEST_HOOK_HOTKEY_MAX slots, the
+// first free one takes a registration, an id already in the table is refused as
+// the real API refuses it, and a full table refuses rather than reaching past
+// the hook. What fires is the matcher's work (wintest's feed, which sets
+// hotkey_fire) and the pump's (which posts WM_HOTKEY for it and clears it);
+// the table only says what to fire.
+//NOTE: the real API also refuses a NULL window and a zero vk; the mod bits are
+//NOTE not checked, for the matcher ignores what it does not know.
+static BOOL WINAPI
+wintest_hook_reghotkey (HWND hwnd, int id, UINT mods, UINT vk)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_REGHOTKEY]);
+	if (!b || !hwnd || !vk) return FALSE;
+	wintest_hook_write_begin (b);
+	for (uint32_t i = 0; i < WINTEST_HOOK_HOTKEY_MAX; i++) {
+		//NOTE: an id already in the table is refused, as the real API refuses
+		//NOTE it — re-registering what is there is a bug in the app, not a
+		//NOTE license to replace it.
+		if (b->hotkey_hwnd[i] && (uint32_t) id == b->hotkey_id[i]) {
+			wintest_hook_write_end_quiet (b);
+			return FALSE;
+		}
+	}
+	for (uint32_t i = 0; i < WINTEST_HOOK_HOTKEY_MAX; i++) {
+		if (b->hotkey_hwnd[i]) continue;
+		b->hotkey_id[i] = (uint32_t) id;
+		b->hotkey_mods[i] = mods;
+		b->hotkey_vk[i] = (int32_t) vk;
+		b->hotkey_hwnd[i] = (uintptr_t) hwnd;
+		if (i + 1 > b->hotkey_n) b->hotkey_n = i + 1;
+		wintest_hook_write_end_quiet (b);
+		return TRUE;
+	}
+	wintest_hook_write_end_quiet (b);
+	return FALSE;	//NOTE: the table is full.
+}
+
+// UnregisterHotKey: the entry goes, and the answer is whether it was there —
+// the real API's semantics. The hwnd is not checked against the entry's: the
+// real table is session-global, where the window is what tells one app's id
+// from another's, and this one is per-process already.
+static BOOL WINAPI
+wintest_hook_unreghotkey (HWND hwnd, int id)
+{
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_UNREGHOTKEY]);
+	if (!b || !hwnd) return FALSE;
+	wintest_hook_write_begin (b);
+	for (uint32_t i = 0; i < WINTEST_HOOK_HOTKEY_MAX; i++) {
+		if (!b->hotkey_hwnd[i] || (uint32_t) id != b->hotkey_id[i])
+			continue;
+		//NOTE: a free slot is a free slot: hwnd zero is what "empty" means to
+		//NOTE the matcher and to the next registration.
+		b->hotkey_hwnd[i] = 0;
+		b->hotkey_id[i] = 0;
+		b->hotkey_mods[i] = 0;
+		b->hotkey_vk[i] = 0;
+		wintest_hook_write_end_quiet (b);
+		return TRUE;
+	}
+	wintest_hook_write_end_quiet (b);
+	return FALSE;
+}
+
+
+//
 //	the pump: delivering raw input
 //
 // RegisterRawInputDevices is a promise of *events*: the app waits for WM_INPUT
@@ -1210,6 +1294,22 @@ wintest_hook_pump (LPVOID arg)
 		bool pending = (snap.dx || snap.dy || snap.wheel || snap.buttons);
 		if (seen && snap.notify != last && pending)
 			wintest_hook_post ();
+		//NOTE: a hotkey fire is the same shape as a raw feed: wintest's
+		//NOTE matcher set the index under the lock, the pump posts it once and
+		//NOTE clears it — and only if it is still the same index, so a chord
+		//NOTE that landed while the post was in flight is not lost. The post
+		//NOTE goes to the window the app registered, as the real one does.
+		if (snap.hotkey_fire) {
+			struct wintest_hook_abi* rb = (struct wintest_hook_abi*) wintest_blk;
+			uint32_t idx = snap.hotkey_fire - 1;
+			if (idx < WINTEST_HOOK_HOTKEY_MAX && snap.hotkey_hwnd[idx])
+				PostMessageW ((HWND) (uintptr_t) snap.hotkey_hwnd[idx], WM_HOTKEY,
+					      (WPARAM) snap.hotkey_id[idx],
+					      (LPARAM) (INT_PTR) snap.hotkey_vk[idx]);
+			wintest_hook_write_begin (rb);
+			if (rb->hotkey_fire == snap.hotkey_fire) rb->hotkey_fire = 0;
+			wintest_hook_write_end_quiet (rb);
+		}
 		seen = true;
 		last = snap.notify;
 		Sleep (pending ? WINTEST_HOOK_PUMP_MS : WINTEST_HOOK_IDLE_MS);
@@ -1275,6 +1375,8 @@ wintest_hook_stub (int id, const char* name)
 	case WINTEST_HOOK_QDC:			return (void*) wintest_hook_qdc;
 	case WINTEST_HOOK_CHANGEDISP:		return (void*) wintest_hook_changedisp;
 	case WINTEST_HOOK_SETDC:		return (void*) wintest_hook_setdc;
+	case WINTEST_HOOK_REGHOTKEY:		return (void*) wintest_hook_reghotkey;
+	case WINTEST_HOOK_UNREGHOTKEY:	return (void*) wintest_hook_unreghotkey;
 	default:				return NULL;
 	}
 }

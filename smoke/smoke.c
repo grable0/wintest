@@ -639,6 +639,26 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 		     (unsigned long long) kd);
 	}
 
+	//NOTE: the hotkey half. The probe registered ctrl+shift+F13 the first time a
+	//NOTE polled key proved the hook alive, so this chord walks the whole path at
+	//NOTE once: the feed's matcher sets the fire signal, the DLL's pump posts
+	//NOTE WM_HOTKEY for it, and the probe's log carries the message.
+	note ("hook leg: press_keys [ctrl shift f13] (the registered hotkey)");
+	resp = call_tool (s, "press_keys",
+			  xfmt ("{\"hwnd\":%lld,\"keys\":[\"ctrl\",\"shift\",\"f13\"]}", hwnd));
+	free (resp);
+	//NOTE: a breath for the pump: its idle cycle is 64 ms, and the post plus the
+	//NOTE probe's dispatch land well inside it.
+	Sleep (200);
+	if (applog) {
+		if (!count_hits (applog, "poll: hotkey reg=1"))
+			die ("hook leg: the probe never registered its hotkey — RegisterHotKey "
+			     "did not go through the hook");
+		if (!count_hits (applog, "poll: hotkey id=1"))
+			die ("hook leg: the chord never fired — no WM_HOTKEY in the probe's log");
+		note ("hook leg: the hotkey registered and the chord fired");
+	}
+
 	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
 	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
 	//NOTE probe reads as raw input and turns its crosshair with. Three moves: the

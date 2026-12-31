@@ -36,6 +36,11 @@ struct wintest_hookent {
 	DWORD pid;
 	void* view;
 	HANDLE map;
+	//NOTE: which hotkey slots have already fired since their key came down —
+	//NOTE the matcher's own memory (see wintest_hook_hotkey_match). The block
+	//NOTE carries the registration and the one fire signal; the once-per-press
+	//NOTE state belongs to the matcher, and lives and dies with the entry.
+	uint32_t hotkey_fired;
 };
 
 static struct wintest_hookent wintest_hooks[WINTEST_MAX_HOOKS];
@@ -68,6 +73,24 @@ wintest_hook_unlock (void)
 	LeaveCriticalSection (&wintest_hook_cs);
 }
 
+// The table entry for a pid, or NULL when this app was not hooked (or has gone).
+// The caller keeps using it without the lock, like the view below: feeds and
+// drops both run on the agent thread.
+static struct wintest_hookent*
+wintest_hook_ent_for_pid (DWORD pid)
+{
+	if (!pid) return NULL;
+	wintest_hook_lock ();
+	struct wintest_hookent* out = NULL;
+	for (size_t i = 0; i < wintest_hook_n; i++)
+		if (wintest_hooks[i].pid == pid) {
+			out = &wintest_hooks[i];
+			break;
+		}
+	wintest_hook_unlock ();
+	return out;
+}
+
 // The block's writable view for a pid, or NULL when this app was not hooked (or
 // has gone). The caller reads and writes it without the lock: the mapping outlives
 // the table entry only until the entry is dropped, and a dropped view is unmapped
@@ -76,16 +99,8 @@ wintest_hook_unlock (void)
 struct wintest_hook_abi*
 wintest_hook_for_pid (DWORD pid)
 {
-	if (!pid) return NULL;
-	wintest_hook_lock ();
-	struct wintest_hook_abi* out = NULL;
-	for (size_t i = 0; i < wintest_hook_n; i++)
-		if (wintest_hooks[i].pid == pid) {
-			out = (struct wintest_hook_abi*) wintest_hooks[i].view;
-			break;
-		}
-	wintest_hook_unlock ();
-	return out;
+	struct wintest_hookent* e = wintest_hook_ent_for_pid (pid);
+	return e ? (struct wintest_hook_abi*) e->view : NULL;
 }
 
 // The block's name for a pid, built the same way the DLL builds its own (see
@@ -174,6 +189,10 @@ wintest_hook_block_new (DWORD pid)
 	wintest_hooks[wintest_hook_n].pid = pid;
 	wintest_hooks[wintest_hook_n].view = view;
 	wintest_hooks[wintest_hook_n].map = map;
+	//NOTE: zeroed, not inherited: a slot recycled after a drop would otherwise
+	//NOTE carry the former occupant's fired mask, and a hotkey whose key is
+	//NOTE still down would never fire for the new app.
+	wintest_hooks[wintest_hook_n].hotkey_fired = 0;
 	wintest_hook_n++;
 	wintest_hook_unlock ();
 	return 0;
@@ -379,14 +398,72 @@ wintest_hook_end (struct wintest_hook_abi* b)
 	InterlockedExchange ((volatile LONG*) &b->lock, 0);
 }
 
+// Are every mod in the mask down? The feed writes what the agent pressed: ctrl
+// arrives as VK_CONTROL, alt as VK_MENU or a side-specific spelling, shift as
+// VK_SHIFT or a side, win as VK_LWIN or VK_RWIN — the mask accepts each
+// spelling, the way a real chord fires whichever side was pressed.
+static bool
+wintest_hook_mods_down (const volatile uint8_t* ks, uint32_t mods)
+{
+	if ((mods & MOD_ALT) && !(ks[VK_MENU] & 1) &&
+	    !(ks[VK_LMENU] & 1) && !(ks[VK_RMENU] & 1))
+		return false;
+	if ((mods & MOD_CONTROL) && !(ks[VK_CONTROL] & 1) && !(ks[VK_RCONTROL] & 1))
+		return false;
+	if ((mods & MOD_SHIFT) && !(ks[VK_SHIFT] & 1) &&
+	    !(ks[VK_LSHIFT] & 1) && !(ks[VK_RSHIFT] & 1))
+		return false;
+	if ((mods & MOD_WIN) && !(ks[VK_LWIN] & 1) && !(ks[VK_RWIN] & 1))
+		return false;
+	return true;
+}
+
+// The hotkey table as the app filled it through the stubs. A chord fires once
+// per press — when its own key is down and every mod in the mask is down, on
+// whichever key-down completes it — and re-arms when its key comes back up.
+// `fired` is the matcher's own per-slot memory, wintest side: the block carries
+// the registration and the one fire signal, and the once-per-press state belongs
+// to neither. Returns the slot's index+1 to fire, or 0.
+static uint32_t
+wintest_hook_hotkey_match (struct wintest_hookent* ent, struct wintest_hook_abi* b,
+			   WORD vk, bool down)
+{
+	uint32_t n = b->hotkey_n;
+	if (n > WINTEST_HOOK_HOTKEY_MAX) n = WINTEST_HOOK_HOTKEY_MAX;
+	if (!down) {
+		//NOTE: the chord's key coming up re-arms its entries — the only
+		//NOTE re-arm there is, so a mod let go and pressed again while the
+		//NOTE key stays down does not fire twice.
+		for (uint32_t i = 0; i < n; i++)
+			if (b->hotkey_hwnd[i] && (WORD) b->hotkey_vk[i] == vk)
+				ent->hotkey_fired &= ~(1u << i);
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (!b->hotkey_hwnd[i] || (ent->hotkey_fired & (1u << i))) continue;
+		uint32_t k = (uint32_t) b->hotkey_vk[i];
+		if (k >= (uint32_t) sizeof b->key_state || !(b->key_state[k] & 1))
+			continue;	//NOTE: the chord's own key is not down.
+		if (!wintest_hook_mods_down (b->key_state, b->hotkey_mods[i]))
+			continue;
+		ent->hotkey_fired |= (1u << i);
+		return i + 1;
+	}
+	return 0;
+}
+
 // A key's state: down, and "changed" so a poller's toggle bit reads as an edge.
+// The hotkey table rides along: a key-down that completes a registered chord
+// sets the block's fire signal, which the DLL's pump turns into WM_HOTKEY.
 void
 wintest_hook_feed_key (HWND hwnd, int mode, WORD vk, bool down)
 {
 	if (!wintest_hook_feed_ok (mode) || !hwnd) return;
 	DWORD pid = 0;
 	GetWindowThreadProcessId (hwnd, &pid);
-	struct wintest_hook_abi* b = wintest_hook_for_pid (pid);
+	struct wintest_hookent* ent = wintest_hook_ent_for_pid (pid);
+	if (!ent) return;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) ent->view;
 	if (!b || (unsigned) vk >= (unsigned) sizeof b->key_state) return;
 	wintest_hook_begin (b);
 	if (down) {
@@ -395,6 +472,8 @@ wintest_hook_feed_key (HWND hwnd, int mode, WORD vk, bool down)
 		b->key_state[vk] &= (uint8_t) ~0x01;
 		b->key_state[vk] |= 0x80;	//NOTE: the release is an edge too.
 	}
+	uint32_t fire = wintest_hook_hotkey_match (ent, b, vk, down);
+	if (fire) b->hotkey_fire = fire;
 	wintest_hook_end (b);
 }
 
