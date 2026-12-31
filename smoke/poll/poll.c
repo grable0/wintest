@@ -21,6 +21,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 
 #include <getopt.h>
 #include <stdarg.h>
@@ -426,6 +427,25 @@ poll_proc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		//NOTE known alive: a first-frame read would land before the injection and
 		//NOTE answer from the real API, so the reading is taken on demand instead.
 		poll_display (" (asked)");
+		return 0;
+	case WM_APP + 3:
+		//NOTE: the driver's ask for the tray-icon stub, sent only once the hook is
+		//NOTE known alive — a call before injection would reach the real shell32, and
+		//NOTE the notification area is session state on the interactive desktop, so the
+		//NOTE icon would land on the user's taskbar. The stub never calls the real API,
+		//NOTE so neither call puts an icon anywhere; the NIM_DELETE right after is
+		//NOTE belt-and-braces and proves the stub answers both messages.
+		{
+			NOTIFYICONDATAW nid = { 0 };
+			nid.cbSize = sizeof nid;
+			nid.hWnd = hwnd;
+			nid.uID = 0x7777;
+			nid.uFlags = NIF_MESSAGE;
+			nid.uCallbackMessage = WM_APP + 100;
+			BOOL add = Shell_NotifyIconW (NIM_ADD, &nid);
+			BOOL del = Shell_NotifyIconW (NIM_DELETE, &nid);
+			logline ("notifyicon add=%d del=%d", (int) add, (int) del);
+		}
 		return 0;
 	case WM_DISPLAYCHANGE:
 		//NOTE: a mid-session screen change: the app re-queries and re-logs, so the

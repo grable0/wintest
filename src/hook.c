@@ -1003,7 +1003,7 @@ wintest_hook_report (DWORD pid, char* out, size_t cap, size_t* n)
 		"sysmetrics", "spi", "enummon", "moninfo", "qdc", "chgdisp", "setdc",
 		"reghotkey", "unreghotkey",
 		"clipopen", "clipclose", "clipempty", "clipset", "clipget", "clipenum",
-		"clipavail", "clipseq",
+		"clipavail", "clipseq", "notifyicon",
 	};
 	k = wintest_append (out, cap, k,
 			    "input: hook=alive modules=%u registered=%s counts",

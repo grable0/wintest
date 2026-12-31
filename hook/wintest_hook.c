@@ -1,8 +1,9 @@
 // wintest_hook.dll — the input hook wintest injects into the apps it launches.
 //
 // On load it opens the shared block named after its own pid (wintest created it
-// before resuming the child, so there is no race), patches the user32 imports
-// below in every loaded module's IAT, and marks the block alive. From
+// before resuming the child, so there is no race), patches the imports below —
+// user32, plus shell32's Shell_NotifyIcon — in every loaded module's IAT, and
+// marks the block alive. From
 // then a stub reads the block and answers with synthetic state, falling through
 // to the real API whenever there is nothing pending — an idle hook changes
 // nothing an app can observe.
@@ -102,6 +103,12 @@ static const struct wintest_hook_apient wintest_hook_apis[] = {
 	{ "EnumClipboardFormats", WINTEST_HOOK_CLIPENUM },
 	{ "IsClipboardFormatAvailable", WINTEST_HOOK_CLIPAVAIL },
 	{ "GetClipboardSequenceNumber", WINTEST_HOOK_CLIPSEQ },
+	//NOTE: the first non-user32 API. Shell_NotifyIcon lives in shell32, and the
+	//NOTE patcher matches by name across every loaded module's imports (it does not
+	//NOTE filter on the DLL), so an app's shell32 import is patched like any user32
+	//NOTE one — no shell32-specific walking needed.
+	{ "Shell_NotifyIconW", WINTEST_HOOK_NOTIFYICON },
+	{ "Shell_NotifyIconA", WINTEST_HOOK_NOTIFYICON },
 };
 
 static void
@@ -1457,6 +1464,23 @@ wintest_hook_clipseq (void)
 	return snap.clip_seq;
 }
 
+// Shell_NotifyIcon (shell32): the tray icon an app would add to the taskbar's
+// notification area. That area is session state on the interactive desktop — the
+// shell's, not this app's — so calling the real API from a hooked app would put
+// the icon on the user's taskbar, from across desktops. The stub never calls the
+// real API, so the icon goes nowhere. It answers success, the way a successful add
+// would, so the app's own bookkeeping — its idea of which icons it has added —
+// stays coherent; the icon simply never appears, here or on the user's machine.
+static BOOL WINAPI
+wintest_hook_notifyicon (DWORD dwMessage, const void* lpnidd)
+{
+	(void) dwMessage;
+	(void) lpnidd;
+	struct wintest_hook_abi* b = (struct wintest_hook_abi*) wintest_blk;
+	if (b) InterlockedIncrement ((LONG*) &b->counts[WINTEST_HOOK_NOTIFYICON]);
+	return TRUE;
+}
+
 
 //
 //	the pump: delivering raw input
@@ -1632,6 +1656,7 @@ wintest_hook_stub (int id, const char* name)
 	case WINTEST_HOOK_CLIPENUM:		return (void*) wintest_hook_clipenum;
 	case WINTEST_HOOK_CLIPAVAIL:		return (void*) wintest_hook_clipavail;
 	case WINTEST_HOOK_CLIPSEQ:		return (void*) wintest_hook_clipseq;
+	case WINTEST_HOOK_NOTIFYICON:	return (void*) wintest_hook_notifyicon;
 	default:				return NULL;
 	}
 }

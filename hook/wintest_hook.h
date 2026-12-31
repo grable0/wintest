@@ -80,7 +80,11 @@
 // Bumped on any change a reader must know about; the DLL refuses a block whose
 // abi it does not speak rather than misreading it.
 //
-//NOTE: 5 virtualized the rest of the app's environment: a profiled virtual
+//NOTE: 6 stubs Shell_NotifyIcon — the first non-user32 API the patcher takes — so
+//NOTE a hooked app's tray icon never reaches the user's taskbar: the notification
+//NOTE area is session state on the interactive desktop, and the real API is never
+//NOTE called, so the icon goes nowhere. The counter set grew with it, hence the
+//NOTE bump. 5 virtualized the rest of the app's environment: a profiled virtual
 //NOTE screen (the metrics and enumeration stubs answer from it when one is set),
 //NOTE per-app global hotkeys (RegisterHotKey never goes session-wide), and a
 //NOTE per-app virtual clipboard (the clipboard stubs never fall through — the
@@ -93,7 +97,7 @@
 //NOTE (the queue-status and wait APIs, and GetForegroundWindow) and added the wake
 //NOTE budget; 1 was the first layout, with the four input APIs.
 #ifndef WINTEST_HOOK_ABI
-	#define WINTEST_HOOK_ABI	5
+	#define WINTEST_HOOK_ABI	6
 #endif
 
 // Which of the hooked APIs a counter belongs to.
@@ -131,6 +135,7 @@ enum {
 	WINTEST_HOOK_CLIPENUM,		// EnumClipboardFormats
 	WINTEST_HOOK_CLIPAVAIL,		// IsClipboardFormatAvailable
 	WINTEST_HOOK_CLIPSEQ,		// GetClipboardSequenceNumber
+	WINTEST_HOOK_NOTIFYICON,		// Shell_NotifyIcon A/W (shell32; never called)
 	WINTEST_HOOK_NCOUNTS
 };
 

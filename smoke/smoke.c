@@ -786,6 +786,30 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 	     "moninfo=%lld chgdisp=%lld)", c_sysmetrics, c_spi, c_enummon, c_moninfo, c_chgdisp);
 	free (resp);
 
+	//NOTE: the tray-icon stub. The probe is asked (WM_APP+3) to add and then remove a
+	//NOTE tray icon — only now, the hook known alive, so a pre-injection call could not
+	//NOTE reach the real shell32 and put an icon on the user's taskbar (the notification
+	//NOTE area is session state on the interactive desktop). The stub never calls the
+	//NOTE real API: both calls come back success, no icon appears anywhere, and the
+	//NOTE counter says the stub was reached.
+	note ("hook leg: send_message WM_APP+3 (the app's tray-icon stub)");
+	resp = call_tool (s, "send_message",
+			  xfmt ("{\"hwnd\":%lld,\"msg\":32771}", hwnd));
+	free (resp);
+	Sleep (300);
+	if (applog) {
+		if (!count_hits (applog, "poll: notifyicon add=1 del=1"))
+			die ("hook leg: the probe's Shell_NotifyIcon calls did not both succeed");
+		note ("hook leg: the tray-icon stub answered success to add and delete");
+	}
+	resp = call_tool (s, "describe_window", xfmt ("{\"hwnd\":%lld}", hwnd));
+	long long c_notify = find_num (resp, " notifyicon=");
+	if (c_notify < 2)
+		die ("hook leg: the notifyicon counter did not rise (notifyicon=%lld) — the "
+		     "stub was bypassed and the real shell32 may have been called", c_notify);
+	note ("hook leg: the notifyicon counter rose (%lld)", c_notify);
+	free (resp);
+
 	//NOTE: the raw half. A mouse move across the window is posted as WM_MOUSEMOVE
 	//NOTE (which the probe ignores) *and* fed to the hook as a delta, which the
 	//NOTE probe reads as raw input and turns its crosshair with. Three moves: the

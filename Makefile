@@ -165,7 +165,7 @@ smoke-input: $(SMOKE_BIN) $(BIN) smoke/gfx/sdlinput.exe
 #NOTE control for mode 1 and for a launch with hook: 0.
 $(HOOK_PROBE): $(HOOK_PROBE_SRC)
 	@mkdir -p $(dir $@)
-	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32 -luser32
+	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32 -luser32 -lshell32
 
 poll: $(HOOK_PROBE)
 

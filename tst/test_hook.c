@@ -233,9 +233,10 @@ test_block_and_feeds (void)
 	CHECK (b->magic == WINTEST_HOOK_MAGIC);
 	CHECK (b->abi == WINTEST_HOOK_ABI);
 	//NOTE: the ABI value itself: the DLL refuses a block whose abi it does not
-	//NOTE speak, so a bump that misses a side is a dead hook, not a crash. 5 is
-	//NOTE the virtual screen, the per-app hotkeys and the virtual clipboard.
-	CHECK (WINTEST_HOOK_ABI == 5);
+	//NOTE speak, so a bump that misses a side is a dead hook, not a crash. 6 is
+	//NOTE the Shell_NotifyIcon stub and its counter; 5 is the virtual screen, the
+	//NOTE per-app hotkeys and the virtual clipboard.
+	CHECK (WINTEST_HOOK_ABI == 6);
 	CHECK (b->alive == 0);	//NOTE: no DLL in this process.
 	//NOTE: a fresh cursor is shown: ShowCursor's counter starts where the OS's
 	//NOTE does for a desktop that never hid anything.
