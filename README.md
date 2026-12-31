@@ -171,16 +171,19 @@ Two paths sit beside the message queue and a posted message cannot reach them:
   absolute `WM_MOUSEMOVE` is meaningless to it.
 
 So `launch` **injects a hook** (`hook/wintest_hook.dll`) into the app once its
-window is up. The DLL patches the import slots of thirty-three user32 APIs in
+window is up. The DLL patches the import slots of thirty-four APIs in
 every loaded module — the key-state and raw-input APIs above, the queue-status
 and wait APIs an SDL raw-input thread blocks on, `GetForegroundWindow` (a
 private desktop has none, and SDL gates raw reports on it), the cursor and
 keyboard-state APIs, the display and metrics APIs, global-hotkey registration,
-and the clipboard — and reads synthetic state from a shared block
+the clipboard, and shell32's `Shell_NotifyIcon` (the tray-icon API, the first
+non-user32 one: stubbed so a hooked app cannot put an icon on the user's
+taskbar) — and reads synthetic state from a shared block
 (`Local\wintest_hook_<pid>`) that the agent's tools write. Where there is
 nothing synthetic pending, stubs fall through to the real API, so an idle hook
-is invisible; the screen, clipboard and hotkey stubs below are the deliberate
-exception, and never fall through while a profile or a clipboard is in use.
+is invisible; the screen, clipboard, hotkey and tray-icon stubs below are the
+deliberate exception, and never fall through while a profile or a clipboard is
+in use.
 
 The cursor and keyboard are the deliberate exception: the app is given
 **hardware of its own**.
@@ -336,10 +339,14 @@ ends it with everything at once (a single still grab is just `screenshot`):
   an import-table patch (the counts say so), and XInput/DirectInput/COM
   controllers are not hooked. An app launched with `hook: 0` gets none of the
   hook — including no cursor protection.
-- **Audio is not virtualised.** A hooked app can still make sound through the
-  machine's audio device; wintest does not hook audio — that surface is too
-  large to be worth it — and a mechanism beside the hook is the planned route
-  for containing it.
+- **Audio is muted, not virtualised.** wintest does not hook audio — that
+  surface is too large to be worth it. A background watcher instead mutes every
+  session a launched app owns at the OS audio subsystem (per-session
+  `ISimpleAudioVolume::SetMute`, matched by process id), so a game or media app
+  on the private desktop is never heard on the user's speakers. The muting is
+  unconditional and always on — no tool, no per-app control — and the watcher
+  re-sweeps, so audio an app starts later is muted too. The user's own sessions
+  and the system-sounds placeholder are never touched.
 - **The app's view of the session is not filtered.** A hooked app can still
   enumerate the session's processes and windows; wintest virtualises input,
   screen, clipboard and hotkeys, not what an app sees of its own session.
