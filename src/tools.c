@@ -1237,6 +1237,12 @@ wintest_shot_run (void* a)
 		struct wintest_bmp bmp = { 0 };
 		int crc = wintest_capture_desktop (&bmp, &j->nwindows, j->skip, sizeof j->skip);
 		if (crc) return -1;
+		//NOTE: the canvas's true size, recorded before any delivery scale — the
+		//NOTE text line's "canvas ... real" is the picture the windows were
+		//NOTE composited onto (the profile, or the real desktop), not the scaled
+		//NOTE-down image the agent receives. The window branch does the same.
+		j->real_w = (int) bmp.w;
+		j->real_h = (int) bmp.h;
 		double scale = wintest_scale;
 		j->scaled_down = false;
 		size_t raw = bmp.w * bmp.h * 4;
@@ -1251,8 +1257,6 @@ wintest_shot_run (void* a)
 			scale = 1.0;
 			j->scaled_down = false;
 		}
-		j->real_w = (int) bmp.w;
-		j->real_h = (int) bmp.h;
 		uint8_t* png = NULL;
 		size_t len = 0;
 		int rc = wintest_bmp_png (&bmp, &png, &len);

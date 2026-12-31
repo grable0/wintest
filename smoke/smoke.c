@@ -725,6 +725,22 @@ check_hook_leg (struct sess* s, long long hwnd, int rw, int rh,
 			die ("hook leg: ChangeDisplaySettingsEx was not refused (not BADFLAGS)");
 		note ("hook leg: the app's screen is the profile's and the change is refused");
 	}
+	//NOTE: and the desktop composite on that same canvas: screenshot mode=desktop
+	//NOTE returns a PNG whose text line reports the virtual screen as the canvas
+	//NOTE the session's windows were composited onto.
+	note ("hook leg: screenshot mode=desktop (the whole agent desktop)");
+	resp = call_tool (s, "screenshot", "{\"mode\":\"desktop\"}");
+	size_t dlen = 0;
+	uint8_t* dpng = extract_png (resp, &dlen);
+	if (!dpng)
+		die ("hook leg: screenshot mode=desktop returned no decodable image");
+	if (!strstr (resp, "canvas 1280x720 real"))
+		die ("hook leg: the desktop composite's canvas is not the profile's: %.300s",
+		     resp);
+	note ("hook leg: the desktop composite is a PNG on the profile's canvas (%zu bytes)",
+	     dlen);
+	free (dpng);
+	free (resp);
 	note ("hook leg: set_screen 1024x768 mid-session");
 	resp = call_tool (s, "set_screen",
 			  "{\"action\":\"set\",\"width\":1024,\"height\":768}");
