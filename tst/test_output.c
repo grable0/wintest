@@ -127,23 +127,40 @@ test_grep_scan (void)
 		"error: retrying\n"
 		"last line no newline";
 	woutput_ring_append (&s, (const uint8_t*) text, strlen (text));
-	woutput_grep_scan (&s, "error", 5, scratch, &res);
+	woutput_grep_scan (&s, "error", 5, 1, 0, scratch, &res);
 	CHECK (res.nhits == 2);
 	CHECK (res.more == 0);
 	CHECK (!strcmp (res.hits[0].text, "Error: device lost"));
 	CHECK (res.hits[0].off == strlen ("first line\n"));
+	CHECK (res.hits[0].line == 2);		//NOTE: 1-based over the kept content
 	CHECK (!strcmp (res.hits[1].text, "error: retrying"));
+	CHECK (res.hits[1].line == 4);
 	//NOTE: the \r of the CRLF line is trimmed and the match still lands.
-	woutput_grep_scan (&s, "SECOND", 6, scratch, &res);
+	woutput_grep_scan (&s, "SECOND", 6, 1, 0, scratch, &res);
 	CHECK (res.nhits == 1);
 	CHECK (!strcmp (res.hits[0].text, "second line"));
+	CHECK (res.hits[0].line == 3);
 	//NOTE: a pattern with no hit.
-	woutput_grep_scan (&s, "zzz", 3, scratch, &res);
+	woutput_grep_scan (&s, "zzz", 3, 1, 0, scratch, &res);
 	CHECK (res.nhits == 0 && res.more == 0);
 	//NOTE: the final line without a newline counts when it matches.
-	woutput_grep_scan (&s, "newline", 7, scratch, &res);
+	woutput_grep_scan (&s, "newline", 7, 1, 0, scratch, &res);
 	CHECK (res.nhits == 1);
 	CHECK (!strcmp (res.hits[0].text, "last line no newline"));
+	CHECK (res.hits[0].line == 5);
+	//NOTE: the scan range limits which lines are searched: "line" matches lines
+	//NOTE 1, 3 and 5; the range 2..4 holds only line 3's.
+	woutput_grep_scan (&s, "line", 4, 2, 3, scratch, &res);
+	CHECK (res.nhits == 1);			//NOTE: line 3 only — not 1 or 5
+	CHECK (res.hits[0].line == 3);
+	CHECK (!strcmp (res.hits[0].text, "second line"));
+	//NOTE: a range that excludes every match yields none.
+	woutput_grep_scan (&s, "error", 5, 1, 1, scratch, &res);
+	CHECK (res.nhits == 0);
+	//NOTE: a negative start scans from the end: -2 is line 4 of 5.
+	woutput_grep_scan (&s, "retrying", 8, -2, 0, scratch, &res);
+	CHECK (res.nhits == 1);
+	CHECK (res.hits[0].line == 4);
 	free (s.ring);
 }
 
@@ -160,9 +177,86 @@ test_grep_cap (void)
 		int n = snprintf (line, sizeof line, "hit %d\n", i);
 		woutput_ring_append (&s, (const uint8_t*) line, (size_t) n);
 	}
-	woutput_grep_scan (&s, "hit", 3, scratch, &res);
+	woutput_grep_scan (&s, "hit", 3, 1, 0, scratch, &res);
 	CHECK (res.nhits == WOUTPUT_GREP_MAX);
 	CHECK (res.more == 10);
+	free (s.ring);
+}
+
+static void
+test_line_range (void)
+{
+	//NOTE: the tools' default addressing space, pinned over a linear copy:
+	//NOTE counting, 1-based ranges, negative-from-end, clamping, past-the-end.
+	char lin[256];
+	//NOTE: three terminated lines.
+	const char* t3 = "alpha\nbeta\ngamma\n";
+	memcpy (lin, t3, strlen (t3));
+	CHECK (woutput_count_lines (lin, strlen (t3)) == 3);
+	size_t start, end, nl;
+	bool clamped;
+	//NOTE: line 2 alone: "beta\n".
+	CHECK (woutput_line_range (lin, strlen (t3), 2, 1, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && !clamped);
+	CHECK (end - start == strlen ("beta\n"));
+	CHECK (!memcmp (lin + start, "beta\n", end - start));
+	//NOTE: from line 2 to the end: "beta\ngamma\n".
+	CHECK (woutput_line_range (lin, strlen (t3), 2, 0, &start, &end, &nl, &clamped));
+	CHECK (nl == 2 && end - start == strlen ("beta\ngamma\n"));
+	//NOTE: the last line, and a negative start from the end (-1 is the last).
+	CHECK (woutput_line_range (lin, strlen (t3), 3, 0, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && !memcmp (lin + start, "gamma\n", end - start));
+	CHECK (woutput_line_range (lin, strlen (t3), -1, 0, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && !memcmp (lin + start, "gamma\n", end - start));
+	CHECK (woutput_line_range (lin, strlen (t3), -2, 1, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && !memcmp (lin + start, "beta\n", end - start));
+	//NOTE: a negative start behind the ring clamps to line 1 and says so.
+	CHECK (woutput_line_range (lin, strlen (t3), -99, 0, &start, &end, &nl, &clamped));
+	CHECK (clamped && start == 0 && nl == 3);
+	//NOTE: past the end is not a range.
+	CHECK (!woutput_line_range (lin, strlen (t3), 4, 0, &start, &end, &nl, &clamped));
+	CHECK (!woutput_line_range (lin, strlen (t3), 99, 0, &start, &end, &nl, &clamped));
+	//NOTE: an empty buffer has no lines at all.
+	CHECK (woutput_count_lines (lin, 0) == 0);
+	CHECK (!woutput_line_range (lin, 0, 1, 0, &start, &end, &nl, &clamped));
+	//NOTE: a final line without a newline counts, and a count that runs past
+	//NOTE the end stops at it.
+	const char* t2 = "alpha\nbeta";
+	memcpy (lin, t2, strlen (t2));
+	CHECK (woutput_count_lines (lin, strlen (t2)) == 2);
+	CHECK (woutput_line_range (lin, strlen (t2), 2, 5, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && end - start == strlen ("beta"));
+	CHECK (!memcmp (lin + start, "beta", end - start));
+	CHECK (woutput_line_range (lin, strlen (t2), -1, 0, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && !memcmp (lin + start, "beta", end - start));
+	//NOTE: CRLF lines count like any other; the \r is content here (the grep
+	//NOTE scan trims it for matching, the range walk does not need to).
+	const char* tcrlf = "one\r\ntwo\r\n";
+	memcpy (lin, tcrlf, strlen (tcrlf));
+	CHECK (woutput_count_lines (lin, strlen (tcrlf)) == 2);
+	CHECK (woutput_line_range (lin, strlen (tcrlf), 1, 1, &start, &end, &nl, &clamped));
+	CHECK (nl == 1 && end - start == strlen ("one\r\n"));
+	//NOTE: the tail formula the bytes-mode `tail` uses over a wrapped ring:
+	//NOTE off = max(evicted, total - n) slices exactly the newest n bytes.
+	struct wintest_output_stream s = make_stream ();
+	static char chunk[8192];
+	memset (chunk, 'x', sizeof chunk);
+	for (int i = 0; i < 10; i++)
+		woutput_ring_append (&s, (const uint8_t*) chunk, sizeof chunk);
+	CHECK (s.evicted > 0);
+	uint64_t from = 0, to = 0;
+	size_t n = woutput_ring_slice (&s, s.total - 100, 0, &from, &to);
+	CHECK (n == 100 && from == s.total - 100);
+	//NOTE: a tail bigger than the ring: the offset behind the head clamps to the
+	//NOTE head, so the slice is the whole ring (the tool clamps roff into the
+	//NOTE kept space the same way before slicing). NOTE the unsigned wrap: the
+	//NOTE request is "total - 2*cap", which underflows — clamp it like the tool
+	//NOTE does, on the request itself, not after the underflow.
+	uint64_t big = s.total > (WINTEST_OUTPUT_CAP * 2)
+		       ? s.total - (WINTEST_OUTPUT_CAP * 2) : 0;
+	uint64_t roff = big < s.evicted ? s.evicted : big;
+	n = woutput_ring_slice (&s, roff, 0, &from, &to);
+	CHECK (n == s.len && from == s.evicted && to == s.total);
 	free (s.ring);
 }
 
@@ -209,6 +303,7 @@ main (void)
 	test_cleared_empty ();
 	test_grep_scan ();
 	test_grep_cap ();
+	test_line_range ();
 	test_sanitize ();
 	if (fails) {
 		fprintf (stderr, "test_output: %d failure(s)\n", fails);

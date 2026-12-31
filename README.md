@@ -30,9 +30,11 @@ release build). No installation: build it, point an MCP client at it.
   memory, optionally downscaled, with a recording mode that captures before
   and after every state-changing tool call and drops duplicate frames.
 - **Apps talk back.** Every launch captures the app's stdout and stderr into
-  per-app ring buffers (64 KiB each); `get_output` pages through them and
-  `grep_output` searches them line by line. The output outlives the app — a
-  crash's last words are still readable for 5 minutes after it exits.
+  per-app ring buffers (64 KiB each); `get_output` reads them line-first (or by
+  byte when you need exact offsets), `grep_output` searches them line by line
+  with line numbers and offsets on every hit, and `list_outputs` inventories
+  every captured app in the session. The output outlives the app — a crash's
+  last words are still readable for 5 minutes after it exits.
 - **Robust against the weird.** A hung app cannot take the server down (bounded
   capture, retired agent threads), forgotten apps are closed, and an app that
   dies on its own is reported to the agent instead of vanishing.
@@ -102,8 +104,9 @@ for.
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
-| `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `offset`, `length` (paging; the reply's `next_offset` advances only as far as the slice), `peek` (1: sizes only), `clear` (1: drop the buffers — a finished app with both streams empty is released at once) |
-| `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `max_lines` (default 256); matching lines come with their byte offsets for `get_output` context |
+| `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `mode` (`lines` default — `line` (1-based first line, negative from the end) and `count` (how many, default to the end); or `bytes` — `offset`, `length`, `tail` (newest N bytes); the wrong mode family's parameters are an error), `peek` (1: sizes/counts only), `clear` (1: drop the buffers — a finished app with both streams empty is released at once), `clear_after_read` (1: clear the returned streams in the same call); every reply carries `seq` (the entry's clear counter) so a poller can tell "cleared under me" from "new output" |
+| `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `line`/`count` (scan only this line range), `max_lines` (default 256); matching lines come with their line number and byte offset — `@line` feeds `get_output {line}`, `@off` its bytes mode |
+| `list_outputs` | no arguments; every app whose output this session has captured — pid, exe, running state, `seq` and per-stream line/byte counts |
 | `wait_for_window` | `pid`, `title_contains`, `class` (at least one), `timeout_ms` (default 10000, max 120000) |
 | `describe_window` | `hwnd*` (identity, styles, z-index, geometry, state flags, responsiveness, focus chain), `texts` (1: also child-control texts and a one-level UI Automation tree) |
 | `hit_test` | `hwnd*`, `x*`, `y*` (which control a click at that image point would hit) |
@@ -334,9 +337,9 @@ ends it with everything at once (a single still grab is just `screenshot`):
 - `make hangwin` — a window that never answers, for checking the hang bounds
   above.
 - `make echo` — an output probe (writes known lines to stdout/stderr, with
-  `--hold`, `--flood N` and `--crash` modes) for exercising `get_output` and
-  `grep_output` by hand; `tst/test_output.c` pins the ring, grep and sanitizer
-  logic as a unit test.
+  `--hold`, `--flood N` and `--crash` modes) for exercising `get_output`,
+  `grep_output` and `list_outputs` by hand; `tst/test_output.c` pins the ring,
+  line-range, grep and sanitizer logic as a unit test.
 
 ## Limitations
 

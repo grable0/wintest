@@ -1919,6 +1919,57 @@ get_stream (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	return INT32_MIN;
 }
 
+// The mode argument: the output tools' two addressing families — lines (the
+// default: 'line'/'count') or bytes ('offset'/'length'/'tail'). Tool-level, not
+// module-level: output.c only knows streams and rings. Named get_addr_mode
+// because the input tools already own a get_mode (their 0/1/2 int mode).
+// INT32_MIN on a malformed value, with the error already reported.
+enum woutput_tool_mode { WOUT_ADDR_LINES = 0, WOUT_ADDR_BYTES = 1 };
+
+static int
+get_addr_mode (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	if (!mcpc_tool_has_tpropval (tool, "mode")) return WOUT_ADDR_LINES;
+	char s[16] = { 0 };
+	if (!get_str (tool, ucbr, "mode", s, sizeof s, false)) return INT32_MIN;
+	if (!s[0] || !strcmp (s, "lines")) return WOUT_ADDR_LINES;
+	if (!strcmp (s, "bytes")) return WOUT_ADDR_BYTES;
+	errf (ucbr, "'mode' must be one of: lines, bytes");
+	return INT32_MIN;
+}
+
+// The line/count pair — the tools' default addressing space, shared by
+// get_output and grep_output: 'line' is the first line (1-based over the ring's
+// kept content; negative counts from the end, tail-style; 0 is an error),
+// 'count' how many lines (absent = to the end). false with the error already
+// reported.
+static bool
+get_line_count (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int64_t* out_line,
+		size_t* out_count)
+{
+	int64_t line = 1;
+	if (mcpc_tool_has_tpropval (tool, "line")) {
+		int32_t v = get_i32 (tool, ucbr, "line", 1);
+		if (v == INT32_MIN) return false;
+		if (v == 0) {
+			errf (ucbr, "'line' cannot be 0 (lines are 1-based; negative counts "
+			      "from the end)");
+			return false;
+		}
+		line = v;
+	}
+	size_t count = 0;		//NOTE: 0 = to the end
+	if (mcpc_tool_has_tpropval (tool, "count")) {
+		int32_t v = get_i32 (tool, ucbr, "count", 0);
+		if (v == INT32_MIN) return false;
+		if (v < 1) { errf (ucbr, "'count' must be at least 1"); return false; }
+		count = (size_t) v;
+	}
+	*out_line = line;
+	*out_count = count;
+	return true;
+}
+
 static void
 get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
@@ -1927,26 +1978,72 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		errf (ucbr, "'pid' is a required positive integer");
 		return;
 	}
+	int mode = get_addr_mode (tool, ucbr);
+	if (mode == INT32_MIN) return;
 	int which = get_stream (tool, ucbr);
 	if (which == INT32_MIN) return;
+
+	//NOTE: the two addressing families are exclusive: lines (the default) takes
+	//NOTE line/count; bytes takes offset/length/tail. The wrong family's
+	//NOTE parameters are an error that says so, never silently ignored.
+	int64_t line = 1;
+	size_t count = 0;		//NOTE: lines mode; 0 = to the end
 	int64_t off = 0;
-	if (mcpc_tool_has_tpropval (tool, "offset")) {
-		int32_t v = get_i32 (tool, ucbr, "offset", 0);
-		if (v == INT32_MIN) return;
-		if (v < 0) { errf (ucbr, "'offset' cannot be negative"); return; }
-		off = v;
-	}
-	int64_t want = 0;			//NOTE: 0 = to the end of the ring
-	if (mcpc_tool_has_tpropval (tool, "length")) {
-		int32_t v = get_i32 (tool, ucbr, "length", 0);
-		if (v == INT32_MIN) return;
-		if (v < 0) { errf (ucbr, "'length' cannot be negative"); return; }
-		want = v;
+	int64_t want = 0;		//NOTE: bytes mode; 0 = to the end
+	int64_t tail = 0;		//NOTE: bytes mode; 0 = no tail request
+	bool has_line = mcpc_tool_has_tpropval (tool, "line");
+	bool has_count = mcpc_tool_has_tpropval (tool, "count");
+	bool has_offset = mcpc_tool_has_tpropval (tool, "offset");
+	bool has_length = mcpc_tool_has_tpropval (tool, "length");
+	bool has_tail = mcpc_tool_has_tpropval (tool, "tail");
+	if (mode == WOUT_ADDR_LINES) {
+		if (has_offset || has_length || has_tail) {
+			errf (ucbr, "'%s' needs mode:'bytes' (line mode is the default)",
+			      has_offset ? "offset" : (has_length ? "length" : "tail"));
+			return;
+		}
+		if (!get_line_count (tool, ucbr, &line, &count)) return;
+	} else {
+		if (has_line || has_count) {
+			errf (ucbr, "'%s' needs line mode (the default — drop mode:'bytes')",
+			      has_line ? "line" : "count");
+			return;
+		}
+		if (has_offset) {
+			int32_t v = get_i32 (tool, ucbr, "offset", 0);
+			if (v == INT32_MIN) return;
+			if (v < 0) { errf (ucbr, "'offset' cannot be negative"); return; }
+			off = v;
+		}
+		if (has_length) {
+			int32_t v = get_i32 (tool, ucbr, "length", 0);
+			if (v == INT32_MIN) return;
+			if (v < 0) { errf (ucbr, "'length' cannot be negative"); return; }
+			want = v;
+		}
+		if (has_tail) {
+			int32_t v = get_i32 (tool, ucbr, "tail", 0);
+			if (v == INT32_MIN) return;
+			if (v < 0) { errf (ucbr, "'tail' cannot be negative"); return; }
+			tail = v;
+		}
+		if (has_tail && has_offset) {
+			errf (ucbr, "'tail' and 'offset' cannot be combined (tail reads from "
+			      "the end; offset pages from a start)");
+			return;
+		}
 	}
 	int peek = get_i32 (tool, ucbr, "peek", 0);
 	if (peek == INT32_MIN) return;
 	int clear = get_i32 (tool, ucbr, "clear", 0);
 	if (clear == INT32_MIN) return;
+	int clear_after = get_i32 (tool, ucbr, "clear_after_read", 0);
+	if (clear_after == INT32_MIN) return;
+	if (clear_after && peek) {
+		errf (ucbr, "'clear_after_read' clears after a read; 'peek' reads no text "
+		      "(use 'clear' instead)");
+		return;
+	}
 
 	DWORD root = wintest_output_root_for ((DWORD) pid);
 	if (!root) {
@@ -1957,32 +2054,104 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	struct wintest_output_stats st;
 	wintest_output_stats_get (root, &st);
 	char head[256];
-	snprintf (head, sizeof head, "pid=%d running=%s", (int) root,
-		  st.running ? "yes" : "no");
-	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", head);
+	//NOTE: seq is the entry's clear counter — a poller compares it against the
+	//NOTE last value it saw: moved means the buffers were cleared under it
+	//NOTE (offsets/lines restart), a total moved means new output, neither is
+	//NOTE "nothing new".
+	snprintf (head, sizeof head, "pid=%d running=%s seq=%llu\n", (int) root,
+		  st.running ? "yes" : "no", (unsigned long long) st.seq);
+	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 
 	for (int k = 0; k < 2; k++) {
 		if (which >= 0 && which != k) continue;
 		const char* name = k ? "stderr" : "stdout";
 		if (peek) {
 			snprintf (head, sizeof head,
-				  "%s: %llu written, %llu kept in ring, %llu dropped, "
-				  "next_offset=%llu\n",
-				  name, (unsigned long long) st.total[k],
+				  "%s: %llu lines, %llu bytes written, %llu kept, %llu "
+				  "dropped, next_line=%llu, next_offset=%llu\n",
+				  name, (unsigned long long) st.lines[k],
+				  (unsigned long long) st.total[k],
 				  (unsigned long long) st.kept[k],
 				  (unsigned long long) st.evicted[k],
+				  (unsigned long long) st.lines[k] + 1,
 				  (unsigned long long) st.total[k]);
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 			continue;
 		}
+		if (mode == WOUT_ADDR_LINES) {
+			uint64_t from = 0, to = 0;
+			size_t nl = 0;
+			bool clamped = false;
+			uint64_t n = wintest_output_read_lines (root, k, line, count,
+								wout_scratch, wout_buf,
+								sizeof wout_buf, &from, &to,
+								&nl, &clamped);
+			if (n == (uint64_t) -1) {
+				errf (ucbr, "internal: output entry vanished for pid=%d",
+				      (int) root);
+				return;
+			}
+			if (!nl) {
+				snprintf (head, sizeof head,
+					  "%s: no line %lld (%llu lines kept)\n", name,
+					  (long long) line,
+					  (unsigned long long) st.lines[k]);
+				mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+				continue;
+			}
+			//NOTE: the first line returned, in the reply's 1-based numbering:
+			//NOTE a negative line resolved against the kept count. The stats
+			//NOTE are advisory (the read is the truth), so with output arriving
+			//NOTE mid-call this can be off by a line or two — harmless.
+			uint64_t first;
+			if (line >= 1) {
+				first = (uint64_t) line;
+			} else {
+				int64_t f = (int64_t) st.lines[k] + line + 1;
+				first = f < 1 ? 1 : (uint64_t) f;
+			}
+			uint64_t next = first + nl;
+			if (next > st.lines[k] + 1) next = st.lines[k] + 1;
+			//NOTE: the partial-head note: line 1 is partial when bytes were
+			//NOTE evicted at the head, and a negative line that reached behind
+			//NOTE the ring clamped onto it.
+			char note[96] = "";
+			if (first == 1 && st.evicted[k])
+				snprintf (note, sizeof note,
+					  "line 1 is partial: %llu bytes dropped at the "
+					  "head, ", (unsigned long long) st.evicted[k]);
+			else if (clamped)
+				snprintf (note, sizeof note, "reached behind the ring, ");
+			snprintf (head, sizeof head,
+				  "%s: lines %llu..%llu of %llu kept (%sbytes %llu..%llu, "
+				  "next_line=%llu)\n",
+				  name, (unsigned long long) first,
+				  (unsigned long long) (first + nl - 1),
+				  (unsigned long long) st.lines[k], note,
+				  (unsigned long long) from, (unsigned long long) to,
+				  (unsigned long long) next);
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+			//NOTE: the text itself, straight out (see wout_buf): a ring can
+			//NOTE hold WINTEST_OUTPUT_CAP bytes and textf would cut it.
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", wout_buf);
+			continue;
+		}
+		//NOTE: bytes mode — today's path, plus the tail's end offset: the newest
+		//NOTE `tail` bytes, clamped into the kept space like any slice.
+		uint64_t roff = (uint64_t) off;
+		if (has_tail) {
+			roff = st.total[k] > (uint64_t) tail
+			       ? st.total[k] - (uint64_t) tail : 0;
+			if (roff < st.evicted[k]) roff = st.evicted[k];
+		}
 		uint64_t from = 0, to = 0;
-		uint64_t n = wintest_output_read (root, k, (uint64_t) off, (size_t) want,
+		uint64_t n = wintest_output_read (root, k, roff, (size_t) want,
 						  wout_buf, sizeof wout_buf, &from, &to);
 		if (n == (uint64_t) -1) {
 			errf (ucbr, "internal: output entry vanished for pid=%d", (int) root);
 			return;
 		}
-		uint64_t dropped = from > (uint64_t) off ? from - (uint64_t) off : 0;
+		uint64_t dropped = from > roff ? from - roff : 0;
 		if (!n) {
 			snprintf (head, sizeof head, "%s: nothing new (next_offset=%llu)\n",
 				  name, (unsigned long long) to);
@@ -1991,13 +2160,12 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		}
 		snprintf (head, sizeof head,
 			  "%s: %llu bytes kept of %llu written (bytes %llu..%llu, "
-			  "next_offset=%llu, dropped=%llu)\n",
+			  "next_offset=%llu, dropped=%llu%s)\n",
 			  name, (unsigned long long) n, (unsigned long long) st.total[k],
 			  (unsigned long long) from, (unsigned long long) to,
-			  (unsigned long long) to, (unsigned long long) dropped);
+			  (unsigned long long) to, (unsigned long long) dropped,
+			  has_tail ? ", tail" : "");
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
-		//NOTE: the text itself, straight out (see wout_buf): a ring can hold
-		//NOTE WINTEST_OUTPUT_CAP bytes and textf would cut it at 8 KiB.
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s\n", wout_buf);
 	}
 
@@ -2009,6 +2177,17 @@ get_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		}
 		textf (ucbr, "cleared=yes%s", rc == 1 ? " (released: the app had exited and "
 				"both streams are empty)" : "");
+	} else if (clear_after) {
+		int rc = wintest_output_clear (root, which);
+		if (!rc) {
+			errf (ucbr, "internal: output entry vanished for pid=%d", (int) root);
+			return;
+		}
+		//NOTE: the reply's seq is the pre-clear one; the clear bumped it.
+		textf (ucbr, "cleared_after_read=yes (seq is now %llu)%s",
+		      (unsigned long long) st.seq + 1,
+		      rc == 1 ? "; released: the app had exited and both streams are empty"
+			      : "");
 	}
 }
 
@@ -2025,6 +2204,12 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!pat[0]) { errf (ucbr, "'pattern' cannot be empty"); return; }
 	int which = get_stream (tool, ucbr);
 	if (which == INT32_MIN) return;
+	//NOTE: the scan range is the same line space as get_output's default mode.
+	int64_t line = 1;
+	size_t count = 0;
+	bool has_line = mcpc_tool_has_tpropval (tool, "line");
+	bool has_count = mcpc_tool_has_tpropval (tool, "count");
+	if ((has_line || has_count) && !get_line_count (tool, ucbr, &line, &count)) return;
 	int max_lines = get_i32 (tool, ucbr, "max_lines", WOUTPUT_GREP_MAX);
 	if (max_lines == INT32_MIN) return;
 	if (max_lines < 1) max_lines = 1;
@@ -2039,13 +2224,22 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	struct wintest_output_stats st;
 	wintest_output_stats_get (root, &st);
 	char head[256];
-	snprintf (head, sizeof head, "pid=%d pattern='%s' (case-insensitive)\n",
-		  (int) root, pat);
+	char range[64] = "";
+	if (has_line || has_count) {
+		if (count)
+			snprintf (range, sizeof range, ", scan from line %lld, %llu lines",
+				  (long long) line, (unsigned long long) count);
+		else
+			snprintf (range, sizeof range, ", scan from line %lld",
+				  (long long) line);
+	}
+	snprintf (head, sizeof head, "pid=%d pattern='%s' (case-insensitive, seq=%llu%s)\n",
+		  (int) root, pat, (unsigned long long) st.seq, range);
 	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 
 	struct woutput_grep_result res[2];
 	memset (res, 0, sizeof res);
-	int nstreams = wintest_output_grep (root, pat, which, wout_scratch,
+	int nstreams = wintest_output_grep (root, pat, which, line, count, wout_scratch,
 					    which == WOUT_STDERR ? NULL : &res[WOUT_STDOUT],
 					    which == WOUT_STDOUT ? NULL : &res[WOUT_STDERR]);
 	if (nstreams < 0) {
@@ -2067,9 +2261,11 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			  shown < r->nhits + r->more ? " (capped)" : "");
 		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
 		for (size_t i = 0; i < shown && i < r->nhits; i++) {
-			//NOTE: "@offset" is the line's absolute byte offset — feed it
-			//NOTE straight into get_output for the surrounding context.
-			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "  @%llu %s\n",
+			//NOTE: "@line" feeds get_output {line:N} for the surrounding
+			//NOTE context; "@off" is the same line's absolute byte offset for
+			//NOTE its bytes mode — either chains into the other tool.
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "  @line %llu @%llu %s\n",
+							     (unsigned long long) r->hits[i].line,
 							     (unsigned long long) r->hits[i].off,
 							     r->hits[i].text);
 		}
@@ -2077,6 +2273,54 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			mcpc_ucbr_toolcall_add_text_printf8 (ucbr,
 				"  (a line was lost to ring eviction at the head)\n");
 	}
+}
+
+static void
+list_outputs_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	(void) tool;
+	//NOTE: a stack array of every possible entry (~11 KiB on the server thread's
+	//NOTE stack): the tool never posts a job, and the table is capped anyway.
+	struct wintest_output_entry ents[WINTEST_MAX_TREE];
+	size_t n = wintest_output_list (ents, WINTEST_MAX_TREE);
+	if (!n) {
+		textf (ucbr, "no captured output (nothing launched yet, or every entry "
+			 "was released)");
+		return;
+	}
+	char head[192];
+	snprintf (head, sizeof head, "%llu captured output %s\n",
+		  (unsigned long long) n, n == 1 ? "entry" : "entries");
+	mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+	for (size_t i = 0; i < n; i++) {
+		char name[64] = "";
+		wintest_proc_name (ents[i].pid, name, sizeof name);
+		if (name[0])
+			snprintf (head, sizeof head, "pid=%lu %s running=%s seq=%llu\n",
+				  (unsigned long) ents[i].pid, name,
+				  ents[i].running ? "yes" : "no",
+				  (unsigned long long) ents[i].seq);
+		else
+			snprintf (head, sizeof head, "pid=%lu running=%s seq=%llu\n",
+				  (unsigned long) ents[i].pid,
+				  ents[i].running ? "yes" : "no",
+				  (unsigned long long) ents[i].seq);
+		mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+		for (int k = 0; k < 2; k++) {
+			snprintf (head, sizeof head,
+				  "  %s: %llu lines, %llu bytes written, %llu kept, %llu "
+				  "dropped\n",
+				  k ? "stderr" : "stdout",
+				  (unsigned long long) ents[i].lines[k],
+				  (unsigned long long) ents[i].total[k],
+				  (unsigned long long) ents[i].kept[k],
+				  (unsigned long long) ents[i].evicted[k]);
+			mcpc_ucbr_toolcall_add_text_printf8 (ucbr, "%s", head);
+		}
+	}
+	if (n == WINTEST_MAX_TREE)
+		textf (ucbr, "table full (%d); oldest output was evicted",
+		      (int) WINTEST_MAX_TREE);
 }
 
 
@@ -2937,25 +3181,45 @@ static const struct wintest_tprop kill_props[] = {
 static const struct wintest_tprop output_props[] = {
 	P_I ("pid", "Any pid of the app (the launch's, a window's or a child's): it is "
 		    "resolved to the launch whose captured output it is."),
+	P_SO ("mode", "'lines' (default) or 'bytes'. Lines mode addresses the output by "
+		      "line number ('line'/'count'); bytes mode by byte offset "
+		      "('offset'/'length'/'tail'). The wrong family's parameters are an "
+		      "error, never ignored."),
 	P_SO ("stream", "stdout, stderr or both (default)."),
-	P_IO ("offset", "Byte offset to read from in the stream's offset space (default 0; "
-			"the next_offset a previous reply reported). Bytes before the ring's "
-			"head were dropped and are reported as 'dropped'."),
-	P_IO ("length", "Maximum bytes of text to return (default: everything available). "
-			"The reply's next_offset advances only as far as the returned slice, "
-			"so large output is paged with repeated calls."),
-	P_IO ("peek", "1 = sizes only, no text: each stream's written/kept/dropped counts "
-		      "and its next_offset — the cheap 'is there anything worth reading?' "
-		      "query (default 0)."),
+	P_IO ("line", "Lines mode: the first line to return, 1-based over the ring's kept "
+		      "content (line 1 is partial when bytes were evicted at the head). "
+		      "Negative counts from the end ('tail -n' style); default 1."),
+	P_IO ("count", "Lines mode: how many lines to return (default: to the end)."),
+	P_IO ("offset", "Bytes mode: byte offset to read from in the stream's offset space "
+			"(default 0; the next_offset a previous reply reported). Bytes before "
+			"the ring's head were dropped and are reported as 'dropped'."),
+	P_IO ("length", "Bytes mode: maximum bytes of text to return (default: everything "
+			"available). The reply's next_offset advances only as far as the "
+			"returned slice, so large output is paged with repeated calls."),
+	P_IO ("tail", "Bytes mode: the stream's newest N bytes instead of paging from "
+		      "'offset' — the cheap 'what did it just print?' query for a chatty "
+		      "app (cannot be combined with 'offset')."),
+	P_IO ("peek", "1 = sizes only, no text: each stream's line count and "
+		      "written/kept/dropped counts plus next_line/next_offset — the cheap "
+		      "'is there anything worth reading?' query (default 0)."),
 	P_IO ("clear", "1 = drop the buffers after reading (default 0). A finished app whose "
 		       "both streams are then empty is released at once; a running app keeps "
 		       "capturing into its cleared rings."),
+	P_IO ("clear_after_read", "1 = clear the returned streams after the text (default "
+		"0): the poll-and-forget mode for a long-running app whose output nobody "
+		"re-reads. A finished app left with both streams empty is released at once. "
+		"Every reply carries seq — the entry's clear counter — so a poller can tell "
+		"'cleared under me' (seq moved) from 'new output' (counts moved); the reply's "
+		"seq is the pre-clear one."),
 };
 
 static const struct wintest_tprop grep_props[] = {
 	P_I ("pid", "Any pid of the app, resolved like get_output's."),
 	P_S ("pattern", "Case-insensitive substring to look for, per line (no regex)."),
 	P_SO ("stream", "stdout, stderr or both (default)."),
+	P_IO ("line", "Scan starts at this line (1-based over the kept content; negative "
+		      "counts from the end); default 1."),
+	P_IO ("count", "Scan this many lines (default: to the end)."),
 	P_IO ("max_lines", "Cap on matches returned (default 256, max 256); the reply says "
 			   "when more were left."),
 };
@@ -3107,16 +3371,26 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "Read what a launched app wrote to its stdout/stderr. Every launch captures both "
 	  "into per-app ring buffers (64 KiB each, oldest bytes dropped at the cap); the "
 	  "output outlives the app — 5 minutes after it exits, longer only until then — so a "
-	  "crashed app's last words are still readable. Pages with offset/length; peek=1 "
-	  "answers with sizes only; clear=1 drops the buffers (a finished app with both "
-	  "streams empty is released at once).",
+	  "crashed app's last words are still readable. Line-first by default: 'line'/"
+	  "'count' address the kept lines (1-based, negative counts from the end); "
+	  "mode:'bytes' switches to offset/length/tail paging. peek=1 answers with sizes "
+	  "only; clear=1 drops the buffers; clear_after_read=1 clears after the text. Every "
+	  "reply carries seq — the entry's clear counter — so a poller can tell 'cleared "
+	  "under me' from 'new output'.",
 	  get_output_call, output_props),
 	T ("grep_output",
 	  "Search a launched app's captured stdout/stderr line by line for a "
-	  "case-insensitive substring (no regex) and list the matching lines with their byte "
-	  "offsets — feed an @offset into get_output for the surrounding context. For output "
-	  "too large or too chatty to page through.",
+	  "case-insensitive substring (no regex). Hits carry both their line number and "
+	  "their byte offset — feed @line into get_output {line} or @off into its bytes "
+	  "mode for the surrounding context. 'line'/'count' limit the scan to a line "
+	  "range. For output too large or too chatty to page through.",
 	  grep_output_call, grep_props),
+	T ("list_outputs",
+	  "List every app whose stdout/stderr wintest has captured this session — pid, "
+	  "exe, running state, clear counter (seq) and per-stream line/byte counts — so "
+	  "a multi-app session can be surveyed without tracking pids by hand. Feed a pid "
+	  "to get_output / grep_output.",
+	  list_outputs_call, none_props),
 	T ("wait_for_window",
 	  "Poll until a window matches pid, title_contains or class (at least one).",
 	  wait_for_window_call, wait_props),

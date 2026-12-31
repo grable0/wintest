@@ -411,13 +411,22 @@ enum wintest_output_stream_id {
 // One stream's accounting, for the peek/stats replies.
 struct wintest_output_stats {
 	bool running;			// the root pid is still alive
+	uint64_t seq;			// the entry's clear counter (0 = no entry): a
+					// poller watches it to tell "cleared under me"
+					// (seq moved) from "new output" (total moved)
 	uint64_t total[2];		// bytes ever written per stream
 	uint64_t kept[2];		// bytes in the ring per stream
 	uint64_t evicted[2];		// bytes dropped at the head per stream
+	uint64_t lines[2];		// lines kept per stream (1-based numbering's
+					// total; line 1 is partial when evicted)
 };
 
-// One grep hit: a matching line's absolute offset and its text.
+// One grep hit: a matching line's number (1-based over the kept content — the
+// same space get_output's `line` addresses), its absolute byte offset, and its
+// text. Either number feeds the other tool: @line into get_output {line},
+// @off into get_output {mode:'bytes', offset}.
 struct woutput_grep_hit {
+	uint64_t line;
 	uint64_t off;
 	const char* text;
 };
@@ -463,6 +472,20 @@ extern uint64_t wintest_output_read (DWORD pid, int which, uint64_t off, size_t 
 				     char* buf, size_t cap, uint64_t* from_off,
 				     uint64_t* to_off);
 
+// Copy lines [line, line+count) of one stream — the tools' default addressing
+// space: 1-based over the ring's kept content, count == 0 means "to the end",
+// a negative line counts from the end (tail-style; clamped to line 1 with
+// *clamped_head set). scratch must hold WINTEST_OUTPUT_CAP + 1 bytes (the ring
+// is copied linearly into it). *from_off/*to_off are the slice's absolute byte
+// offsets, *nl the lines it holds. Returns the bytes copied, (uint64_t) -1
+// when pid has no entry, or 0 with *nl == 0 when the start line is past the
+// end (the tool answers "no line N").
+extern uint64_t wintest_output_read_lines (DWORD pid, int which, int64_t line,
+					   size_t count, char* scratch, char* buf,
+					   size_t cap, uint64_t* from_off,
+					   uint64_t* to_off, size_t* nl,
+					   bool* clamped_head);
+
 // Empty one stream's ring (which == WOUT_BOTH empties both) and reset its
 // offset space. 0 = unknown pid; 1 = the entry was released on the spot (it
 // was finished and both streams are now empty — the timer is not consulted);
@@ -470,13 +493,33 @@ extern uint64_t wintest_output_read (DWORD pid, int which, uint64_t off, size_t 
 extern int wintest_output_clear (DWORD pid, int which);
 
 // Grep one stream's ring (or both) for lines containing pat, case-insensitive
-// ASCII-folded substring per line — no regex. res0/res1 receive stdout's and
-// stderr's results (pass NULL for a stream not asked for); scratch must hold
-// WINTEST_OUTPUT_CAP + 1 bytes. Returns the streams scanned, or -1 when pid
-// has no entry.
-extern int wintest_output_grep (DWORD pid, const char* pat, int which, char* scratch,
+// ASCII-folded substring per line — no regex — within the scan range [line,
+// line+count) (count == 0 means "to the end"; a negative line counts from the
+// end, the same rules as wintest_output_read_lines). res0/res1 receive stdout's
+// and stderr's results (pass NULL for a stream not asked for); scratch must
+// hold WINTEST_OUTPUT_CAP + 1 bytes. Hits carry both their line number and
+// their byte offset. Returns the streams scanned, or -1 when pid has no entry.
+extern int wintest_output_grep (DWORD pid, const char* pat, int which, int64_t line,
+				size_t count, char* scratch,
 				struct woutput_grep_result* res0,
 				struct woutput_grep_result* res1);
+
+// One entry's line for list_outputs: identity plus the accounting the stats
+// carry, so a multi-app session can be surveyed without tracking pids by hand.
+struct wintest_output_entry {
+	DWORD pid;			// the launch's root pid
+	uint64_t seq;			// the entry's clear counter
+	bool running;			// the root pid is alive
+	bool done;			// both streams EOF'd (retained after the exit)
+	uint64_t lines[2];		// lines kept per stream
+	uint64_t total[2];		// bytes ever written per stream
+	uint64_t kept[2];		// bytes in the ring per stream
+	uint64_t evicted[2];		// bytes dropped at the head per stream
+};
+
+// Fill out[] with up to cap entries of the table's inventory and return how
+// many were filled (list_outputs' whole job).
+extern size_t wintest_output_list (struct wintest_output_entry* out, size_t cap);
 
 // The root pid an entry is keyed by for a pid the agent knows (exact match;
 // entries outlive their launch trees), or 0 when there is none. desktop.c's
