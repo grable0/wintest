@@ -17,7 +17,7 @@
 static void
 usage (FILE* f)
 {
-	fputs ("usage: wintest [--scale=FACTOR] [--desktop=NAME]\n"
+	fputs ("usage: wintest [--scale=FACTOR] [--desktop=NAME] [--gdb=PATH]\n"
 	       "\n"
 	       "MCP server (stdio) that launches Windows applications on a private\n"
 	       "desktop and drives them with synthesized input and PrintWindow\n"
@@ -31,6 +31,10 @@ usage (FILE* f)
 	       "                  unique per server process: two servers must never share\n"
 	       "                  a desktop — they would fight over its foreground and\n"
 	       "                  tear down each other's windows on cleanup.\n"
+	       "  --gdb=PATH      the gdb a `launch debug:1` attaches (the debug tool's\n"
+	       "                  debugger). Default: gdb.exe from PATH, then\n"
+	       "                  C:\\w64devkit\\bin\\gdb.exe. A debug launch with no gdb\n"
+	       "                  found fails outright.\n"
 	       "  -h, --help      this message\n",
 	       f);
 }
@@ -49,13 +53,19 @@ main (int argc, char** argv)
 	static struct option longopts[] = {
 		{ "scale",   required_argument, NULL, 's' },
 		{ "desktop", required_argument, NULL, 'd' },
+		{ "gdb",     required_argument, NULL, 'g' },
 		{ "help",    no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
 	int c;
 	bool desktop_given = false;
-	while ((c = getopt_long (argc, argv, "s:d:h", longopts, NULL)) != -1) {
+	while ((c = getopt_long (argc, argv, "s:d:g:h", longopts, NULL)) != -1) {
 		switch (c) {
+			case 'g':
+				//NOTE: argv lives as long as the process, so the
+				//NOTE pointer is stored as-is (debug.c keeps it).
+				wintest_debug_set_gdb (optarg);
+				break;
 			case 'd': {
 				//NOTE: converted first and checked: the limit is on the
 				//NOTE *characters* of the name (63, the desktop name's own

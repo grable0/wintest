@@ -634,10 +634,12 @@ struct wintest_launch_job {
 	char* cwd;			// heap: see dup_str
 	int wait_ms;
 	int hook;			// inject the input hook (default 1)
+	int debug;			// launch under gdb (default 0)
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
 	DWORD window_pid;		// the pid whose window ended the wait
 	DWORD desc_pid;			// first live process the child spawned, if any
+	int debug_rc;			// wintest_debug_start's result (0 = attached)
 	char text[2048];
 };
 
@@ -647,8 +649,17 @@ wintest_launch_run (void* a)
 {
 	struct wintest_launch_job* j = (struct wintest_launch_job*) a;
 	int rc = wintest_launch_agent (j->path, (const char* const*) j->args.v, j->args.n, j->cwd,
-				       j->wait_ms, j->hook, &j->pid, &j->exit_code,
-				       &j->window_pid, &j->desc_pid);
+				       j->wait_ms, j->hook, j->debug, &j->pid, &j->exit_code,
+				       &j->window_pid, &j->desc_pid, &j->debug_rc);
+	if (rc == 3) {
+		//NOTE: debug:1 with no gdb anywhere: the launch failed outright,
+		//NOTE before the process existed (the plan's rule — never a silent
+		//NOTE un-debugged launch).
+		snprintf (j->text, sizeof j->text,
+			  "launch failed: debug:1 was asked for but no gdb was found "
+			  "(gdb.exe on PATH, " WINTEST_GDB_FALLBACK ", or --gdb=PATH)");
+		return -1;
+	}
 	if (rc < 0) {
 		snprintf (j->text, sizeof j->text, "launch failed: CreateProcess error %d", -rc);
 		return -1;
@@ -705,6 +716,21 @@ wintest_launch_run (void* a)
 		}
 	}
 
+	//NOTE: the debug:1 note on the reply: the session's fate goes here — the
+	//NOTE app runs normally either way, and the reader needs to know whether
+	//NOTE the debug tool has something to drive.
+	if (j->debug && j->debug_rc == 0 && rc != 2) {
+		strncat (j->text,
+			  "\nrunning under gdb (debug session); the app runs normally — "
+			  "use the debug tool to control it",
+			  sizeof j->text - strlen (j->text) - 1);
+	} else if (j->debug && j->debug_rc != 0 && rc != 2) {
+		strncat (j->text,
+			  "\ndebug session failed: the gdb attach did not complete — the app "
+			  "runs un-debugged (debug action:status for details)",
+			  sizeof j->text - strlen (j->text) - 1);
+	}
+
 	// List the desktop's windows for context.
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
 	ssize_t n = wintest_list_windows (wins, WINTEST_MAX_WINDOWS);
@@ -737,9 +763,11 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	    !get_str (tool, ucbr, "cwd", cwd, sizeof cwd, false))
 		return;
 
-	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 1, 0, 0, 0, 0, { 0 } };
+	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 1, 0, 0, 0, 0, 0, 0, { 0 } };
 	j.hook = get_i32 (tool, ucbr, "hook", 1);
 	if (j.hook == INT32_MIN) return;
+	j.debug = get_i32 (tool, ucbr, "debug", 0);
+	if (j.debug == INT32_MIN) return;
 	j.path = dup_str (path);
 	j.cwd = dup_str (cwd);
 	if ((path[0] && !j.path) || (cwd[0] && !j.cwd)) {
@@ -2291,6 +2319,331 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 }
 
+//
+//	debug (gdb MI)
+//
+
+//NOTE: the debug tool drives the gdb attached to a launched app (debug.c).
+//NOTE Like get_output it runs on the server thread and posts no agent job: a
+//NOTE wedged app must not be able to block debug control — gdb stays
+//NOTE responsive because mi-async is on, and every command wait is bounded.
+
+// Quote one argument the MI way: wrapped in double quotes, embedded quotes and
+// backslashes escaped (gdb's command lines use C-string quoting).
+static ssize_t
+dbg_quote (char* dst, size_t cap, const char* s)
+{
+	ssize_t n = snprintf (dst, cap, "\"");
+	if (n < 0 || (size_t) n >= cap) return -1;
+	for (const char* p = s; *p; p++) {
+		if ((size_t) n + 3 >= cap) return -1;
+		if (*p == '"' || *p == '\\')
+			n += snprintf (dst + n, cap - (size_t) n, "\\%c", *p);
+		else
+			n += snprintf (dst + n, cap - (size_t) n, "%c", *p);
+	}
+	if ((size_t) n + 2 >= cap) return -1;
+	n += snprintf (dst + n, cap - (size_t) n, "\"");
+	return n;
+}
+
+// The session for a pid the agent names: exact match first (the session is
+// keyed by the launch's root pid), then the live launch tree (a descendant pid
+// mapped to its root, the same shape as the output tools' resolution). 0 when
+// neither knows it.
+static DWORD
+debug_session_for (DWORD pid)
+{
+	if (wintest_debug_has (pid)) return pid;
+	DWORD root = wintest_output_root_for (pid);
+	if (root && wintest_debug_has (root)) return root;
+	return 0;
+}
+
+static void
+debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
+{
+	int32_t pid_i = 0;
+	if (mcpc_tool_get_tpropval_i32 (tool, "pid", &pid_i) != MCPC_EC_0 || pid_i <= 0) {
+		errf (ucbr, "'pid' is a required positive integer");
+		return;
+	}
+	DWORD pid = debug_session_for ((DWORD) pid_i);
+	if (!pid) {
+		errf (ucbr, "no debug session for pid=%d (launch it with debug:1)",
+		      (int) pid_i);
+		return;
+	}
+
+	//NOTE: the two families are exclusive, the same discipline as get_output's
+	//NOTE lines/bytes: a raw MI command line, or one action — never both, and
+	//NOTE never neither.
+	bool has_raw = mcpc_tool_has_tpropval (tool, "raw");
+	bool has_action = mcpc_tool_has_tpropval (tool, "action");
+	if (has_raw && has_action) {
+		errf (ucbr, "'raw' and 'action' cannot be combined (one MI command line, or "
+		      "one action)");
+		return;
+	}
+	if (!has_raw && !has_action) {
+		errf (ucbr, "'action' is required (or 'raw' for a raw MI command line)");
+		return;
+	}
+
+	int wait_ms = get_i32 (tool, ucbr, "wait_ms", 0);
+	if (wait_ms == INT32_MIN) return;
+	if (wait_ms < 0) wait_ms = 0;
+	if (wait_ms > 30000) wait_ms = 30000;
+	int timeout_ms = get_i32 (tool, ucbr, "timeout_ms", 5000);
+	if (timeout_ms == INT32_MIN) return;
+	if (timeout_ms < 100) timeout_ms = 100;
+	if (timeout_ms > 60000) timeout_ms = 60000;
+
+	char resp[16384];		//NOTE: the raw reply's cap, per the plan.
+	char events[4096];
+	char head[256];
+
+	if (has_raw) {
+		char raw[4096] = { 0 };
+		if (!get_str (tool, ucbr, "raw", raw, sizeof raw, true)) return;
+		if (!raw[0]) { errf (ucbr, "'raw' cannot be empty"); return; }
+		int rc = wintest_debug_exec (pid, raw, resp, sizeof resp, timeout_ms);
+		if (rc == -1) { errf (ucbr, "the debug session vanished"); return; }
+		if (rc == -2) {
+			errf (ucbr, "the command could not be written (gdb gone?)");
+			return;
+		}
+		if (rc == -3) {
+			snprintf (head, sizeof head,
+				  "no response within %d ms (the command may still land; "
+				  "its record rides the next call's events)\n", timeout_ms);
+			textf (ucbr, "%s", head);
+		} else {
+			snprintf (head, sizeof head, "pid=%u: %s\n", (unsigned) pid, resp);
+			textf (ucbr, "%s", head);
+		}
+		//NOTE: the async records drained so far ride along, capped.
+		size_t ne = wintest_debug_drain (pid, events, sizeof events);
+		if (ne) textf (ucbr, "events since the last call:\n%s", events);
+		return;
+	}
+
+	char action[64] = { 0 };
+	if (!get_str (tool, ucbr, "action", action, sizeof action, true)) return;
+
+	//NOTE: the actions that move the inferior and then stop: the stop is the
+	//NOTE result, so they wait for it by default (2 s) rather than answering
+	//NOTE "^running" and nothing else. continue waits only when asked.
+	int eff_wait = wait_ms;
+	if (!mcpc_tool_has_tpropval (tool, "wait_ms")
+	    && (!strcmp (action, "step") || !strcmp (action, "next")
+		|| !strcmp (action, "finish") || !strcmp (action, "interrupt")))
+		eff_wait = 2000;
+
+	if (!strcmp (action, "status")) {
+		struct wintest_debug_info info;
+		wintest_debug_info_get (pid, &info);
+		if (!info.have) { errf (ucbr, "the debug session vanished"); return; }
+		snprintf (head, sizeof head,
+			  "pid=%u state=%s gdb_pid=%u app_alive=%s gdb_alive=%s "
+			  "stops total=%llu since_last_call=%llu\n",
+			  (unsigned) pid, info.state, (unsigned) info.gdb_pid,
+			  info.app_alive ? "yes" : "no", info.gdb_alive ? "yes" : "no",
+			  (unsigned long long) info.stop_total,
+			  (unsigned long long) info.stop_seen);
+		textf (ucbr, "%s", head);
+		if (info.fail[0]) textf (ucbr, "why: %s\n", info.fail);
+		size_t ne = wintest_debug_drain (pid, events, sizeof events);
+		if (ne) textf (ucbr, "events since the last call:\n%s", events);
+		return;
+	}
+	if (!strcmp (action, "run")) {
+		//NOTE: gdb cannot restart an attached-and-exited program: the v1
+		//NOTE answer is the relaunch, per the plan.
+		struct wintest_debug_info info;
+		wintest_debug_info_get (pid, &info);
+		if (info.have && info.stop_total &&
+		    (!strcmp (info.state, "exited"))) {
+			textf (ucbr, "the inferior exited; relaunch with debug:1 "
+				  "(gdb cannot restart an attached program)");
+			return;
+		}
+		textf (ucbr, "the app is already running under gdb; use continue/step/next/"
+		      "finish/interrupt (or raw -exec-run is not available to an attached "
+		      "inferior)");
+		return;
+	}
+	if (!strcmp (action, "continue")) {
+		int rc = wintest_debug_exec (pid, "-exec-continue", resp, sizeof resp,
+					      timeout_ms);
+		if (rc) { errf (ucbr, "the continue did not complete (rc %d)", rc); return; }
+		if (eff_wait > 0) {
+			uint64_t stops = 0;
+			if (wintest_debug_wait_stop (pid, eff_wait, &stops))
+				snprintf (head, sizeof head,
+					  "continued; stopped (%llu stop(s) in %d ms)\n",
+					  (unsigned long long) stops, eff_wait);
+			else
+				snprintf (head, sizeof head,
+					  "continued; no stop within %d ms\n", eff_wait);
+			textf (ucbr, "%s", head);
+		} else {
+			textf (ucbr, "continued\n");
+		}
+		size_t ne = wintest_debug_drain (pid, events, sizeof events);
+		if (ne) textf (ucbr, "events since the last call:\n%s", events);
+		return;
+	}
+	if (!strcmp (action, "interrupt") || !strcmp (action, "step")
+	    || !strcmp (action, "next") || !strcmp (action, "finish")) {
+		const char* cmd = !strcmp (action, "interrupt") ? "-exec-interrupt"
+				: (!strcmp (action, "step") ? "-exec-step"
+				   : (!strcmp (action, "next") ? "-exec-next"
+				      : "-exec-finish"));
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		if (rc) { errf (ucbr, "the %s did not complete (rc %d)", action, rc); return; }
+		uint64_t stops = 0;
+		bool stopped = wintest_debug_wait_stop (pid, eff_wait, &stops);
+		snprintf (head, sizeof head, "%s: %s\n", action,
+			  stopped ? "stopped" : "no stop within the wait");
+		textf (ucbr, "%s", head);
+		size_t ne = wintest_debug_drain (pid, events, sizeof events);
+		if (ne) textf (ucbr, "events since the last call:\n%s", events);
+		return;
+	}
+	if (!strcmp (action, "backtrace")) {
+		int rc = wintest_debug_exec (pid, "-stack-list-frames", resp, sizeof resp,
+					      timeout_ms);
+		if (rc) { errf (ucbr, "the backtrace did not complete (rc %d)", rc); return; }
+		char fmt[4096];
+		if (wintest_debug_fmt ("frames", resp, fmt, sizeof fmt) <= 0) {
+			textf (ucbr, "no frames (the inferior may not be stopped)\n");
+			return;
+		}
+		textf (ucbr, "pid=%u backtrace:\n%s", (unsigned) pid, fmt);
+		return;
+	}
+	if (!strcmp (action, "print")) {
+		char expr[2048] = { 0 };
+		if (!get_str (tool, ucbr, "expr", expr, sizeof expr, true)) return;
+		if (!expr[0]) { errf (ucbr, "'expr' cannot be empty"); return; }
+		//NOTE: the prefix is 26 chars (no NUL copied); the quoted expr
+		//NOTE follows it in the same buffer.
+		static const char prefix[] = "-data-evaluate-expression ";
+		char cmd[2200];
+		if (dbg_quote (cmd + sizeof prefix - 1, sizeof cmd - (sizeof prefix - 1),
+			       expr) < 0) {
+			errf (ucbr, "'expr' is too long to quote");
+			return;
+		}
+		memcpy (cmd, prefix, sizeof prefix - 1);
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		if (rc) { errf (ucbr, "the print did not complete (rc %d)", rc); return; }
+		//NOTE: the value lives in the response's value="..." field.
+		char val[4096];
+		if (wintest_debug_field (resp, "value", val, sizeof val) >= 0)
+			textf (ucbr, "%s = %s\n", expr, val);
+		else
+			textf (ucbr, "%s: %s\n", expr, resp);
+		return;
+	}
+	if (!strcmp (action, "threads")) {
+		int rc = wintest_debug_exec (pid, "-thread-info", resp, sizeof resp,
+					      timeout_ms);
+		if (rc) { errf (ucbr, "the thread list did not complete (rc %d)", rc); return; }
+		char fmt[4096];
+		if (wintest_debug_fmt ("threads", resp, fmt, sizeof fmt) <= 0) {
+			textf (ucbr, "no threads reported\n");
+			return;
+		}
+		textf (ucbr, "pid=%u threads:\n%s", (unsigned) pid, fmt);
+		return;
+	}
+	if (!strcmp (action, "breakpoint")) {
+		bool has_where = mcpc_tool_has_tpropval (tool, "where");
+		bool has_bp = mcpc_tool_has_tpropval (tool, "bp");
+		if (has_where && has_bp) {
+			errf (ucbr, "'where' and 'bp' cannot be combined (set or clear)");
+			return;
+		}
+		if (has_where) {
+			char where[1024] = { 0 };
+			if (!get_str (tool, ucbr, "where", where, sizeof where, true)) return;
+			if (!where[0]) { errf (ucbr, "'where' cannot be empty"); return; }
+			char cmd[1100];
+			if (dbg_quote (cmd + 14, sizeof cmd - 14, where) < 0) {
+				errf (ucbr, "'where' is too long");
+				return;
+			}
+			memcpy (cmd, "-break-insert ", 14);
+			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+			if (rc) { errf (ucbr, "the breakpoint was not set (rc %d)", rc); return; }
+			textf (ucbr, "breakpoint set at %s\n", where);
+		} else if (has_bp) {
+			int32_t bp = get_i32 (tool, ucbr, "bp", 0);
+			if (bp == INT32_MIN) return;
+			if (bp < 1) { errf (ucbr, "'bp' must be a positive breakpoint number"); return; }
+			char cmd[32];
+			snprintf (cmd, sizeof cmd, "-break-delete %d", (int) bp);
+			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+			if (rc) { errf (ucbr, "the breakpoint was not cleared (rc %d)", rc); return; }
+			textf (ucbr, "breakpoint %d cleared\n", (int) bp);
+		} else {
+			int rc = wintest_debug_exec (pid, "-break-list", resp, sizeof resp,
+						      timeout_ms);
+			if (rc) { errf (ucbr, "the breakpoint list did not complete (rc %d)", rc); return; }
+			char fmt[4096];
+			if (wintest_debug_fmt ("breakpoints", resp, fmt, sizeof fmt) <= 0) {
+				textf (ucbr, "no breakpoints\n");
+				return;
+			}
+			textf (ucbr, "pid=%u breakpoints:\n%s", (unsigned) pid, fmt);
+		}
+		return;
+	}
+	if (!strcmp (action, "memory")) {
+		char addr[64] = { 0 };
+		if (!get_str (tool, ucbr, "addr", addr, sizeof addr, true)) return;
+		if (!addr[0]) { errf (ucbr, "'addr' cannot be empty"); return; }
+		int32_t length = get_i32 (tool, ucbr, "length", 64);
+		if (length == INT32_MIN) return;
+		if (length < 1) length = 1;
+		if (length > 4096) length = 4096;
+		char cmd[128];
+		snprintf (cmd, sizeof cmd, "-data-read-memory-bytes %s %d", addr, (int) length);
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		if (rc) { errf (ucbr, "the memory read did not complete (rc %d)", rc); return; }
+		char fmt[8192];
+		if (wintest_debug_fmt ("memory", resp, fmt, sizeof fmt) <= 0) {
+			textf (ucbr, "no memory reported\n");
+			return;
+		}
+		textf (ucbr, "pid=%u memory at %s (%d bytes%s):\n%s", (unsigned) pid, addr,
+		      (int) length, length == 4096 ? ", capped" : "", fmt);
+		return;
+	}
+	if (!strcmp (action, "detach")) {
+		if (wintest_debug_detach_pid (pid)) {
+			errf (ucbr, "the debug session vanished");
+			return;
+		}
+		textf (ucbr, "detached: the app runs on, un-debugged (every other tool keeps "
+		      "working against it)\n");
+		return;
+	}
+	if (!strcmp (action, "kill")) {
+		//NOTE: the console kill (set confirm off at spawn means no prompt):
+		//NOTE gdb terminates the inferior, then the session is dropped.
+		wintest_debug_exec (pid, "kill", resp, sizeof resp, 2000);
+		wintest_debug_detach_pid (pid);
+		textf (ucbr, "killed: the inferior exited and the session is dropped\n");
+		return;
+	}
+	errf (ucbr, "unknown action '%s' (status, run, continue, interrupt, step, next, "
+	      "finish, backtrace, print, breakpoint, threads, memory, detach, kill — or "
+	      "'raw' for any other MI command)", action);
+}
+
 static void
 list_outputs_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
@@ -3101,6 +3454,11 @@ static const struct wintest_tprop launch_props[] = {
 		      "— for an app that does not like being hooked, or needs none of it; the "
 		      "message path drives it as before. A 32-bit target is skipped either way, "
 		      "since the hook DLL is 64-bit. describe_window says which it is."),
+	P_IO ("debug", "Launch under gdb (default 0: off). 1 resumes the app on its normal "
+		      "schedule, then gdb attaches to the running process and continues it — the "
+		      "app keeps its real pid and every other tool keeps working against it; the "
+		      "debug tool drives gdb from there. A debug launch with no gdb found fails "
+		      "outright (--gdb=PATH on the server picks the binary)."),
 };
 
 static const struct wintest_tprop shot_props[] = {
@@ -3243,6 +3601,29 @@ static const struct wintest_tprop grep_props[] = {
 	P_IO ("count", "Scan this many lines (default: to the end)."),
 	P_IO ("max_lines", "Cap on matches returned (default 256, max 256); the reply says "
 			   "when more were left."),
+};
+
+static const struct wintest_tprop debug_props[] = {
+	P_I ("pid", "Any pid of the app's (resolved through the launch tree, like get_output's)."),
+	P_SO ("action", "One of: status, run, continue, interrupt, step (into), next (over), "
+		      "finish, backtrace, print, breakpoint, threads, memory, detach, kill. "
+		      "Mutually exclusive with 'raw'."),
+	P_SO ("expr", "print: the C expression to evaluate (gdb's -data-evaluate-expression)."),
+	P_SO ("where", "breakpoint: function name or file:line to break at (-break-insert). "
+		       "Absent with 'bp' lists the breakpoints; 'where' clears none."),
+	P_IO ("bp", "breakpoint: the breakpoint number to clear (-break-delete)."),
+	P_SO ("addr", "memory: the address to read from (hex, e.g. \"0x7ff61a2b0000\")."),
+	P_IO ("length", "memory: bytes to read (default 64, max 4096)."),
+	P_IO ("wait_ms", "Milliseconds to wait for the next stop after continue (default 0: "
+		      "return immediately with the buffered events). step/next/finish/"
+		      "interrupt wait 2000 by default — their stop IS the result."),
+	P_SO ("raw", "One raw MI command line (console-style or -prefixed), e.g. \"show "
+		     "version\" or \"-data-read-memory-bytes 0x7ff61a2b0000 16\". wintest "
+		     "assigns the token; the reply is the raw record plus the async records "
+		     "drained so far. Mutually exclusive with 'action'."),
+	P_IO ("timeout_ms", "Raw command's response bound (default 5000, max 60000); on "
+			   "timeout the command may still land and its record rides the next "
+			   "call's events."),
 };
 
 static const struct wintest_tprop wait_props[] = {
@@ -3410,6 +3791,19 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "reads: get_output's peek reports per-stream counts for change detection; "
 	  "next_offset is the stable anchor (line numbers shift when bytes are evicted).",
 	  grep_output_call, grep_props),
+	T ("debug",
+	  "Drive the gdb attached to an app launched with debug:1 (attach model: the app "
+	  "keeps its real pid and every other tool keeps working against it). Action "
+	  "surface: status (state + stop counters), continue (+wait_ms for the next "
+	  "stop), interrupt, step/next/finish (source-level stepping; stepi via raw), "
+	  "backtrace, print (C expression), breakpoint set/clear/list, threads, memory "
+	  "(read), detach (the app runs on, un-debugged), kill. raw passes one MI command "
+	  "line through (wintest assigns the token) — the escape hatch for everything "
+	  "outside the core set (registers, watchpoints, set options, disassemble, "
+	  "catch...). Replies lead with the events drained since the last call "
+	  "(breakpoint hits, signals, gdb's console text; library/thread churn filtered) "
+	  "and carry the stop counters, seq-style.",
+	  debug_call, debug_props),
 	T ("list_outputs",
 	  "List every app whose stdout/stderr wintest has captured this session — pid, "
 	  "exe, running state, clear counter (seq) and per-stream line/byte counts — so "

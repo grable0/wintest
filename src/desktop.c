@@ -1577,10 +1577,14 @@ struct wintest_launch_args {
 	const char* cwd;
 	int wait_ms;
 	int hook;			// inject the input hook (see hook/wintest_hook.h)
+	int debug;			// launch under gdb (debug.c): resume-then-attach
 	DWORD pid;
 	DWORD exit_code;		// when the child exited before showing a window
 	DWORD window_pid;		// the pid whose window ended the wait (0 before one)
 	DWORD desc_pid;			// first live process the child spawned, if any
+	int debug_rc;			// wintest_debug_start's result (0 = attached,
+					// -1 no gdb, -2 the attach failed; the app
+					// runs un-debugged on -2)
 };
 
 // Quote one command-line token the CreateProcess way: always quoted when it
@@ -1714,6 +1718,20 @@ static int
 wintest_launch_job (void* arg)
 {
 	struct wintest_launch_args* la = (struct wintest_launch_args*) arg;
+
+	//NOTE: a debug:1 launch probes gdb BEFORE the process exists: a missing
+	//NOTE gdb fails the launch outright rather than silently running the app
+	//NOTE un-debugged (the plan's rule). The probe is resolution only — no
+	//NOTE process is touched here.
+	if (la->debug) {
+		char gdb[512];
+		if (!wintest_debug_probe_gdb (gdb, sizeof gdb)) {
+			la->debug_rc = -1;
+			fprintf (stderr, "wintest: debug: launch asked for gdb but none "
+				 "was found (PATH, " WINTEST_GDB_FALLBACK ", or --gdb=)\n");
+			return 3;
+		}
+	}
 
 	// Build the command line, then its UTF-16 form for CreateProcessW.
 	wchar_t* wcmd = wintest_launch_cmdline (la->path, la->args, la->nargs);
@@ -1882,6 +1900,17 @@ wintest_launch_job (void* arg)
 	ResumeThread (pi.hThread);
 	CloseHandle (pi.hThread);
 
+	//NOTE: debug:1 from here: gdb attaches to the running process and the
+	//NOTE app is continued (resume-then-attach — see debug.c's header for why
+	//NOTE not attach-while-suspended). This blocks the launch job for the
+	//NOTE attach handshake (bounded, ~a second in the common case); the window
+	//NOTE wait below runs unchanged alongside it. An attach failure is NOT a
+	//NOTE launch failure: the app keeps running un-debugged and debug_rc says
+	//NOTE so for the reply. gdb joins the launch job (a handle of its own) so
+	//NOTE the server's death takes it too.
+	if (la->debug)
+		la->debug_rc = wintest_debug_start (pi.dwProcessId, ljob);
+
 	// Poll for the first visible window of the child OR of any process in its job —
 	// the launcher, bootstrapper, IFEO shim and Store-stub pattern, where the
 	// created process shows its window through a child, however many levels down. A
@@ -1981,15 +2010,17 @@ wintest_launch_job (void* arg)
 
 int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
-		      int wait_ms, int hook, DWORD* pid_out, DWORD* exit_code_out,
-		      DWORD* window_pid_out, DWORD* desc_pid_out)
+		      int wait_ms, int hook, int debug, DWORD* pid_out, DWORD* exit_code_out,
+		      DWORD* window_pid_out, DWORD* desc_pid_out, int* debug_rc_out)
 {
-	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, hook, 0, 0, 0, 0 };
+	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, hook, debug,
+					  0, 0, 0, 0, 0 };
 	int rc = wintest_launch_job (&la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
 	if (window_pid_out) *window_pid_out = la.window_pid;
 	if (desc_pid_out) *desc_pid_out = la.desc_pid;
+	if (debug_rc_out) *debug_rc_out = la.debug_rc;
 	return rc;
 }
 
@@ -2001,6 +2032,12 @@ wintest_launch_agent (const char* path, const char* const* args, size_t nargs, c
 static void
 wintest_pid_close (DWORD pid)
 {
+	//NOTE: the debug session goes first, if there is one: a clean console
+	//NOTE detach before the app is closed, so gdb lets go of the inferior
+	//NOTE instead of watching it get terminated from under it. The terminate
+	//NOTE in wintest_debug_detach_pid is the guarantee; this is the courtesy.
+	wintest_debug_detach_pid (pid);
+
 	// WM_CLOSE to every shown window of the pid first, so apps can save.
 	static struct wintest_window wins[WINTEST_MAX_WINDOWS];
 	struct wintest_enum_ctx ctx = { 0 };
@@ -2051,6 +2088,10 @@ wintest_desktop_cleanup (void)
 	//NOTE: the captured output goes too: the server is done, and its rings die
 	//NOTE with it (output.c keeps them only to outlive an app, not a server).
 	wintest_output_detach_all ();
+	//NOTE: the debug sessions with them: every gdb is terminated (the plan's
+	//NOTE teardown rule — no gdb.exe outlives the server), whether or not its
+	//NOTE app was closed cleanly above.
+	wintest_debug_detach_all ();
 	if (wintest_desktop) {
 		CloseDesktop (wintest_desktop);
 		wintest_desktop = NULL;

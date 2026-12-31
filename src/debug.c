@@ -44,12 +44,6 @@
 //	config
 //
 
-// The gdb fallback path when neither --gdb= nor PATH names one. w64devkit's
-// default install location; present on this machine's box (gdb 17.2).
-#ifndef WINTEST_GDB_FALLBACK
-	#define WINTEST_GDB_FALLBACK	"C:\\w64devkit\\bin\\gdb.exe"
-#endif
-
 // The event ring's cap: async records (stops, thread/library churn, console
 // text) kept per session. At the cap the oldest is dropped and counted, the
 // way output.c's rings do.
@@ -530,6 +524,175 @@ wdebug_is_noise (const char* body)
 	return false;
 }
 
+// Extract the inner text of the `nth` (0-based) `key={...}` tuple of a record
+// body into dst (NUL-terminated, truncated at cap - 1). gdb's frame/bkpt/
+// thread tuples carry no nested braces, so the matching '}' is the first one.
+// The key must stand alone and be followed by "={": "thread" must not match
+// "threads={". Returns the inner length, or -1 when there is no such tuple.
+// Pure.
+static ssize_t
+wdebug_tuple (const char* body, const char* key, size_t nth, char* dst, size_t cap)
+{
+	if (!dst || !cap) return -1;
+	const char* p = body;
+	size_t klen = strlen (key);
+	size_t found = 0;
+	while ((p = strstr (p, key)) != NULL) {
+		const char* after = p + klen;
+		bool left_ok = (p == body)
+			       || (!isalnum ((unsigned char) p[-1]) && p[-1] != '_');
+		if (left_ok && after[0] == '=' && after[1] == '{') {
+			if (found++ == nth) {
+				const char* e = strchr (after + 2, '}');
+				if (!e) return -1;
+				size_t len = (size_t) (e - after - 2);
+				if (len >= cap) len = cap - 1;
+				memcpy (dst, after + 2, len);
+				dst[len] = '\0';
+				return (ssize_t) len;
+			}
+		}
+		p += klen;
+	}
+	return -1;
+}
+
+// The frame cap of the backtrace formatter: a deep stack is noise, the top
+// frames are what the agent steers by.
+#define WDEBUG_FMT_FRAMES	32
+#define WDEBUG_FMT_THREADS	64
+
+// Format a -stack-list-frames response's body into "#N func (file:line)"
+// lines. Pure over the body; returns the chars written.
+static size_t
+wdebug_fmt_frames (const char* body, char* out, size_t cap)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < WDEBUG_FMT_FRAMES; i++) {
+		char tup[384];
+		if (wdebug_tuple (body, "frame", i, tup, sizeof tup) < 0) break;
+		char func[128] = { 0 }, file[160] = { 0 }, line[24] = { 0 };
+		wdebug_field (tup, "func", func, sizeof func);
+		wdebug_field (tup, "file", file, sizeof file);
+		wdebug_field (tup, "line", line, sizeof line);
+		int k = snprintf (out + o, cap - o, "#%llu %s", (unsigned long long) i,
+				   func[0] ? func : "?");
+		if (k < 0 || (size_t) k >= cap - o) break;
+		o += (size_t) k;
+		if (file[0]) {
+			k = snprintf (out + o, cap - o, " (%s%s%s)", file,
+				      line[0] ? ":" : "", line);
+			if (k < 0 || (size_t) k >= cap - o) break;
+			o += (size_t) k;
+		}
+		if (o + 1 >= cap) break;
+		out[o++] = '\n';
+	}
+	return o;
+}
+
+// Format a -thread-info response's body into "thread <id> (<state>)" lines.
+// Pure; returns the chars written.
+static size_t
+wdebug_fmt_threads (const char* body, char* out, size_t cap)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < WDEBUG_FMT_THREADS; i++) {
+		char tup[256];
+		if (wdebug_tuple (body, "thread", i, tup, sizeof tup) < 0) break;
+		char id[32] = { 0 }, state[32] = { 0 };
+		wdebug_field (tup, "id", id, sizeof id);
+		wdebug_field (tup, "state", state, sizeof state);
+		int k = snprintf (out + o, cap - o, "thread %s%s%s%s",
+				   id[0] ? id : "?",
+				   state[0] ? " (" : "", state, state[0] ? ")" : "");
+		if (k < 0 || (size_t) k >= cap - o) break;
+		o += (size_t) k;
+		if (o + 1 >= cap) break;
+		out[o++] = '\n';
+	}
+	return o;
+}
+
+// Format a -break-list response's body into "#N <en|dis> at <func> (file:line)"
+// lines. Pure; returns the chars written.
+static size_t
+wdebug_fmt_breakpoints (const char* body, char* out, size_t cap)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < WDEBUG_FMT_FRAMES; i++) {
+		char tup[384];
+		if (wdebug_tuple (body, "bkpt", i, tup, sizeof tup) < 0) break;
+		char num[24] = { 0 }, enabled[8] = { 0 };
+		char func[128] = { 0 }, file[160] = { 0 }, line[24] = { 0 };
+		wdebug_field (tup, "number", num, sizeof num);
+		wdebug_field (tup, "enabled", enabled, sizeof enabled);
+		wdebug_field (tup, "func", func, sizeof func);
+		wdebug_field (tup, "file", file, sizeof file);
+		wdebug_field (tup, "line", line, sizeof line);
+		int k = snprintf (out + o, cap - o, "#%s %s at %s",
+				   num[0] ? num : "?",
+				   enabled[0] && enabled[0] == 'n' ? "disabled" : "enabled",
+				   func[0] ? func : (file[0] ? file : "?"));
+		if (k < 0 || (size_t) k >= cap - o) break;
+		o += (size_t) k;
+		if (file[0] && func[0]) {
+			k = snprintf (out + o, cap - o, " (%s%s%s)", file,
+				      line[0] ? ":" : "", line);
+			if (k < 0 || (size_t) k >= cap - o) break;
+			o += (size_t) k;
+		}
+		if (o + 1 >= cap) break;
+		out[o++] = '\n';
+	}
+	return o;
+}
+
+// Format a -data-read-memory-bytes response's body: the address range, the
+// bytes as hex, and gdb's own ASCII rendering. Pure; returns the chars
+// written.
+static size_t
+wdebug_fmt_memory (const char* body, char* out, size_t cap)
+{
+	char beg[32] = { 0 }, end[32] = { 0 };
+	wdebug_field (body, "beg", beg, sizeof beg);
+	wdebug_field (body, "end", end, sizeof end);
+	size_t o = 0;
+	int k = snprintf (out + o, cap - o, "%s - %s",
+			  beg[0] ? beg : "?", end[0] ? end : "?");
+	if (k < 0 || (size_t) k >= cap - o) return o;
+	o += (size_t) k;
+	if (o + 1 < cap) out[o++] = '\n';
+	//NOTE: the contents are [["<hex bytes>","<ascii>"]]: the first quoted
+	//NOTE string after `contents=[[` is the hex, the second the ASCII.
+	const char* p = strstr (body, "contents=");
+	if (!p) return o;
+	p = strchr (p, '"');
+	if (!p) return o;
+	p++;
+	const char* e = strchr (p, '"');
+	if (!e) return o;
+	size_t len = (size_t) (e - p);
+	if (o + len + 2 >= cap) len = cap - o - 2;
+	memcpy (out + o, p, len);
+	o += len;
+	if (o + 1 < cap) out[o++] = '\n';
+	//NOTE: the ASCII rendering follows the hex string's closing quote and a
+	//NOTE comma: `","<ascii>"`.
+	p = strchr (e + 1, '"');
+	if (p) {
+		p++;
+		e = strchr (p, '"');
+		if (e) {
+			len = (size_t) (e - p);
+			if (o + len + 2 >= cap) len = cap - o - 2;
+			memcpy (out + o, p, len);
+			o += len;
+		}
+	}
+	return o;
+}
+
 // One record from the stream: feed the pending command's slot when its token
 // matches, else classify it as an async record (state moves, event ring).
 // Runs on the reader thread; the lock is held only for bounded copies.
@@ -699,6 +862,24 @@ bool
 wintest_debug_probe_gdb (char* out, size_t cap)
 {
 	return wdebug_find (out, cap);
+}
+
+int
+wintest_debug_fmt (const char* what, const char* body, char* out, size_t cap)
+{
+	if (!what || !body || !out || !cap) return -1;
+	out[0] = '\0';
+	if (!strcmp (what, "frames")) return (int) wdebug_fmt_frames (body, out, cap);
+	if (!strcmp (what, "threads")) return (int) wdebug_fmt_threads (body, out, cap);
+	if (!strcmp (what, "breakpoints")) return (int) wdebug_fmt_breakpoints (body, out, cap);
+	if (!strcmp (what, "memory")) return (int) wdebug_fmt_memory (body, out, cap);
+	return -1;
+}
+
+ssize_t
+wintest_debug_field (const char* body, const char* key, char* dst, size_t cap)
+{
+	return wdebug_field (body, key, dst, cap);
 }
 
 // The entry for pid, or NULL. The caller holds the lock. Slots are never

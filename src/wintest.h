@@ -551,6 +551,13 @@ extern bool wintest_output_has (DWORD pid);
 //	CREATE_SUSPENDED process is broken on this stack, and gdb running the app
 //	itself would move every pid the session knows.
 
+// The gdb fallback path when neither --gdb= nor PATH names one. w64devkit's
+// default install location; present on this machine's box (gdb 17.2). The
+// launch's "no gdb" message quotes it too, so it lives here, not in debug.c.
+#ifndef WINTEST_GDB_FALLBACK
+	#define WINTEST_GDB_FALLBACK	"C:\\w64devkit\\bin\\gdb.exe"
+#endif
+
 // The session table's cap: debugged apps are the exception, not the rule.
 #ifndef WINTEST_MAX_DEBUG
 	#define WINTEST_MAX_DEBUG	32
@@ -565,6 +572,19 @@ extern void wintest_debug_set_gdb (const char* path);
 // so a debug:1 launch with no gdb fails outright instead of silently running
 // un-debugged.
 extern bool wintest_debug_probe_gdb (char* out, size_t cap);
+
+// Format one MI response record's body (a -stack-list-frames / -thread-info /
+// -break-list / -data-read-memory-bytes answer) into a report: what is one of
+// "frames", "threads", "breakpoints", "memory". 0 with the text in out, -1
+// for an unknown what or an empty body. The tool layer's formatting half; the
+// formatters themselves are pure and unit-tested.
+extern int wintest_debug_fmt (const char* what, const char* body, char* out, size_t cap);
+
+// Pull key="value" (unescaped) out of an MI record body: the tool layer reads
+// the print action's value= field through here. The chars written, or -1 when
+// the key is not in the body.
+extern ssize_t wintest_debug_field (const char* body, const char* key, char* dst,
+				    size_t cap);
 
 // One session's state for the status reply and the launch note.
 struct wintest_debug_info {
@@ -665,8 +685,9 @@ extern bool wintest_window_shows (HWND hwnd);
 //NOTE thread (inside its own job), and the job queue is single-slot, so a
 //NOTE second hop would only deadlock-fail.
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
-				 const char* cwd, int wait_ms, int hook, DWORD* pid_out,
-				 DWORD* exit_code_out, DWORD* window_pid_out, DWORD* desc_pid_out);
+				 const char* cwd, int wait_ms, int hook, int debug,
+				 DWORD* pid_out, DWORD* exit_code_out, DWORD* window_pid_out,
+				 DWORD* desc_pid_out, int* debug_rc_out);
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).
