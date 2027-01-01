@@ -382,18 +382,30 @@ release:
 #NOTE notices for full attribution: mcpc's as LICENSE.mcpc and the mjson
 #NOTE module's Cesanta notice as LICENSE.mcpc.mjson (they live in mcpc/license/,
 #NOTE not at mcpc/LICENSE; mcpc is linked statically, so its MIT terms ship with
-#NOTE it). The source one is a git archive of HEAD — exactly what is committed,
-#NOTE so an uncommitted edit ships in neither package until it is committed.
-#NOTE Both are plain .tgz tagged _win64 because the binaries are Windows x64
-#NOTE and _src for the tree; git gzips the source one itself, the binaries one
-#NOTE with the recipe shell's own tar — BusyBox's gzips fine. Staging is
-#NOTE removed and rebuilt every time, so neither package carries a stale file.
+#NOTE it). The source one is a git archive of the v$(VERSION) tag. Packaging is
+#NOTE a release act, so package-guard runs first and refuses unless the tree
+#NOTE matches HEAD and HEAD carries that tag: the binaries are built from the
+#NOTE tree and the source ships from the tag, and without the gate the two
+#NOTE could disagree. Both are plain .tgz tagged _win64 because the binaries
+#NOTE are Windows x64 and _src for the tree; git gzips the source one itself,
+#NOTE the binaries one with the recipe shell's own tar — BusyBox's gzips fine.
+#NOTE Staging is rebuilt every time, so neither package carries a stale file.
 PKG_DIR := dist
 PKG_TGZ := $(PKG_DIR)/wintest-$(VERSION)_win64.tgz
 PKG_SRCDIR := $(PKG_DIR)/wintest-$(VERSION)_src
 PKG_SRCTGZ := $(PKG_DIR)/wintest-$(VERSION)_src.tgz
 
-package: release
+#NOTE: the gate, as a prerequisite so a failed check costs no build: uncommitted
+#NOTE changes to tracked files (untracked files are none of the packages'
+#NOTE business), then HEAD not tagged exactly v$(VERSION).
+.PHONY: package-guard
+package-guard:
+	@test -z "$$(git status --porcelain --untracked-files=no)" || { \
+		echo "package: working tree differs from HEAD — commit first" >&2; exit 1; }
+	@test "$$(git describe --exact-match --tags 2>/dev/null)" = "v$(VERSION)" || { \
+		echo "package: HEAD is not tagged v$(VERSION) — tag the release commit: git tag -a v$(VERSION)" >&2; exit 1; }
+
+package: package-guard release
 	@rm -rf $(PKG_DIR)/wintest-$(VERSION) $(PKG_TGZ)
 	@mkdir -p $(PKG_DIR)/wintest-$(VERSION)
 	cp $(BIN) $(HOOK_DLL) README.md LICENSE VERSION $(PKG_DIR)/wintest-$(VERSION)/
@@ -401,7 +413,7 @@ package: release
 	cp $(MCPC_ROOT)/license/LICENSE-mjson.txt $(PKG_DIR)/wintest-$(VERSION)/LICENSE.mcpc.mjson
 	cd $(PKG_DIR) && tar -czf $(notdir $(PKG_TGZ)) wintest-$(VERSION)
 	@rm -rf $(PKG_SRCDIR) $(PKG_SRCTGZ)
-	git archive --format=tgz --prefix=$(notdir $(PKG_SRCDIR))/ -o $(PKG_SRCTGZ) HEAD
+	git archive --format=tgz --prefix=$(notdir $(PKG_SRCDIR))/ -o $(PKG_SRCTGZ) v$(VERSION)
 	@ls -la $(PKG_TGZ) $(PKG_SRCTGZ)
 
 #NOTE: the build-flag benchmark: this one probe, compiled three ways — natural
@@ -470,7 +482,7 @@ help:
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
 	@echo "  release  size-optimized rebuild of $(BIN) and $(HOOK_DLL)"
-	@echo "  package  release binaries and the source tree, packed as dist/wintest-$(VERSION)_win64.tgz and _src.tgz"
+	@echo "  package  release binaries and the v$(VERSION)-tagged source, packed as dist/wintest-$(VERSION)_win64.tgz and _src.tgz"
 	@echo "  bench    build-flag benchmark: alignment and -Os, measured on this box"
 	@echo "  clean    remove objects and binaries"
 	@echo "  help     this message"
@@ -483,4 +495,4 @@ help:
 -include $(DEP) $(wildcard obj/tst/*.d)
 
 .PHONY: all test smoke smoke-input smoke-hook smoke-dialogs hook poll anim pad gfx vpad msglog \
-	hangwin dialogs huewin echo crash release package bench clean help
+	hangwin dialogs huewin echo crash release package package-guard bench clean help
