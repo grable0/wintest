@@ -1,10 +1,8 @@
 // wintest audio muting: every app wintest launches is muted at the OS audio
-// subsystem, so a game or media app on the private desktop cannot make sound on
-// the user's speakers. This is neither a hook surface nor an MCP tool: a
-// background watcher thread enumerates the render endpoints' audio sessions,
-// matches each session's process against the pids of the launched apps, and
-// mutes the matches. It re-sweeps on an interval, so audio that begins later is
-// muted too — sessions are created lazily, when an app first plays.
+// subsystem so a game or media app cannot make sound on the user's speakers. Not
+// a hook surface or an MCP tool: a background watcher enumerates the render
+// endpoints' audio sessions, mutes each whose pid is a launched app, and re-sweeps
+// on an interval — sessions are created lazily, when an app first plays.
 //
 //NOTE: the mechanism is Core Audio's per-session volume. An audio session object
 //NOTE QIs to ISimpleAudioVolume, whose SetMute mutes that one session; the same

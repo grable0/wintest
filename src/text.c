@@ -34,11 +34,9 @@ wintest_com_init (void)
 	if (wintest_com_ready) return;
 	HRESULT hr = CoInitializeEx (NULL, COINIT_APARTMENTTHREADED);
 	if (FAILED (hr) && hr != RPC_E_CHANGED_MODE) {
-		//NOTE: the apartment is not up: UIA cannot be created, but the flag
-		//NOTE is left alone so a later call can try again. Setting it here
-		//NOTE (as it used to be) turned one failed init into "UIA is off for
-		//NOTE: the rest of the session", including when the failure was a
-		//NOTE transient the next call would not have met.
+		//NOTE: the apartment is not up: UIA cannot be created, but the flag is
+		//NOTE: left alone so a later call can try again — a transient failure
+		//NOTE: must not turn UIA off for the rest of the session.
 		return;
 	}
 	hr = CoCreateInstance (&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation,
@@ -114,10 +112,8 @@ wintest_child_cb (HWND hwnd, LPARAM lp)
 	wintest_window_class_utf8 (hwnd, cls, sizeof cls);
 
 	//NOTE: WM_GETTEXT to another process can hang on a wedged app; bound it.
-	//NOTE: the W entry point reads the control's text whole — the ANSI version
-	//NOTE: this replaces narrowed every non-ANSI character to '?', and reading
-	//NOTE: those bytes back as UTF-16 garbled the labels into CJK mojibake.
-	//NOTE: The wide buffer converted to UTF-8 below carries every name exactly.
+	//NOTE: The W entry point reads the control's text whole — the ANSI one
+	//NOTE: narrows every non-ANSI character to '?'.
 	wchar_t wtext[1024];
 	char text[1024] = { 0 };
 	DWORD_PTR result = 0;
@@ -419,14 +415,10 @@ wintest_bstr (const char* s)
 
 
 //NOTE: does this element answer GetCurrentPattern for the named action? Apps
-//NOTE: pair a label with its control under one UIA Name (charmap: a text and
-//NOTE: an edit both named "Search for :"), so a name-based action picks the
-//NOTE: first same-named hit the pattern can actually act on.
-//NOTE: an unknown name answers false — see wintest_uia_action, which refuses a
-//NOTE: name outside the vocabulary before it ever gets here. Returning true for
-//NOTE: anything unrecognised used to send a typo to the element, where the
-//NOTE: dispatch chain found no branch for it and reported a failure with an
-//NOTE: HRESULT that said success.
+//NOTE: pair a label with its control under one UIA Name (charmap: a text and an
+//NOTE: edit both named "Search for :"), so a name-based action picks the first
+//NOTE: same-named hit the pattern can act on. An unknown name answers false —
+//NOTE: wintest_uia_action refuses one outside the vocabulary before it gets here.
 static bool
 wintest_elem_has_pattern (IUIAutomationElement* el, const char* pattern)
 {
@@ -658,10 +650,8 @@ wintest_uia_action (HWND hwnd, const char* pattern, const char* name, const char
 		acted = true;
 	}
 
-	//NOTE: nothing was performed on the element (no such pattern on it, or a
-	//NOTE query that came back S_OK with no interface): the HRESULT is not a
-	//NOTE verdict, so make it one rather than report success for a call that
-	//NOTE did nothing.
+	//NOTE: nothing was performed, so the HRESULT is not a verdict — make it one
+	//NOTE: rather than report success for a call that did nothing.
 	if (!acted && SUCCEEDED (hr)) hr = E_NOTIMPL;
 
 	n = wintest_append (out, cap, n, "uia_action %s on \"%s\" (%s): %s, hr=0x%08lx\n",

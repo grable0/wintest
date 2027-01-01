@@ -81,10 +81,8 @@ wintest_key_lookup (const char* name, bool* unicode)
 	// Single letters and digits go through WM_CHAR so layout and shift state
 	// cannot corrupt them.
 	if (!name[1]) {
-		//NOTE: the case is kept: "A" types A. Lowering here used to make
-		//NOTE press_keys ["A"] type "a" — the one thing the agent could not
-		//NOTE say with this tool — while the lowering it wanted (recognising
-		//NOTE a letter whatever its case) needs only the test below.
+		//NOTE: the case is kept: "A" types A. Recognising a letter whatever its
+		//NOTE: case needs only the tolower test below, not lowering the value.
 		char c = name[0];
 		char lo = (char) tolower ((unsigned char) c);
 		if ((lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9')) {
@@ -107,15 +105,11 @@ wintest_key_lookup (const char* name, bool* unicode)
 static int
 wintest_post (HWND target, UINT msg, WPARAM w, LPARAM l, const char* what)
 {
-	//NOTE: PostMessageW spelled out, because the bare PostMessage is the *ANSI*
-	//NOTE: entry point here (the build does not define UNICODE) and the ANSI one
-	//NOTE: narrows the wParam of a character message to a single byte: posting
-	//NOTE: WM_CHAR 0x4E2D arrived as 0x002D, and an emoji's two halves as their
-	//NOTE: low bytes, so type_text typed "-" and "=" for 中 and a smiley (measured
-	//NOTE: with smoke/msglog, and with a same-process probe that posted the same
-	//NOTE: value through both entry points). Every other message id, and lParam,
-	//NOTE: come through whole — a WM_MOUSEWHEEL's delta and a pointer lParam are
-	//NOTE: untouched — so only typed text above U+00FF was affected.
+	//NOTE: PostMessageW spelled out: the build does not define UNICODE, so the
+	//NOTE: bare PostMessage is the *ANSI* entry point and narrows the wParam of a
+	//NOTE: character message to one byte (WM_CHAR 0x4E2D arrived as 0x002D). Every
+	//NOTE: other id and lParam come through whole — only typed text above U+00FF
+	//NOTE: was hit.
 	if (!PostMessageW (target, msg, w, l)) {
 		//NOTE: input can destroy its own target: Enter on a dialog's default
 		//NOTE: button, a click on Close. The messages already delivered had
@@ -296,10 +290,8 @@ static int
 wintest_post_char (HWND target, wchar_t ch)
 {
 	//NOTE: the lParam a TranslateMessage-produced WM_CHAR carries: repeat 1 and
-	//NOTE: the scan code of the key that made the character. Posting lParam 1
-	//NOTE: left the scan code 0, which an app reading it sees as "no key"
-	//NOTE: (measured with smoke/msglog: a translated WM_CHAR arrived with
-	//NOTE: scan=0x1E and ours with scan=0x00).
+	//NOTE: the scan code of the key that made it. Posting lParam 1 left scan 0,
+	//NOTE: which an app reading it sees as "no key".
 	WORD vk = (WORD) VkKeyScanExW (ch, GetKeyboardLayout (0)) & 0xFF;
 	DWORD scan = vk && vk != 0xFF ? MapVirtualKey (vk, MAPVK_VK_TO_VSC) : 0;
 	return wintest_post (target, WM_CHAR, (WPARAM) ch,
@@ -314,13 +306,12 @@ wintest_post_key (HWND target, WORD vk, bool down)
 			     down ? "WM_KEYDOWN" : "WM_KEYUP");
 }
 
-//NOTE: a typed character is posted as WM_CHAR alone, and that is deliberate: the
-//NOTE target translates its own WM_KEYDOWN, so posting the key as well makes
-//NOTE every character arrive twice (measured 2026-12-23 with smoke/msglog:
-//NOTE type_text "ab" put "aabb" in the edit). The character stands for the key
-//NOTE here, and the keys that have no character — arrows, function keys,
-//NOTE Home/End — go as WM_KEYDOWN/WM_KEYUP pairs through wintest_post_key. What
-//NOTE that costs is the key state, which the file header's LIMITATION covers.
+//NOTE: a typed character is posted as WM_CHAR alone, deliberately: the target
+//NOTE: translates its own WM_KEYDOWN, so posting the key too doubles every
+//NOTE: character (measured: type_text "ab" put "aabb" in the edit). Keys with no
+//NOTE: character — arrows, function keys, Home/End — go as WM_KEYDOWN/UP pairs
+//NOTE: through wintest_post_key. What that costs is the key state, which the
+//NOTE: file header's LIMITATION covers.
 
 
 //
@@ -373,8 +364,7 @@ wintest_button_edges (WPARAM mk, bool down)
 
 // Is (screen) inside hwnd's client area? The frame — title bar, caption
 // buttons, borders — is outside it, and those points are not control clicks: a
-// client WM_LBUTTONDOWN at negative coordinates is a click on nothing, which is
-// why a click on Close used to do nothing at all.
+// client WM_LBUTTONDOWN at negative coordinates is a click on nothing.
 //
 //NOTE: MapWindowPoints, not ClientToScreen: the latter takes a POINT and would
 //convert only the rect's top-left, leaving right/bottom in client coordinates —
@@ -859,8 +849,8 @@ wintest_keys_act (HWND hwnd, const struct wintest_keys_args* a, int hold_ms, int
 	//NOTE twice; and an app that reads the keyboard *state* rather than the
 	//NOTE events (SDL_GetKeyboardState, GetAsyncKeyState, DirectInput — most
 	//NOTE games) saw no key at all in a WM_CHAR-only press, because a character
-	//NOTE carries no key state: measured with a raycast game that walked on a
-	//NOTE held WM_KEYDOWN and not once on the old WM_CHAR tap.
+	//NOTE carries no key state (measured: a raycast game walked on a held
+	//NOTE WM_KEYDOWN).
 	//NOTE: the whole chord goes to the hook as held state for the same span, so
 	//NOTE an app that polls GetAsyncKeyState sees the chord down for hold_ms —
 	//NOTE which is the only way a posted message can ever reach it.
@@ -888,12 +878,10 @@ wintest_input_press_keys (HWND hwnd, const char* const* keys, size_t nkeys, int 
 		bool unicode = false;
 		WORD vk = wintest_key_lookup (keys[i], &unicode);
 		if (!vk) return -1;
-		//NOTE: a letter's VK code is its *uppercase*: 0x77 is a character,
-		//NOTE not a virtual key, and MapVirtualKey on it returns a scan code
-		//NOTE for no key at all — measured 2026-12-29: press_keys ["w"]
-		//NOTE posted scan 0x42 and SDL lit up a different key, so the game
-		//NOTE never saw W. The old WM_CHAR path got away with the lowercase
-		//NOTE value because WM_CHAR's wParam *is* the character.
+		//NOTE: a letter's VK code is its *uppercase*: 0x77 is a character, not
+		//NOTE: a virtual key, and MapVirtualKey on it returns a scan code for no
+		//NOTE: key at all (measured: press_keys ["w"] posted scan 0x42 and SDL
+		//NOTE: lit up a different key, so the game never saw W).
 		if (unicode && vk >= 'a' && vk <= 'z') vk = (WORD) toupper ((int) vk);
 		//NOTE: a capital letter is the letter under SHIFT: posting VK 'A'
 		//NOTE alone makes the target translate "a", which is the one thing

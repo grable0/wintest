@@ -274,10 +274,6 @@ wintest_hook_read_unlock (struct wintest_hook_abi* b)
 // alone: the real API's answer would be the machine's physical keyboard, which
 // the agent never typed (the keyboard's version of not letting the host cursor
 // through), so there is no fall-through here.
-//NOTE: the old single mapping put the block's 0x80 bit into result bit 0x8000
-//NOTE for both APIs, which read a *released* key as down forever and never
-//NOTE consumed the edge; a probe polling the documented & 1 idiom happened to
-//NOTE pass over it.
 static SHORT
 wintest_hook_async_bits (struct wintest_hook_abi* b, int vk, uint8_t ks)
 {
@@ -418,8 +414,8 @@ wintest_hook_rawdata (HANDLE hRawInput, UINT uiCommand, LPVOID pData, UINT* pcbS
 	UINT need = (UINT) (WINTEST_HOOK_MOUSE_REPORT);
 	//NOTE: the sizing call — pData NULL, pcbSize the answer — has to be answered
 	//NOTE here too: hand it to the real API and it fails on a report this DLL
-	//NOTE invented, the app reads 0, and the whole raw path stays dark (measured
-	//NOTE 2026-12-29: the probe's first call is exactly this one).
+	//NOTE invented, the app reads 0, and the whole raw path stays dark (measured:
+	//NOTE the probe's first call is exactly this one).
 	if (!pData) {
 		*pcbSize = need;
 		return need;
@@ -513,7 +509,7 @@ wintest_hook_rawbuf (PRAWINPUT pData, UINT* pcbSize, UINT cbSizeHeader)
 }
 
 // GetQueueStatus: the flag an app waits raw input on. Nothing wintest posts sets
-// QS_RAWINPUT (measured 2026-12-29: PostMessage of WM_INPUT leaves it clear), so
+// QS_RAWINPUT (measured: PostMessage of WM_INPUT leaves it clear), so
 // while synthetic input is pending the bit is reported here — both words, since
 // the high one is "raw input is pending *now*", which is what a waiter tests.
 static DWORD WINAPI
@@ -537,7 +533,7 @@ wintest_hook_queuestatus (DWORD flags)
 // served in slices instead: each slice asks the real API for a short wait, and a
 // feed that lands during one is answered the moment it is seen. Without this a
 // relative-mouse app never reads a synthetic report at all, however good the
-// stubs above are (measured 2026-12-29 on SDL 2.30.7: the raw thread stayed
+// stubs above are (measured on SDL 2.30.7: the raw thread stayed
 // blocked and GetRawInputData was never called).
 //
 //NOTE: only waits whose mask asks for QS_RAWINPUT are sliced; every other wait —
@@ -608,7 +604,7 @@ wintest_hook_msgwait_ex (DWORD nCount, const HANDLE* pHandles, BOOL fAlertable,
 }
 
 // GetForegroundWindow: the desktop's foreground window, which on the agent
-// desktop there is none of (measured 2026-12-29 — NULL from the app's own thread,
+// desktop there is none of (measured — NULL from the app's own thread,
 // not only from wintest's agent thread). An app that gates input on it then never
 // reads anything: SDL's WM_INPUT case breaks out unless its window *is* the
 // foreground window, so a relative-mouse app on the agent desktop would ignore
@@ -637,7 +633,7 @@ wintest_hook_getforeground (void)
 }
 
 // The cursor's six calls, and the only six the hook answers instead of passing
-// on. Measured 2026-12-29: the clip rectangle ClipCursor sets is session state, so
+// on. Measured: the clip rectangle ClipCursor sets is session state, so
 // an app on the agent desktop clips the cursor the user is moving — a process on
 // the user's own desktop, calling nothing itself, read a 1x1 rectangle at the
 // cursor's position while an SDL app here was in relative mouse mode. SetCursorPos
@@ -1611,10 +1607,9 @@ struct wintest_hook_patch {
 	int have[WINTEST_HOOK_NCOUNTS];
 };
 
-// The stub for a hooked API. A switch rather than a chain of ternaries: the
-// chain had grown to the point where the last arm was "whatever is left", which
-// is how a new API would have been patched with the wrong stub. The name comes
-// along for the one API whose spellings need different stubs (see MONINFO).
+// The stub for a hooked API. A switch rather than a chain of ternaries: a
+// catch-all arm is how a new API would get patched with the wrong stub. The
+// name comes along for the one API whose spellings need different stubs (see MONINFO).
 static void*
 wintest_hook_stub (int id, const char* name)
 {
@@ -1678,10 +1673,9 @@ wintest_hook_patch_cb (void* arg, const char* dll, const char* func, uintptr_t i
 		p->have[id] = 1;
 	}
 	//NOTE: the page has to be writable to patch it, and an IAT is not always: a
-	//NOTE system DLL's own import table sits in a read-only section (measured
-	//NOTE 2026-12-29 — writing user32's own GetKeyState slot faulted, and the load
-	//NOTE came back ERROR_DLL_INIT_FAILED with the process still alive). So the
-	//NOTE page is made writable for the write and put straight back; a slot whose
+	//NOTE system DLL's own import table sits in a read-only section (measured —
+	//NOTE writing user32's own GetKeyState slot faulted the load). So the page is
+	//NOTE made writable for the write and put straight back; a slot whose
 	//NOTE protection cannot be changed is left alone, and the count says so.
 	DWORD old = 0;
 	DWORD after = 0;

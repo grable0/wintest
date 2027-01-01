@@ -13,7 +13,7 @@
 //
 // Nothing here ever fails a launch: a target that cannot be hooked (32-bit,
 // access denied, no DLL anywhere) is still driven through the message path
-// exactly as before — the report says hook=none and the launch reply says why.
+// exactly as before — the report and the launch reply say why.
 
 #include "wintest.h"
 #include "wintest_hook.h"

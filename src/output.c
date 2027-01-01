@@ -153,13 +153,11 @@ woutput_ring_append (struct wintest_output_stream* s, const uint8_t* data, size_
 		//NOTE before len moves on.
 		size_t oldest = (s->head + WINTEST_OUTPUT_CAP - s->len) % WINTEST_OUTPUT_CAP;
 		s->evicted_lines += woutput_ring_nl (s, oldest, drop);
-		//NOTE: eviction frees the oldest slots but must NOT move head: head is
-		//NOTE the write cursor, and when the ring is full it points AT the oldest
-		//NOTE byte, so the memcpy below writes the new bytes into exactly the
-		//NOTE slots being freed (wrapping over them). Advancing head here used to
-		//NOTE write one `drop` bytes too far — clobbering kept bytes and reading
-		//NOTE evicted ones back as if they were kept (content-corruption bug
-		//NOTE found 2026-12-31; pinned by test_ring_content_integrity).
+		//NOTE: eviction frees the oldest slots but must NOT move head: head is the
+		//NOTE: write cursor, and when the ring is full it points AT the oldest byte,
+		//NOTE: so the memcpy below writes the new bytes into exactly the slots being
+		//NOTE: freed (wrapping over them). Advancing head here would clobber kept
+		//NOTE: bytes (pinned by test_ring_content_integrity).
 		s->len -= drop;
 		s->evicted += drop;
 	}
@@ -173,8 +171,8 @@ woutput_ring_append (struct wintest_output_stream* s, const uint8_t* data, size_
 	s->len += n;
 	s->total += n;
 	//NOTE: head is the write cursor — one past the newest byte. The oldest kept
-	//NOTE byte sits at (head - len) mod cap; a reader of the ring must use that,
-	//NOTE not head itself (the first version of this file did, and read empty).
+	//NOTE: byte sits at (head - len) mod cap; a reader of the ring must use that,
+	//NOTE: not head itself.
 	s->head = (s->head + n) % cap;
 }
 

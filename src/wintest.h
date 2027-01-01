@@ -224,8 +224,7 @@ struct mcpc_server;		// mcpc_server_t; tools.c includes the real header
 #define WINTEST_BMP_BPP		4
 #define WINTEST_PNG_SLACK	(64u * 1024)
 
-// The number of elements in an array. One spelling: it used to be three
-// identical #defines, one per .c file that needed it.
+// The number of elements in an array.
 #define WINTEST_COUNTOF(a) (sizeof (a) / sizeof *(a))
 
 // The NT status codes the launch path reads a child's exit code with. w64devkit's

@@ -1,13 +1,10 @@
-// wintest capture recorder: an independent recording session with time
-// and action triggers. Every capture runs on the agent thread (the idle tick
-// for the time trigger, a posted job for INIT/ACTION/STOP), targets the
-// frontmost window of the scoped set, and is deduplicated by a 64-bit FNV-1a
-// hash of its real pixels — an identical capture becomes a duplicate frame:
-// it keeps its slot, time and trigger but stores no pixels, and capture_frame
-// serves it as a copy of the frame it duplicates. Frames are written only by
-// the agent thread; events are written only by the server thread; one
-// critical section guards the shared state, and no Win32 call happens under
-// it.
+// wintest capture recorder: an independent recording session with time and
+// action triggers. Every capture runs on the agent thread and targets the
+// frontmost window of the scoped set; it is deduplicated by a 64-bit FNV-1a
+// hash of its real pixels — an identical capture becomes a duplicate frame
+// (keeps its slot, time and trigger, stores no pixels). Frames are written only
+// by the agent thread, events only by the server thread; one critical section
+// guards the shared state, and no Win32 call happens under it.
 
 #include "wintest.h"
 
@@ -454,8 +451,7 @@ wintest_rec_set_rc (ULONGLONG seq, int rc)
 int
 wintest_rec_stop (struct wintest_rec_result* out)
 {
-	//NOTE: the only entry point with no out-parameter check of its own; a NULL
-	//NOTE here would be a memset into nothing.
+	//NOTE: out is memset below, so a NULL is refused rather than dereferenced.
 	if (!rec_inited || !out) return -1;
 	EnterCriticalSection (&rec_cs);
 	if (!rec.active) {

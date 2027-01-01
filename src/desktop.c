@@ -310,9 +310,7 @@ wintest_tree_adopt (bool watch_roots)
 				continue;
 			}
 			//NOTE: in the set whether or not we watch it: the launch root's own
-			//NOTE: window is the app's, and the launch watches the root itself
-			//NOTE: (with the CreateProcess handle) only while it lives, so a
-			//NOTE: launch that finds nothing does not take the session down.
+			//NOTE: window is the app's (why the root itself is skipped: above).
 			bool is_root = false;
 			for (size_t k = 0; k < wlaunch_n; k++)
 				if (wlaunch[k].root == pid) { is_root = true; break; }
@@ -628,8 +626,8 @@ static HANDLE wjob_done;		// agent -> server: the job finished
 //NOTE: A job that never finishes must not take the server with it. The agent
 //NOTE: thread *is* the server — every tool call runs on it — and a Win32 call
 //NOTE: into an app that has stopped pumping can block forever (PrintWindow,
-//NOTE: UI Automation; measured 2026-12-23 with a window whose thread had stopped
-//NOTE: pumping: the screenshot never returned and every later call queued
+//NOTE: UI Automation — measured: against a window whose thread had stopped
+//NOTE: pumping the screenshot never returned and every later call queued
 //NOTE: behind it). So a job gets a deadline. A wedged thread cannot be killed —
 //NOTE: Win32 has no such thing — so it is left alone, marked retired, and a
 //NOTE: replacement agent thread takes the queue over. The retired thread drops
@@ -987,8 +985,8 @@ wintest_agent_main (void* arg)
 	}
 	//NOTE: the loop ended (quit request, session closed or retirement): mark it
 	//NOTE: so a late wintest_agent_run fails fast instead of polling wjob_done
-	//NOTE: forever — that hang once made list_windows stall the server. Only the
-	//NOTE: live generation says the agent is gone; a retired thread says nothing.
+	//NOTE: forever. Only the live generation says the agent is gone; a retired
+	//NOTE: thread says nothing.
 	EnterCriticalSection (&wjob_cs);
 	if (gen == wagent_gen) wagent_exit = true;
 	LeaveCriticalSection (&wjob_cs);
@@ -1117,8 +1115,8 @@ wintest_agent_dead_reason (void)
 //
 //NOTE: the point is not speed, it is that some Win32 calls into an app that has
 //NOTE stopped pumping never return at all: PrintWindow and the UI Automation
-//NOTE client both wait for an answer that is not coming (measured 2026-12-23
-//NOTE against a window whose thread stopped pumping). The agent thread *is* the
+//NOTE client both wait for an answer that is not coming (measured against
+//NOTE a window whose thread stopped pumping). The agent thread *is* the
 //NOTE server, so one hung app must not be able to take the session down with
 //NOTE it, and the only way to bound a call is to stop waiting for it.
 //
@@ -1483,8 +1481,8 @@ wintest_list_windows (struct wintest_window* out, size_t cap)
 	if (ctx.overflow) return -1;
 	//NOTE: the frontmost window of the set: the one with no set member above
 	//NOTE: it in z-order. Walking only until the next set member matters:
-	//NOTE: invisible windows above the set would otherwise hide it (a bare
-	//NOTE: GW_HWNDPREV == NULL test marked nothing).
+	//NOTE: invisible windows above the set would otherwise hide it — a bare
+	//NOTE: GW_HWNDPREV == NULL test marks nothing.
 	for (ssize_t i = 0; i < ctx.n; i++)
 		out[i].front = false;
 	for (ssize_t i = 0; i < ctx.n; i++) {
@@ -1559,7 +1557,7 @@ wintest_keep_focus (void)
 
 	//NOTE: GetWindowThreadProcessId returns the thread id; its out parameter is
 	//NOTE: the process id. Passing the latter to GetGUIThreadInfo fails with
-	//NOTE: ERROR_INVALID_PARAMETER and once hid all focus repair.
+	//NOTE: ERROR_INVALID_PARAMETER.
 	DWORD tid = GetWindowThreadProcessId (front, NULL);
 	GUITHREADINFO gi = { 0 };
 	gi.cbSize = sizeof gi;
@@ -1600,8 +1598,8 @@ wintest_find_pids_window (const DWORD* pids, size_t npids)
 	ctx.cap = 1;
 	ctx.out = (struct wintest_window[1]) { 0 };
 	//NOTE: cap 1 with out set collects into the array; a match shows up as n==1.
-	//NOTE: cap MUST be set: with the zeroed cap below the callback overflows
-	//NOTE: and never collects, which once made the launch wait time out forever.
+	//NOTE: cap MUST be set: with a zero cap the callback overflows and never
+	//NOTE: collects.
 	EnumDesktopWindows (wintest_desktop, wintest_enum_cb, (LPARAM) &ctx);
 	return ctx.n == 1 ? ctx.out[0].hwnd : NULL;
 }
@@ -1822,18 +1820,17 @@ wintest_launch_job (void* arg)
 	//NOTE: station-qualified name leaves no resolution ambiguity.
 	si.lpDesktop = (LPWSTR) wintest_lp_desktop;
 	//NOTE: the child's stdin goes to NUL and its stdout/stderr to per-app capture
-	//NOTE pipes (output.c): the server's own stdout *is* the JSON-RPC stream, so an
-	//NOTE app that printed there put its text where a response is expected — a
-	//NOTE client read "wintest: myapp: hello" as the answer to list_windows
-	//NOTE (measured 2026-12-29 with smoke/gfx/sdlinput.exe). The pipes keep that
-	//NOTE fixed and make the output readable afterwards through get_output /
-	//NOTE grep_output; nothing is ever forwarded to wintest's own stdout or stderr
-	//NOTE (its stderr is an undrained pipe a chatty writer could block — see
-	//NOTE wsession_cs). The read ends are kept here and handed to
-	//NOTE wintest_output_attach once the process exists; the write ends are
-	//NOTE inheritable for the child only. bInheritHandles is TRUE because
-	//NOTE STARTF_USESTDHANDLES needs them; nothing else is marked, and the
-	//NOTE protocol pipe ends are not (a caller that marks them its own business).
+	//NOTE: pipes (output.c): the server's own stdout *is* the JSON-RPC stream, so
+	//NOTE: an app that printed there put its text where a response is expected —
+	//NOTE: measured: a client read the app's line as the answer to list_windows.
+	//NOTE: The pipes keep that fixed and make the output readable afterwards
+	//NOTE: through get_output / grep_output; nothing is ever forwarded to wintest's
+	//NOTE: own stdout or stderr (its stderr is an undrained pipe a chatty writer
+	//NOTE: could block — see wsession_cs). The read ends are kept here and handed
+	//NOTE: to wintest_output_attach once the process exists; the write ends are
+	//NOTE: inheritable for the child only. bInheritHandles is TRUE because
+	//NOTE: STARTF_USESTDHANDLES needs them; nothing else is marked, and the
+	//NOTE: protocol pipe ends are not (a caller that marks them its own business).
 	HANDLE nul = CreateFileW (L"NUL:", GENERIC_READ | GENERIC_WRITE,
 				  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 				  OPEN_EXISTING, 0, NULL);
@@ -1861,8 +1858,8 @@ wintest_launch_job (void* arg)
 		si.dwFlags |= STARTF_USESTDHANDLES;
 		inherit = TRUE;
 	} else {
-		//NOTE: no pipes: fall back to NUL for stdout/stderr like before —
-		//NOTE capture is best effort, the launch is not.
+		//NOTE: no pipes: fall back to NUL for stdout/stderr — capture is
+		//NOTE: best effort, the launch is not.
 		if (out_rd != INVALID_HANDLE_VALUE) { CloseHandle (out_rd); out_rd = INVALID_HANDLE_VALUE; }
 		if (out_wr != INVALID_HANDLE_VALUE) { CloseHandle (out_wr); out_wr = INVALID_HANDLE_VALUE; }
 		if (err_rd != INVALID_HANDLE_VALUE) { CloseHandle (err_rd); err_rd = INVALID_HANDLE_VALUE; }
@@ -1898,8 +1895,8 @@ wintest_launch_job (void* arg)
 		return -(int) err;	//NOTE: negative rc carries the Win32 error.
 	}
 	//NOTE: capture is best effort, never a launch failure: hand the read ends to
-	//NOTE output.c (one reader thread per pipe) and let the app run uncaptured on
-	//NOTE any failure, exactly like before the pipes existed.
+	//NOTE output.c (one reader thread per pipe) and let the app run uncaptured
+	//NOTE: on any failure.
 	if (out_rd != INVALID_HANDLE_VALUE && err_rd != INVALID_HANDLE_VALUE) {
 		if (wintest_output_attach (pi.dwProcessId, out_rd, err_rd))
 			fprintf (stderr, "wintest: cannot start output capture for pid=%lu; "

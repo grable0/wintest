@@ -277,9 +277,7 @@ get_str (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, char* buf
 			return false;
 		}
 		//NOTE: an absent optional property is not a failure: hand back an
-		//NOTE: empty string so callers fall through to their defaults. Once
-		//NOTE: this returned false here, an omitted 'button' silently killed
-		//NOTE: the whole click call with an empty result.
+		//NOTE: empty string so callers fall through to their defaults.
 		buf[0] = '\0';
 		return true;
 	}
@@ -1421,13 +1419,12 @@ wintest_shot_run (void* a)
 static void
 shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int fps_default)
 {
-	//NOTE: the mode: window (the default — the window every caller before the
-	//NOTE desktop mode had in mind) or desktop (the whole agent desktop composited
-	//NOTE onto the virtual screen's canvas). Only a caller that can ask for a
-	//NOTE slideshow reads fps and frames. The one that cannot (screenshot: one
-	//NOTE frame, and no fps or frames in its schema) must not have them read at
-	//NOTE all: a client sending an fps it cannot use used to fail the whole call
-	//NOTE on that parameter.
+	//NOTE: the mode: window (the default) or desktop (the whole agent desktop
+	//NOTE: composited onto the virtual screen's canvas). Only a caller that can
+	//NOTE: ask for a slideshow reads fps and frames. The one that cannot
+	//NOTE: (screenshot: one frame, and no fps or frames in its schema) must not
+	//NOTE: have them read at all: an fps the caller cannot use must not fail the
+	//NOTE: whole call.
 	char mode[16] = { 0 };
 	if (!get_str (tool, ucbr, "mode", mode, sizeof mode, false)) return;
 	bool slideshow = !frames_default;
@@ -2521,7 +2518,7 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (timeout_ms < 100) timeout_ms = 100;
 	if (timeout_ms > 60000) timeout_ms = 60000;
 
-	char resp[16384];		//NOTE: the raw reply's cap, per the plan.
+	char resp[16384];		//NOTE: the raw reply's cap.
 	char events[4096];
 	char head[256];
 
@@ -2588,8 +2585,8 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	if (!strcmp (action, "run")) {
-		//NOTE: gdb cannot restart an attached-and-exited program: the v1
-		//NOTE answer is the relaunch, per the plan.
+		//NOTE: gdb cannot restart an attached-and-exited program; the reply
+		//NOTE: sends the caller back to launch with debug:1.
 		struct wintest_debug_info info;
 		wintest_debug_info_get (pid, &info);
 		if (info.have && info.stop_total &&
@@ -3285,7 +3282,7 @@ wintest_clip_text_decode (uint32_t fmt, const uint8_t* bytes, size_t len, char* 
 		//NOTE: the terminator is a whole UTF-16 unit, so the zeros come off in
 		//NOTE pairs: stripping single bytes would take the high byte of a last
 		//NOTE ASCII character with it, the length would go odd, and the text
-		//NOTE would lose its final character (measured 2026-12-29 — "…89"
+		//NOTE would lose its final character (measured — "…89"
 		//NOTE read back as "…8"). The real API's -1 reads stop at the unit.
 		while (len >= 2 && bytes[len - 1] == 0 && bytes[len - 2] == 0) len -= 2;
 		if (len % 2) len -= len % 2;	//NOTE: a malformed odd length: whole units.

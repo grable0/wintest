@@ -78,17 +78,13 @@ wintest_detach (DWORD tid)
 int
 wintest_window_bring_to_front (HWND hwnd)
 {
-	//NOTE: the agent desktop has its own foreground state (foreground is
-	//NOTE: per-desktop), but it cannot be read back from this thread, so this
-	//NOTE: is best-effort: reorder to the top of the agent desktop's z-order
-	//NOTE: and try the foreground attach anyway.
-	//NOTE: verified 2026-12-17 (probe17): on the private desktop the z-order
+	//NOTE: foreground is per-desktop and cannot be read back from this thread,
+	//NOTE: so this is best-effort. Measured (probe17, 2026-12-17): the z-order
 	//NOTE: reorder does not commit when the caller is not the window's owning
-	//NOTE: thread - BringWindowToTop and SetWindowPos(HWND_TOP) both return
-	//NOTE: success and the z-order chain is unchanged - so in practice this
-	//NOTE: only switches which window the desktop keeps active. Nothing in
-	//NOTE: the product may depend on the reorder: input is addressed by hwnd
-	//NOTE: and capture is PrintWindow, both independent of z-order.
+	//NOTE: thread — BringWindowToTop and SetWindowPos(HWND_TOP) return success
+	//NOTE: but leave the chain unchanged, so in practice this only switches which
+	//NOTE: window the desktop keeps active. Nothing in the product may depend on
+	//NOTE: the reorder: input is by hwnd and capture is PrintWindow.
 	DWORD tid = wintest_attach_foreground (hwnd);
 	BringWindowToTop (hwnd);
 	wintest_detach (tid);

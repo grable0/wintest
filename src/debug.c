@@ -484,13 +484,10 @@ wdebug_reader (LPVOID arg)
 				wdebug_unlock ();
 				break;
 			}
-			//NOTE: measured 2026-12-31 — only a PENDING read may wait on
-			//NOTE the completion event. A read that completes synchronously
-			//NOTE (data already in the pipe — gdb's startup records land
-			//NOTE here every time) does NOT set the auto-reset event, so
-			//NOTE waiting on it wedged the reader forever: the session saw
-			//NOTE exactly the first 29 bytes (=thread-group-added) and then
-			//NOTE silence, however many records gdb wrote after that.
+			//NOTE: only a PENDING read may wait on the completion event: a read
+			//NOTE that completes synchronously (data already in the pipe — gdb's
+			//NOTE startup records land here every time) does NOT set the auto-reset
+			//NOTE event, so waiting on it wedges the reader on the first record.
 			HANDLE hs[2] = { d->ov.hEvent, d->stop };
 			DWORD w = WaitForMultipleObjects (2, hs, FALSE, INFINITE);
 			if (w == WAIT_OBJECT_0 + 1) {	//NOTE: the stop event
@@ -506,12 +503,10 @@ wdebug_reader (LPVOID arg)
 		if (!got) continue;		//NOTE: a zero-byte completion: keep reading
 		//NOTE: split into lines; a partial line at the chunk's end stays in
 		//NOTE linelen for the next chunk (MI records are lines).
-		//NOTE: measured 2026-12-31 — the terminator must NOT be appended: an
-		//NOTE earlier shape flushed on '\n' then fell through and stored the
-		//NOTE '\n' itself, so every record after the first began with a stray
-		//NOTE newline, failed the kind scan (kind 0), and dispatch dropped it.
-		//NOTE The session then saw exactly one record (=thread-group-added) and
-		//NOTE nothing else: no *stopped, no ^done, stuck in "attaching" forever.
+		//NOTE: the terminator must NOT be appended: a line stored with its '\n'
+		//NOTE would prefix every later record with a stray newline, fail the kind
+		//NOTE scan (kind 0), and dispatch would drop it — the session stuck in
+		//NOTE "attaching" on its first record.
 		for (DWORD i = 0; i < got; i++) {
 			char c = (char) chunk[i];
 			if (c == '\r') continue;		//NOTE: the CR of a CRLF: ignore
@@ -756,10 +751,8 @@ wdebug_cmd (struct wintest_debug* d, const char* cmd, char* out, size_t cap,
 	d->pending_out[0] = '\0';
 	d->pending_out_trunc = false;
 	char line[16512];
-	//NOTE: the trailing blank line was a flush kick — removed again: the
-	//NOTE live-flush probe of 2026-12-31 showed gdb's MI output arrives live
-	//NOTE through a pipe with or without it (979 bytes at t=1 s), so there is
-	//NOTE no buffering stall to kick.
+	//NOTE: no trailing blank line: gdb's MI output arrives live through a pipe
+	//NOTE with or without one, so there is no buffering stall to kick.
 	int n = snprintf (line, sizeof line, "%s %s\n", d->pending_token, cmd);
 	if (n <= 0 || (size_t) n >= sizeof line) {
 		d->pending_token[0] = '\0';
@@ -990,9 +983,8 @@ wintest_debug_start (DWORD pid, HANDLE job, char* note, size_t notecap)
 		srcs[0] = '\0';
 	}
 	if (!found) {
-		//NOTE: the old pre-probe's log line, kept here so operators still
-		//NOTE see it: the launch goes on either way (the reply carries the
-		//NOTE news to the agent).
+		//NOTE: logged for operators; the launch goes on either way (the reply
+		//NOTE carries the news to the agent).
 		fprintf (stderr, "wintest: debug: launch asked for gdb but none was found "
 			 "(--gdb=, WINTEST_GDB_PATH, or PATH); the app runs un-debugged\n");
 		if (note && notecap && miss[0])

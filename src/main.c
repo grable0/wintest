@@ -85,10 +85,9 @@ main (int argc, char** argv)
 			case 'd': {
 				//NOTE: converted first and checked: the limit is on the
 				//NOTE *characters* of the name (63, the desktop name's own
-				//NOTE limit), while the guard this replaced counted the UTF-8
-				//NOTE bytes — so a 30-character CJK name, legal for Windows,
-				//NOTE was refused, and a name whose conversion failed would
-				//NOTE have gone on as an empty desktop name.
+				//NOTE limit), not its UTF-8 bytes — a 30-character CJK name
+				//NOTE is legal for Windows, and a failed conversion would
+				//NOTE otherwise go on as an empty desktop name.
 				static wchar_t desktop_buf[64];
 				//NOTE: strict: the name identifies the desktop, and quietly
 				//NOTE turning a stray byte into U+FFFD could give two different
