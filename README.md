@@ -281,6 +281,46 @@ ends it with everything at once (a single still grab is just `screenshot`):
 - A running recording dies with the session; call `capture_stop` before the
   last app exits.
 
+## Debugging
+
+Launch an app with `debug:1` to attach gdb after the app starts. The `debug`
+tool controls the session: set breakpoints, step through code, inspect memory,
+read the backtrace, and print expressions.
+
+```json
+{"tool":"launch","params":{"path":"C:/apps/myapp.exe","debug":1}}
+{"tool":"debug","params":{"pid":1234,"action":"status"}}
+{"tool":"debug","params":{"pid":1234,"action":"breakpoint","op":"set","where":"main"}}
+{"tool":"debug","params":{"pid":1234,"action":"continue","wait_ms":5000}}
+{"tool":"debug","params":{"pid":1234,"action":"backtrace"}}
+{"tool":"debug","params":{"pid":1234,"action":"print","expr":"x + 1"}}
+```
+
+The attach model is: wintest creates and resumes the app normally, then gdb
+attaches afterwards and continues it. The app keeps its real pid, launch-job
+membership, hook injection, output capture, and window wait. Use `--gdb=PATH`
+to point at a specific gdb binary; wintest searches PATH and falls back to
+`C:\w64devkit\bin\gdb.exe`.
+
+**Known limitation (gdb 17.2 on Windows):** The automated gdb MI integration
+currently does not work when wintest spawns gdb with piped stdio. gdb starts
+and emits its initial MI record, but then never enters its command loop — even
+`show version` times out. The app's threads freeze (gdb attached at the OS
+level), but gdb never streams the MI attach storm. Manual gdb attachment works
+fine from a terminal. This is under investigation; the debug tool infrastructure
+is complete and tested, but the MI communication path needs a workaround.
+
+**Workaround:** Launch the app normally, then attach gdb manually from a
+terminal:
+```sh
+gdb --interpreter=mi2 -q -nx -ex "set mi-async on" -ex "set confirm off" -ex "set pagination off"
+(gdb) attach <pid>
+```
+
+Once attached, gdb's MI commands work normally. The `debug` tool's `raw`
+passthrough can still drive the session if you attach gdb externally and wire
+the pipes yourself.
+
 ## Under the hood
 
 - **Private desktop.** At startup wintest creates a desktop in `WinSta0` and
