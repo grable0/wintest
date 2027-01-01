@@ -568,10 +568,11 @@ extern bool wintest_output_has (DWORD pid);
 // given, resolve via PATH then the w64devkit fallback).
 extern void wintest_debug_set_gdb (const char* path);
 
-// Resolve the gdb path (override, then PATH, then the fallback) into out;
-// false when there is none. The launch probes this BEFORE resuming the app,
-// so a debug:1 launch with no gdb fails outright instead of silently running
-// un-debugged.
+// Resolve the gdb path (override, then PATH, then the fallback — every
+// candidate existence-checked, so a named path that is not there is a miss
+// like any other) into out; false when there is none. The launch resolves
+// through wintest_debug_start instead of probing first: a debug:1 launch with
+// no gdb still launches the app, un-debugged, and the launch reply says so.
 extern bool wintest_debug_probe_gdb (char* out, size_t cap);
 
 // One session's state for the status reply and the launch note.
@@ -591,9 +592,14 @@ struct wintest_debug_info {
 // Start the session for pid (the app is already resumed): spawn gdb on the
 // agent desktop, attach, continue. `job` is the launch's job object (gdb
 // joins it through a handle of its own). 0 attached and running; -1 no gdb
-// (the launch fails); -2 the attach failed — the app keeps running
-// un-debugged and the entry stays FAILED for status.
-extern int wintest_debug_start (DWORD pid, HANDLE job);
+// found anywhere — the app runs un-debugged and the launch reply says so;
+// -2 the attach failed — the app keeps running un-debugged and the entry
+// stays FAILED for status. When note/notecap are given, the launch reply's
+// one-line debug note is written there for the two ways a --gdb= override can
+// be wrong: it names no file and another gdb was used instead (the note says
+// which), or it names no file and no gdb is there at all (the note says the
+// server's --gdb configuration is wrong). Empty otherwise.
+extern int wintest_debug_start (DWORD pid, HANDLE job, char* note, size_t notecap);
 
 // True when pid has a debug session (exact match on the launch's root pid;
 // the tool layer maps descendant pids through the launch tree first).
@@ -676,7 +682,13 @@ extern ssize_t wintest_wtext_to_utf8 (const wchar_t* w, int n, char* out, size_t
 // The process exiting first ends the wait early — but only when nothing it
 // spawned is still alive; a launcher that exits right after spawning keeps the
 // wait going. `hook` puts the input hook in the app once its window is up (see
-// wintest_launch_hook); 0 leaves it unhooked and everything else unchanged. On success *pid_out gets the child pid; 0 = a window of the child
+// wintest_launch_hook); 0 leaves it unhooked and everything else unchanged.
+// When hook_note_out is given, the launch reply's one-line hook note lands
+// there (empty = nothing to tell): every way an app ends up unhooked — or
+// hooked after a WINTEST_HOOK_DLL miss — is named there instead of failing
+// anything. debug_note_out likewise carries the --gdb= override's fate when
+// one was configured and not used (or not found at all). On success
+// *pid_out gets the child pid; 0 = a window of the child
 // or of a process it spawned is up (*window_pid_out, when given, says which pid
 // showed it, and *desc_pid_out the first live descendant pid when the child
 // itself is gone), 1 = timed out (the app may simply be slow, or show its window
@@ -691,7 +703,9 @@ extern ssize_t wintest_wtext_to_utf8 (const wchar_t* w, int n, char* out, size_t
 extern int wintest_launch_agent (const char* path, const char* const* args, size_t nargs,
 				 const char* cwd, int wait_ms, int hook, int debug,
 				 DWORD* pid_out, DWORD* exit_code_out, DWORD* window_pid_out,
-				 DWORD* desc_pid_out, int* debug_rc_out);
+				 DWORD* desc_pid_out, int* debug_rc_out,
+				 char* hook_note_out, size_t hook_note_cap,
+				 char* debug_note_out, size_t debug_note_cap);
 
 // The image base name of pid into buf, or "" when it cannot be read (exited,
 // access denied, or a protected process).
@@ -866,8 +880,13 @@ extern const char* wintest_hit_name (int code);
 //
 //	the input hook (hook.c)
 //
-//	wintest injects hook/wintest_hook.dll into the apps it launches; the DLL
-//	patches the user32 input imports it knows (GetAsyncKeyState, GetKeyState,
+//	wintest injects its hook DLL into the apps it launches, resolved in this
+//	order: WINTEST_HOOK_DLL when it names a file, else wintest_hook.dll
+//	beside the executable, else the one in its hook\ subdirectory; a
+//	WINTEST_HOOK_DLL that names no file falls back to those and the launch
+//	reply says so, and with no DLL anywhere the app runs unhooked — never a
+//	launch failure. The DLL patches the user32 input imports it knows
+//	(GetAsyncKeyState, GetKeyState,
 //	GetRawInputData, RegisterRawInputDevices, GetRawInputBuffer, GetQueueStatus,
 //	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow, GetKeyboardState,
 //	SetKeyboardState) and the cursor's six calls (ClipCursor, SetCursorPos,
@@ -905,9 +924,12 @@ extern struct wintest_hook_abi* wintest_hook_for_pid (DWORD pid);
 
 // Load the hook DLL into a process wintest launched. 0 injected, negative why
 // (-1 no DLL to inject, -2 a 32-bit target, -3 the write or the thread failed,
-// -4 the load did not finish in time). Never a launch failure: the app keeps
-// running and is driven through the message path.
-extern int wintest_hook_inject (HANDLE hproc, DWORD pid);
+// -4 the load did not finish in time). When note/notecap are given, the
+// launch reply's one-line hook note is written there on the -1 path and when
+// WINTEST_HOOK_DLL missed and a fallback was used (untouched otherwise). Never
+// a launch failure: the app keeps running and is driven through the message
+// path.
+extern int wintest_hook_inject (HANDLE hproc, DWORD pid, char* note, size_t notecap);
 
 // The feeds. Each takes the call's mode: WINTEST_INPUT_MODE_MESSAGES skips it,
 // the other two write the block. An app with no block costs one table lookup, so

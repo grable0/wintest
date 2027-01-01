@@ -6,8 +6,11 @@ hidden desktop inside the user's own window station; wintest synthesizes their
 input and captures their screen there, and the user's mouse, keyboard and
 monitor are never touched.
 
-Windows only, stdio transport, one self-contained executable (~1 MiB
-release build). No installation: build it, point an MCP client at it.
+Windows only, stdio transport. A release is **two files**: the server (~1 MiB)
+and `wintest_hook.dll`, expected beside the server executable (its `hook\`
+subdirectory also works, and `WINTEST_HOOK_DLL` can point anywhere). The
+server runs without the DLL too: every app still launches, unhooked, and the
+launch reply says so. No installation: build it, point an MCP client at it.
 
 ## Highlights
 
@@ -62,9 +65,12 @@ make test       # unit tests
 make smoke      # end-to-end driver (see Testing below)
 ```
 
-Keep `hook/wintest_hook.dll` in a `hook\` directory beside `wintest.exe` —
-that is where launched apps' hooks are loaded from (`WINTEST_HOOK_DLL`
-overrides). `make release` produces the size-optimised build.
+The hook DLL is looked for in this order: `WINTEST_HOOK_DLL`, when it names a
+file; then `wintest_hook.dll` beside `wintest.exe` — the expected location;
+then the `hook\` subdirectory beside it, where `make` puts the build's copy.
+A `WINTEST_HOOK_DLL` that names no file falls back to those locations and the
+launch reply says so; with no DLL anywhere the apps still launch — unhooked,
+and the reply says that too. `make release` produces the size-optimised build.
 
 Point an MCP client at it:
 
@@ -79,12 +85,14 @@ Point an MCP client at it:
 }
 ```
 
-Flags: `--scale=FACTOR` (downscale captures, `(0, 1]`, default `1.0`),
-`--desktop=NAME` (desktop to use; the default `wintest-<pid>` is unique per
-server process) and `--gdb=PATH` (the gdb binary for [debug mode](#debugging);
-the default searches `PATH`, then `C:\w64devkit\bin\gdb.exe`). **One wintest
-process owns one desktop** — run one server per desktop you want isolated, and
-never two servers on the same name.
+The full command line (`--help` prints the same set):
+
+| Flag | Meaning |
+| --- | --- |
+| `--scale=FACTOR` | downscale captures and the coordinate space to FACTOR of real pixels, e.g. `0.5` turns a 2560x1440 window into a 1280x720 image; input coordinates are in that same space. Must be in `(0, 1]`; default `1.0`. |
+| `--desktop=NAME` | the private desktop to run on: valid UTF-8, 1–63 characters (the desktop name's own limit). Default `wintest-<pid>`, unique per server process. **One wintest process owns one desktop** — run one server per desktop you want isolated, and never two servers on the same name: they would fight over its foreground and tear down each other's windows on cleanup. |
+| `--gdb=PATH` | the gdb a `launch debug:1` attaches — the [debug tool](#debugging)'s debugger. Default resolution: `gdb.exe` from `PATH`, then `C:\w64devkit\bin\gdb.exe`; every candidate is existence-checked and the first hit wins. A `--gdb=PATH` that names no file falls through to the next candidate and the launch reply says which gdb was used; with no gdb anywhere the app still launches, un-debugged, and the reply says the server's `--gdb` configuration is wrong. |
+| `-h`, `--help` | print the usage message and exit. |
 
 ## Tools
 
@@ -95,7 +103,7 @@ for.
 
 | Tool | Properties |
 | --- | --- |
-| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000), `hook` (default 1; 0 starts the app unhooked — see [Hooking](#hooking-the-input-apis)), `debug` (default 0; 1 attaches gdb after the app starts — see [Debugging](#debugging)) |
+| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000), `hook` (default 1; 0 starts the app unhooked — a missing hook DLL never fails the launch, the reply says so; see [Hooking](#hooking-the-input-apis)), `debug` (default 0; 1 attaches gdb after the app starts — a `--gdb` that names no file falls back to the gdb that is there, the reply says which; with no gdb at all the launch still succeeds and the reply says debug mode failed; see [Debugging](#debugging)) |
 | `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd` (required in window mode), `mode` (`window` the default, or `desktop`: every visible window composited at its real position on the virtual screen) |
 | `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
@@ -224,9 +232,10 @@ The cursor and keyboard are the deliberate exception: the app is given
   for `GetAsyncKeyState` (consumed on the read, so an edge fires once).
 
 The injection is **on by default** and never fails a launch: an app that
-cannot be hooked (32-bit, access denied, a DLL that will not load) keeps
-running and is still drivable through the message path, and the server says on
-stderr why. `launch` takes `hook: 0` to leave an app alone entirely.
+cannot be hooked (32-bit, access denied, a missing DLL, an injection failure)
+keeps running and is still drivable through the message path — the launch
+reply names the reason, the server logs it on stderr, and `describe_window`
+reports `hook=none`. `launch` takes `hook: 0` to leave an app alone entirely.
 
 **`describe_window` reports both halves** — which input APIs the app imports
 (read out of its images, so it works even for an app that could not be
@@ -317,9 +326,15 @@ The attach model is: wintest creates and resumes the app normally, then gdb
 attaches afterwards and continues it. The app keeps its real pid, launch-job
 membership, hook injection, output capture, and window wait. Use `--gdb=PATH`
 to point at a specific gdb binary; wintest searches PATH and falls back to
-`C:\w64devkit\bin\gdb.exe`. A gdb that cannot be found fails the launch before
-the app is created; a gdb that fails to attach does not (the app runs on,
-un-debugged, and the launch reply and `status` say why).
+`C:\w64devkit\bin\gdb.exe` — every candidate existence-checked, first hit
+wins. A `--gdb=PATH` that names no file falls through to the gdb that is
+there, and the launch reply says which one was used, so an agent expecting a
+particular version learns it did not get the one it asked for. Neither a gdb
+that cannot be found nor one that fails to attach stops the launch: the app
+runs on, un-debugged, and the launch reply (and `debug action:status`) says
+which failed and why — with a configured `--gdb` that named no file and no
+gdb anywhere, the reply says the server's `--gdb` configuration is wrong, so
+the agent can tell the user whose config it is.
 
 **Console commands, not MI commands.** The gdb on this machine (w64devkit
 17.2) has no MI command table: every `-`-prefixed MI command (`-gdb-attach`,

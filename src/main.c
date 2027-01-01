@@ -33,8 +33,11 @@ usage (FILE* f)
 	       "                  tear down each other's windows on cleanup.\n"
 	       "  --gdb=PATH      the gdb a `launch debug:1` attaches (the debug tool's\n"
 	       "                  debugger). Default: gdb.exe from PATH, then\n"
-	       "                  C:\\w64devkit\\bin\\gdb.exe. A debug launch with no gdb\n"
-	       "                  found fails outright.\n"
+	       "                  C:\\w64devkit\\bin\\gdb.exe — every candidate\n"
+	       "                  existence-checked, first hit wins. A --gdb=PATH that\n"
+	       "                  names no file falls through and the reply says which\n"
+	       "                  gdb was used; with no gdb anywhere the app still\n"
+	       "                  launches and the reply says debug mode failed.\n"
 	       "  -h, --help      this message\n",
 	       f);
 }

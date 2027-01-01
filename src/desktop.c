@@ -1625,7 +1625,14 @@ struct wintest_launch_args {
 	DWORD desc_pid;			// first live process the child spawned, if any
 	int debug_rc;			// wintest_debug_start's result (0 = attached,
 					// -1 no gdb, -2 the attach failed; the app
-					// runs un-debugged on -2)
+					// runs un-debugged on either, and the
+					// launch reply says which)
+	char hook_note[512];		// the launch reply's one-line hook note
+					// (empty = nothing to tell)
+	char debug_note[512];		// the launch reply's one-line debug note
+					// (a --gdb= override that was not used or
+					// not found at all; empty = nothing to
+					// tell)
 };
 
 // Quote one command-line token the CreateProcess way: always quoted when it
@@ -1721,13 +1728,15 @@ wintest_launch_watch (HANDLE hnd, DWORD pid)
 //NOTE pid when it loads, which is microseconds after this creates it.
 //
 //NOTE: no failure here is a launch failure. An app that cannot be hooked — 32-bit,
-//NOTE access denied, no DLL beside the exe — is still on the desktop, still
-//NOTE screenshottable and still driven through the message path; describe_window
-//NOTE says hook=none.
+//NOTE access denied, no DLL anywhere — is still on the desktop, still
+//NOTE screenshottable and still driven through the message path; the reason
+//NOTE lands in la->hook_note (empty when the hook went in cleanly) and the
+//NOTE launch reply carries it; describe_window says hook=none.
 static void
-wintest_launch_hook (int hook, DWORD root_pid, HANDLE root_hnd, DWORD window_pid)
+wintest_launch_hook (struct wintest_launch_args* la, DWORD root_pid, HANDLE root_hnd,
+		     DWORD window_pid)
 {
-	if (!hook) return;
+	if (!la->hook) return;
 	DWORD pid = window_pid ? window_pid : root_pid;
 	HANDLE hnd = root_hnd;
 	if (window_pid && window_pid != root_pid) {
@@ -1735,20 +1744,45 @@ wintest_launch_hook (int hook, DWORD root_pid, HANDLE root_hnd, DWORD window_pid
 				   | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
 				   FALSE, window_pid);
 		if (!hnd) {
+			DWORD err = GetLastError ();
 			fprintf (stderr, "wintest: hook: cannot open the window's process "
 				 "pid=%lu (err %lu); it runs unhooked\n",
-				 (unsigned long) window_pid, (unsigned long) GetLastError ());
+				 (unsigned long) window_pid, (unsigned long) err);
+			snprintf (la->hook_note, sizeof la->hook_note,
+				  "cannot open the window's process pid=%lu (err %lu); it runs "
+				  "unhooked", (unsigned long) window_pid, (unsigned long) err);
 			return;
 		}
 	}
 	if (wintest_hook_block_new (pid)) {
 		fprintf (stderr, "wintest: hook: cannot create the state block for pid=%lu; "
 			 "it runs unhooked\n", (unsigned long) pid);
+		snprintf (la->hook_note, sizeof la->hook_note,
+			  "cannot create the state block for pid=%lu; it runs unhooked",
+			  (unsigned long) pid);
 		if (hnd != root_hnd) CloseHandle (hnd);
 		return;
 	}
-	int rc = wintest_hook_inject (hnd, pid);
+	//NOTE: inject fills the note itself for the DLL's own misses (no DLL
+	//NOTE anywhere, or WINTEST_HOOK_DLL missing and a fallback used); what
+	//NOTE it leaves empty, this records — mirroring the stderr lines.
+	int rc = wintest_hook_inject (hnd, pid, la->hook_note, sizeof la->hook_note);
 	if (hnd != root_hnd) CloseHandle (hnd);
+	if (rc && !la->hook_note[0]) {
+		if (rc == -2)
+			snprintf (la->hook_note, sizeof la->hook_note,
+				  "pid=%lu is 32-bit; the hook DLL is 64-bit, so it runs unhooked",
+				  (unsigned long) pid);
+		else if (rc == -4)
+			snprintf (la->hook_note, sizeof la->hook_note,
+				  "the hook DLL's load in pid=%lu did not finish in time; it may "
+				  "still load, and the app is drivable either way",
+				  (unsigned long) pid);
+		else
+			snprintf (la->hook_note, sizeof la->hook_note,
+				  "pid=%lu is not hooked (%d); the message path drives it as "
+				  "before", (unsigned long) pid, rc);
+	}
 	if (rc)
 		fprintf (stderr, "wintest: hook: pid=%lu is not hooked (%d); the message path "
 			 "drives it as before\n", (unsigned long) pid, rc);
@@ -1759,20 +1793,6 @@ static int
 wintest_launch_job (void* arg)
 {
 	struct wintest_launch_args* la = (struct wintest_launch_args*) arg;
-
-	//NOTE: a debug:1 launch probes gdb BEFORE the process exists: a missing
-	//NOTE gdb fails the launch outright rather than silently running the app
-	//NOTE un-debugged (the plan's rule). The probe is resolution only — no
-	//NOTE process is touched here.
-	if (la->debug) {
-		char gdb[512];
-		if (!wintest_debug_probe_gdb (gdb, sizeof gdb)) {
-			la->debug_rc = -1;
-			fprintf (stderr, "wintest: debug: launch asked for gdb but none "
-				 "was found (PATH, " WINTEST_GDB_FALLBACK ", or --gdb=)\n");
-			return 3;
-		}
-	}
 
 	// Build the command line, then its UTF-16 form for CreateProcessW.
 	wchar_t* wcmd = wintest_launch_cmdline (la->path, la->args, la->nargs);
@@ -1945,12 +1965,14 @@ wintest_launch_job (void* arg)
 	//NOTE app is continued (resume-then-attach — see debug.c's header for why
 	//NOTE not attach-while-suspended). This blocks the launch job for the
 	//NOTE attach handshake (bounded, ~a second in the common case); the window
-	//NOTE wait below runs unchanged alongside it. An attach failure is NOT a
-	//NOTE launch failure: the app keeps running un-debugged and debug_rc says
-	//NOTE so for the reply. gdb joins the launch job (a handle of its own) so
-	//NOTE the server's death takes it too.
+	//NOTE wait below runs unchanged alongside it. Neither a missing gdb (-1)
+	//NOTE nor an attach failure (-2) is a launch failure: the app keeps
+	//NOTE running un-debugged and debug_rc says which, for the reply. gdb
+	//NOTE joins the launch job (a handle of its own) so the server's death
+	//NOTE takes it too.
 	if (la->debug)
-		la->debug_rc = wintest_debug_start (pi.dwProcessId, ljob);
+		la->debug_rc = wintest_debug_start (pi.dwProcessId, ljob,
+						    la->debug_note, sizeof la->debug_note);
 
 	// Poll for the first visible window of the child OR of any process in its job —
 	// the launcher, bootstrapper, IFEO shim and Store-stub pattern, where the
@@ -1995,7 +2017,7 @@ wintest_launch_job (void* arg)
 			//NOTE: it lives; the descendant that showed the window is already
 			//NOTE: watched by the adopt above.
 			wintest_launch_watch (pi.hProcess, pi.dwProcessId);
-			wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, wpid);
+			wintest_launch_hook (la, pi.dwProcessId, pi.hProcess, wpid);
 			return 0;
 		}
 		if (WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0) {
@@ -2036,7 +2058,7 @@ wintest_launch_job (void* arg)
 		GetWindowThreadProcessId (late, &wpid);
 		la->window_pid = wpid;
 		wintest_launch_watch (pi.hProcess, pi.dwProcessId);
-		wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, wpid);
+		wintest_launch_hook (la, pi.dwProcessId, pi.hProcess, wpid);
 		return 0;
 	}
 
@@ -2044,7 +2066,7 @@ wintest_launch_job (void* arg)
 	//NOTE: slow launcher; the caller reports the pid either way, and a slow
 	//NOTE: launcher that never exits is still tracked and watched.
 	wintest_launch_watch (pi.hProcess, pi.dwProcessId);
-	wintest_launch_hook (la->hook, pi.dwProcessId, pi.hProcess, 0);
+	wintest_launch_hook (la, pi.dwProcessId, pi.hProcess, 0);
 	return 1;
 }
 
@@ -2052,16 +2074,24 @@ wintest_launch_job (void* arg)
 int
 wintest_launch_agent (const char* path, const char* const* args, size_t nargs, const char* cwd,
 		      int wait_ms, int hook, int debug, DWORD* pid_out, DWORD* exit_code_out,
-		      DWORD* window_pid_out, DWORD* desc_pid_out, int* debug_rc_out)
+		      DWORD* window_pid_out, DWORD* desc_pid_out, int* debug_rc_out,
+		      char* hook_note_out, size_t hook_note_cap,
+		      char* debug_note_out, size_t debug_note_cap)
 {
 	struct wintest_launch_args la = { path, args, nargs, cwd, wait_ms, hook, debug,
-					  0, 0, 0, 0, 0 };
+					  0, 0, 0, 0, 0, { 0 }, { 0 } };
 	int rc = wintest_launch_job (&la);
 	if (pid_out) *pid_out = la.pid;
 	if (exit_code_out) *exit_code_out = la.exit_code;
 	if (window_pid_out) *window_pid_out = la.window_pid;
 	if (desc_pid_out) *desc_pid_out = la.desc_pid;
 	if (debug_rc_out) *debug_rc_out = la.debug_rc;
+	//NOTE: the hook and the debug session both ran inside the job above, so
+	//NOTE the notes are ready here.
+	if (hook_note_out && hook_note_cap)
+		snprintf (hook_note_out, hook_note_cap, "%s", la.hook_note);
+	if (debug_note_out && debug_note_cap)
+		snprintf (debug_note_out, debug_note_cap, "%s", la.debug_note);
 	return rc;
 }
 

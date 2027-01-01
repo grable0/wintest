@@ -382,15 +382,23 @@ static void
 test_gdb_find (void)
 {
 	char out[512];
-	//NOTE: the override wins and is used as given.
+	//NOTE: the override wins when the file is there — every candidate is
+	//NOTE existence-checked now, so the path has to name something real.
+	wdebug_gdb_override = "C:\\Windows\\System32\\cmd.exe";
+	CHECK (wdebug_find (out, sizeof out));
+	CHECK (!strcmp (out, "C:\\Windows\\System32\\cmd.exe"));
+	//NOTE: an override that names no file falls through to the next
+	//NOTE candidate: the resolve still succeeds on a box that has gdb, but
+	//NOTE never with the missing override's own path.
 	wdebug_gdb_override = "C:\\some\\where\\gdb.exe";
 	CHECK (wdebug_find (out, sizeof out));
-	CHECK (!strcmp (out, "C:\\some\\where\\gdb.exe"));
+	CHECK (strcmp (out, "C:\\some\\where\\gdb.exe") != 0);
 	//NOTE: an override too long for the buffer fails rather than truncates.
 	CHECK (!wdebug_find (out, 8));
-	//NOTE: no override: PATH's gdb.exe or the w64devkit fallback. This box has
-	//NOTE gdb (the probes ran against it), so the resolve succeeds; a machine
-	//NOTE without it would fail here, which is the honest answer.
+	//NOTE: no override: PATH's gdb.exe or the existence-checked w64devkit
+	//NOTE fallback. This box has gdb (the probes ran against it), so the
+	//NOTE resolve succeeds; a machine without it would fail here, which is
+	//NOTE the honest answer.
 	wdebug_gdb_override = NULL;
 	CHECK (wdebug_find (out, sizeof out));
 	CHECK (out[0]);

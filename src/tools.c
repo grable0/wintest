@@ -665,7 +665,12 @@ struct wintest_launch_job {
 	DWORD exit_code;		// when the child exited before showing a window
 	DWORD window_pid;		// the pid whose window ended the wait
 	DWORD desc_pid;			// first live process the child spawned, if any
-	int debug_rc;			// wintest_debug_start's result (0 = attached)
+	int debug_rc;			// wintest_debug_start's result (0 = attached,
+					// -1 no gdb, -2 the attach failed)
+	char hook_note[512];		// the reply's one-line hook note (empty = silent)
+	char debug_note[512];		// the reply's one-line debug note: a --gdb=
+					// override that was not used or not found
+					// at all (empty = silent)
 	char text[2048];
 };
 
@@ -676,16 +681,9 @@ wintest_launch_run (void* a)
 	struct wintest_launch_job* j = (struct wintest_launch_job*) a;
 	int rc = wintest_launch_agent (j->path, (const char* const*) j->args.v, j->args.n, j->cwd,
 				       j->wait_ms, j->hook, j->debug, &j->pid, &j->exit_code,
-				       &j->window_pid, &j->desc_pid, &j->debug_rc);
-	if (rc == 3) {
-		//NOTE: debug:1 with no gdb anywhere: the launch failed outright,
-		//NOTE before the process existed (the plan's rule — never a silent
-		//NOTE un-debugged launch).
-		snprintf (j->text, sizeof j->text,
-			  "launch failed: debug:1 was asked for but no gdb was found "
-			  "(gdb.exe on PATH, " WINTEST_GDB_FALLBACK ", or --gdb=PATH)");
-		return -1;
-	}
+				       &j->window_pid, &j->desc_pid, &j->debug_rc,
+				       j->hook_note, sizeof j->hook_note,
+				       j->debug_note, sizeof j->debug_note);
 	if (rc < 0) {
 		snprintf (j->text, sizeof j->text, "launch failed: CreateProcess error %d", -rc);
 		return -1;
@@ -744,17 +742,53 @@ wintest_launch_run (void* a)
 
 	//NOTE: the debug:1 note on the reply: the session's fate goes here — the
 	//NOTE app runs normally either way, and the reader needs to know whether
-	//NOTE the debug tool has something to drive.
-	if (j->debug && j->debug_rc == 0 && rc != 2) {
-		strncat (j->text,
-			  "\nrunning under gdb (debug session); the app runs normally — "
-			  "use the debug tool to control it",
-			  sizeof j->text - strlen (j->text) - 1);
-	} else if (j->debug && j->debug_rc != 0 && rc != 2) {
-		strncat (j->text,
-			  "\ndebug session failed: the gdb attach did not complete — the app "
-			  "runs un-debugged (debug action:status for details)",
-			  sizeof j->text - strlen (j->text) - 1);
+	//NOTE the debug tool has something to drive. Neither a missing gdb nor an
+	//NOTE attach failure is a launch failure: the app runs un-debugged and
+	//NOTE the note says which happened. A --gdb= override that named no file
+	//NOTE comes with its own line (debug_note): which gdb was used instead,
+	//NOTE or — with no gdb anywhere — that the server's configuration is
+	//NOTE wrong, so the agent can tell the user whose config it is.
+	if (j->debug && rc != 2) {
+		if (j->debug_rc == 0) {
+			strncat (j->text,
+				  "\nrunning under gdb (debug session); the app runs normally — "
+				  "use the debug tool to control it",
+				  sizeof j->text - strlen (j->text) - 1);
+			if (j->debug_note[0]) {
+				char extra[640];
+				snprintf (extra, sizeof extra, "\n%s", j->debug_note);
+				strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
+			}
+		} else if (j->debug_rc == -1) {
+			if (j->debug_note[0]) {
+				char extra[640];
+				snprintf (extra, sizeof extra, "\ndebug mode failed: %s",
+					  j->debug_note);
+				strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
+			} else {
+				strncat (j->text,
+					  "\ndebug mode failed: no gdb was found (gdb.exe on PATH, "
+					  WINTEST_GDB_FALLBACK ", or --gdb=PATH) — the app runs "
+					  "un-debugged",
+					  sizeof j->text - strlen (j->text) - 1);
+			}
+		} else {
+			strncat (j->text,
+				  "\ndebug session failed: the gdb attach did not complete — the app "
+				  "runs un-debugged (debug action:status for details)",
+				  sizeof j->text - strlen (j->text) - 1);
+		}
+	}
+
+	//NOTE: the hook's note on the reply: every way an app can end up unhooked
+	//NOTE — or hooked after a WINTEST_HOOK_DLL miss — is named here, so the
+	//NOTE agent is told at launch instead of finding out later from
+	//NOTE describe_window. Empty when the hook went in cleanly or was not
+	//NOTE asked for.
+	if (j->hook_note[0]) {
+		char extra[640];
+		snprintf (extra, sizeof extra, "\nhook: %s", j->hook_note);
+		strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
 	}
 
 	// List the desktop's windows for context.
@@ -789,7 +823,8 @@ launch_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	    !get_str (tool, ucbr, "cwd", cwd, sizeof cwd, false))
 		return;
 
-	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 1, 0, 0, 0, 0, 0, 0, { 0 } };
+	struct wintest_launch_job j = { NULL, { NULL, 0, 0 }, NULL, wait_ms, 1, 0, 0, 0, 0, 0, 0,
+					{ 0 }, { 0 }, { 0 } };
 	j.hook = get_i32 (tool, ucbr, "hook", 1);
 	if (j.hook == INT32_MIN) return;
 	j.debug = get_i32 (tool, ucbr, "debug", 0);
@@ -3558,12 +3593,18 @@ static const struct wintest_tprop launch_props[] = {
 	P_IO ("hook", "Inject the input hook into the app (default 1: on). 0 starts it unhooked "
 		      "— for an app that does not like being hooked, or needs none of it; the "
 		      "message path drives it as before. A 32-bit target is skipped either way, "
-		      "since the hook DLL is 64-bit. describe_window says which it is."),
+		      "since the hook DLL is 64-bit. A missing hook DLL never fails the launch: "
+		      "the reply says the app runs unhooked and why, and a WINTEST_HOOK_DLL that "
+		      "names no file falls back to the DLL beside the executable. describe_window "
+		      "says which it is."),
 	P_IO ("debug", "Launch under gdb (default 0: off). 1 resumes the app on its normal "
 		      "schedule, then gdb attaches to the running process and continues it — the "
 		      "app keeps its real pid and every other tool keeps working against it; the "
-		      "debug tool drives gdb from there. A debug launch with no gdb found fails "
-		      "outright (--gdb=PATH on the server picks the binary)."),
+		      "debug tool drives gdb from there. Every gdb candidate is existence-checked "
+		      "and the first hit wins, so a server --gdb=PATH that names no file falls "
+		      "through to the gdb that is there and the reply says which was used; with "
+		      "no gdb anywhere the app still launches and the reply says debug mode failed "
+		      "and that the server's --gdb configuration is wrong."),
 };
 
 static const struct wintest_tprop shot_props[] = {

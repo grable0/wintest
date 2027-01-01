@@ -12,8 +12,8 @@
 //   DLL and so works on an app wintest did not hook, or could not.
 //
 // Nothing here ever fails a launch: a target that cannot be hooked (32-bit,
-// access denied, no DLL beside the exe) is still driven through the message path
-// exactly as before, and the report says hook=none.
+// access denied, no DLL anywhere) is still driven through the message path
+// exactly as before — the report says hook=none and the launch reply says why.
 
 #include "wintest.h"
 #include "wintest_hook.h"
@@ -238,20 +238,40 @@ wintest_hook_drop_all (void)
 //	injection
 //
 
-// The DLL's path: hook/wintest_hook.dll beside this exe, or $WINTEST_HOOK_DLL
-// when it is set (a build that keeps the DLL elsewhere). 0 success, -1 when
-// neither place has it — then the app is simply not hooked, and the caller says
-// so on stderr rather than failing the launch.
+// The DLL's path, by the resolution rules (first hit wins):
+//
+//   1. WINTEST_HOOK_DLL, when set and the file is there;
+//   2. its miss is not a failure: fall through to the defaults below, and
+//      *env_miss says so — the caller's note names both paths;
+//   3. wintest_hook.dll beside this exe — the location a release keeps it in;
+//   4. hook\wintest_hook.dll beside this exe — where the build tree puts it;
+//   5. nothing anywhere: the app is simply not hooked, and the caller says so
+//      rather than failing the launch.
+//
+// 0 the path in out is the one to use, 1 it is a default found after the env
+// path missed (note the miss), -1 nothing anywhere. env_miss (when not NULL)
+// receives the env value that missed, for the note; it stays empty when the
+// env was not set or did not miss.
 static int
-wintest_hook_dll_path (wchar_t* out, size_t cap)
+wintest_hook_dll_path (wchar_t* out, size_t cap, wchar_t* env_miss, size_t env_cap)
 {
+	if (env_miss && env_cap) env_miss[0] = L'\0';
 	const wchar_t* env = _wgetenv (L"WINTEST_HOOK_DLL");
+	bool env_missed = false;
 	if (env && *env) {
-		if (GetFileAttributesW (env) == INVALID_FILE_ATTRIBUTES) return -1;
-		size_t len = wcslen (env);
-		if (len + 1 > cap) return -1;
-		memcpy (out, env, (len + 1) * sizeof *out);
-		return 0;
+		if (GetFileAttributesW (env) != INVALID_FILE_ATTRIBUTES) {
+			size_t len = wcslen (env);
+			if (len + 1 > cap) return -1;
+			memcpy (out, env, (len + 1) * sizeof *out);
+			return 0;
+		}
+		env_missed = true;
+		if (env_miss && env_cap) {
+			size_t len = wcslen (env);
+			if (len + 1 > env_cap) len = env_cap - 1;
+			memcpy (env_miss, env, len * sizeof *env_miss);
+			env_miss[len] = L'\0';
+		}
 	}
 	wchar_t exe[MAX_PATH * 4];
 	DWORD n = GetModuleFileNameW (NULL, exe, (DWORD) (sizeof exe / sizeof *exe));
@@ -261,14 +281,17 @@ wintest_hook_dll_path (wchar_t* out, size_t cap)
 	//NOTE: joined by hand rather than with a printf family: mingw's swprintf is
 	//NOTE the Microsoft one unless __USE_MINGW_ANSI_STDIO is set, and this build
 	//NOTE sets it the other way.
-	static const wchar_t tail[] = L"hook\\wintest_hook.dll";
+	static const wchar_t* const tails[] = { L"wintest_hook.dll", L"hook\\wintest_hook.dll" };
 	size_t base = (size_t) (slash - exe) + 1;	//NOTE: up to and including the slash.
-	size_t tlen = wcslen (tail);
-	if (base + tlen + 1 > cap) return -1;
-	memcpy (out, exe, base * sizeof *out);
-	memcpy (out + base, tail, (tlen + 1) * sizeof *out);
-	if (GetFileAttributesW (out) == INVALID_FILE_ATTRIBUTES) return -1;
-	return 0;
+	for (size_t i = 0; i < WINTEST_COUNTOF (tails); i++) {
+		size_t tlen = wcslen (tails[i]);
+		if (base + tlen + 1 > cap) continue;
+		memcpy (out, exe, base * sizeof *out);
+		memcpy (out + base, tails[i], (tlen + 1) * sizeof *out);
+		if (GetFileAttributesW (out) == INVALID_FILE_ATTRIBUTES) continue;
+		return env_missed ? 1 : 0;
+	}
+	return -1;
 }
 
 // Is the target 32-bit? The DLL is 64-bit, and a 32-bit process cannot load it.
@@ -288,8 +311,12 @@ wintest_hook_is_wow (HANDLE hproc)
 // refuses remote threads costs a wait and not the launch.
 // 0 injected, negative why: -1 no DLL to inject, -2 32-bit target, -3 the write
 // or the thread failed, -4 the load did not finish in time.
+// note/notecap (when not NULL) receive the launch reply's one-line hook note:
+// the -1 reason, or the env-miss fallback ("WINTEST_HOOK_DLL=... not found —
+// using ... instead") when the DLL was found after all; untouched otherwise,
+// and the caller fills in its own reasons for the other negative rcs.
 int
-wintest_hook_inject (HANDLE hproc, DWORD pid)
+wintest_hook_inject (HANDLE hproc, DWORD pid, char* note, size_t notecap)
 {
 	if (!hproc) return -3;
 	if (wintest_hook_is_wow (hproc)) {
@@ -298,10 +325,28 @@ wintest_hook_inject (HANDLE hproc, DWORD pid)
 		return -2;
 	}
 	wchar_t dll[MAX_PATH * 4];
-	if (wintest_hook_dll_path (dll, sizeof dll / sizeof *dll)) {
-		fprintf (stderr, "wintest: hook: no hook/wintest_hook.dll beside wintest.exe (or "
-			 "in WINTEST_HOOK_DLL); pid=%lu runs unhooked\n", (unsigned long) pid);
+	wchar_t env_miss[MAX_PATH * 4];
+	int found = wintest_hook_dll_path (dll, sizeof dll / sizeof *dll,
+					   env_miss, sizeof env_miss / sizeof *env_miss);
+	if (found < 0) {
+		fprintf (stderr, "wintest: hook: no hook DLL beside wintest.exe, in its "
+			 "hook\\ directory, or in WINTEST_HOOK_DLL; pid=%lu runs unhooked\n",
+			 (unsigned long) pid);
+		if (note && notecap)
+			snprintf (note, notecap,
+				  "no hook DLL beside wintest.exe (or in its hook\\ directory) "
+				  "— the app runs unhooked; the message path drives it");
 		return -1;
+	}
+	if (found == 1 && note && notecap) {
+		char envu[MAX_PATH * 4] = { 0 };
+		char dllu[MAX_PATH * 4] = { 0 };
+		wintest_wtext_to_utf8 (env_miss, (int) wcslen (env_miss), envu, sizeof envu);
+		wintest_wtext_to_utf8 (dll, (int) wcslen (dll), dllu, sizeof dllu);
+		snprintf (note, notecap, "WINTEST_HOOK_DLL=%s not found — using %s instead",
+			  envu, dllu);
+		fprintf (stderr, "wintest: hook: WINTEST_HOOK_DLL=%ls not found; using %ls "
+			 "instead\n", env_miss, dll);
 	}
 	if (!wintest_hook_for_pid (pid)) {
 		//NOTE: the block is what the DLL opens; without one it would load and
