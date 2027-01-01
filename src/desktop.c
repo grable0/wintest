@@ -1627,10 +1627,11 @@ struct wintest_launch_args {
 					// -1 no gdb, -2 the attach failed; the app
 					// runs un-debugged on either, and the
 					// launch reply says which)
-	char hook_note[512];		// the launch reply's one-line hook note
+	char hook_note[1024];		// the launch reply's one-line hook note
 					// (empty = nothing to tell)
-	char debug_note[512];		// the launch reply's one-line debug note
-					// (a --gdb= override that was not used or
+	char debug_note[1024];		// the launch reply's one-line debug note
+					// (a configured gdb source — --gdb= or
+					// WINTEST_GDB_PATH — that was not used or
 					// not found at all; empty = nothing to
 					// tell)
 };
@@ -1731,7 +1732,9 @@ wintest_launch_watch (HANDLE hnd, DWORD pid)
 //NOTE access denied, no DLL anywhere — is still on the desktop, still
 //NOTE screenshottable and still driven through the message path; the reason
 //NOTE lands in la->hook_note (empty when the hook went in cleanly) and the
-//NOTE launch reply carries it; describe_window says hook=none.
+//NOTE launch reply carries it; describe_window then says hook=block only (the
+//NOTE block exists, the DLL is not in the process) — or hook=none when even the
+//NOTE state block could not be made.
 static void
 wintest_launch_hook (struct wintest_launch_args* la, DWORD root_pid, HANDLE root_hnd,
 		     DWORD window_pid)
@@ -1764,8 +1767,8 @@ wintest_launch_hook (struct wintest_launch_args* la, DWORD root_pid, HANDLE root
 		return;
 	}
 	//NOTE: inject fills the note itself for the DLL's own misses (no DLL
-	//NOTE anywhere, or WINTEST_HOOK_DLL missing and a fallback used); what
-	//NOTE it leaves empty, this records — mirroring the stderr lines.
+	//NOTE anywhere, or a --hook=/WINTEST_HOOK_DLL miss with a fallback used);
+	//NOTE what it leaves empty, this records — mirroring the stderr lines.
 	int rc = wintest_hook_inject (hnd, pid, la->hook_note, sizeof la->hook_note);
 	if (hnd != root_hnd) CloseHandle (hnd);
 	if (rc && !la->hook_note[0]) {

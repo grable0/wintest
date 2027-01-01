@@ -238,24 +238,58 @@ wintest_hook_drop_all (void)
 //	injection
 //
 
+// The hook DLL override main.c's --hook= stores (static, NULL when not
+// given). argv lives as long as the process, so the pointer is kept as-is.
+// Checked before WINTEST_HOOK_DLL and the default locations, so the CLI beats
+// the env var.
+static const char* wintest_hook_dll_override;
+
+void
+wintest_hook_set_dll (const char* path)
+{
+	wintest_hook_dll_override = path;
+}
+
 // The DLL's path, by the resolution rules (first hit wins):
 //
-//   1. WINTEST_HOOK_DLL, when set and the file is there;
-//   2. its miss is not a failure: fall through to the defaults below, and
-//      *env_miss says so — the caller's note names both paths;
-//   3. wintest_hook.dll beside this exe — the location a release keeps it in;
-//   4. hook\wintest_hook.dll beside this exe — where the build tree puts it;
-//   5. nothing anywhere: the app is simply not hooked, and the caller says so
+//   1. the --hook= override, when set and the file is there;
+//   2. WINTEST_HOOK_DLL, when set and the file is there;
+//   3. a miss is not a failure: fall through to the defaults below, and
+//      *cli_miss / *env_miss say so — the caller's note names the source;
+//   4. wintest_hook.dll beside this exe — the location a release keeps it in;
+//   5. hook\wintest_hook.dll beside this exe — where the build tree puts it;
+//   6. nothing anywhere: the app is simply not hooked, and the caller says so
 //      rather than failing the launch.
 //
-// 0 the path in out is the one to use, 1 it is a default found after the env
-// path missed (note the miss), -1 nothing anywhere. env_miss (when not NULL)
-// receives the env value that missed, for the note; it stays empty when the
-// env was not set or did not miss.
+// The CLI override beats the env var: a --hook= hit returns before the env is
+// read, so a bogus WINTEST_HOOK_DLL behind a working --hook= is never noticed.
+//
+// 0 the path in out is the one to use, 1 it is a default found after a
+// configured source missed (note the miss), -1 nothing anywhere. cli_miss (when
+// not NULL) reports a --hook= that was given and named no file; env_miss (when
+// not NULL) receives the env value that was set and named no file, for the
+// note — both stay empty when they did not miss.
 static int
-wintest_hook_dll_path (wchar_t* out, size_t cap, wchar_t* env_miss, size_t env_cap)
+wintest_hook_dll_path (wchar_t* out, size_t cap, bool* cli_miss,
+		       wchar_t* env_miss, size_t env_cap)
 {
+	if (cli_miss) *cli_miss = false;
 	if (env_miss && env_cap) env_miss[0] = L'\0';
+	if (wintest_hook_dll_override && *wintest_hook_dll_override) {
+		wchar_t wov[32768];
+		int wn = MultiByteToWideChar (CP_UTF8, 0, wintest_hook_dll_override, -1,
+					      wov, (int) (sizeof wov / sizeof *wov));
+		if (wn > 0 && (size_t) wn < sizeof wov / sizeof *wov
+		    && GetFileAttributesW (wov) != INVALID_FILE_ATTRIBUTES) {
+			size_t len = wcslen (wov);
+			if (len + 1 > cap) return -1;
+			memcpy (out, wov, (len + 1) * sizeof *out);
+			return 0;
+		}
+		if (cli_miss) *cli_miss = true;
+		//NOTE: the miss falls through — a DLL that is there is a DLL,
+		//NOTE however it was found.
+	}
 	const wchar_t* env = _wgetenv (L"WINTEST_HOOK_DLL");
 	bool env_missed = false;
 	if (env && *env) {
@@ -283,13 +317,14 @@ wintest_hook_dll_path (wchar_t* out, size_t cap, wchar_t* env_miss, size_t env_c
 	//NOTE sets it the other way.
 	static const wchar_t* const tails[] = { L"wintest_hook.dll", L"hook\\wintest_hook.dll" };
 	size_t base = (size_t) (slash - exe) + 1;	//NOTE: up to and including the slash.
+	bool configured_missed = (cli_miss && *cli_miss) || env_missed;
 	for (size_t i = 0; i < WINTEST_COUNTOF (tails); i++) {
 		size_t tlen = wcslen (tails[i]);
 		if (base + tlen + 1 > cap) continue;
 		memcpy (out, exe, base * sizeof *out);
 		memcpy (out + base, tails[i], (tlen + 1) * sizeof *out);
 		if (GetFileAttributesW (out) == INVALID_FILE_ATTRIBUTES) continue;
-		return env_missed ? 1 : 0;
+		return configured_missed ? 1 : 0;
 	}
 	return -1;
 }
@@ -312,9 +347,10 @@ wintest_hook_is_wow (HANDLE hproc)
 // 0 injected, negative why: -1 no DLL to inject, -2 32-bit target, -3 the write
 // or the thread failed, -4 the load did not finish in time.
 // note/notecap (when not NULL) receive the launch reply's one-line hook note:
-// the -1 reason, or the env-miss fallback ("WINTEST_HOOK_DLL=... not found —
-// using ... instead") when the DLL was found after all; untouched otherwise,
-// and the caller fills in its own reasons for the other negative rcs.
+// the -1 reason, or the configured-source fallback ("--hook=... /
+// WINTEST_HOOK_DLL=... not found — using ... instead") when the DLL was found
+// after all; untouched otherwise, and the caller fills in its own reasons for
+// the other negative rcs.
 int
 wintest_hook_inject (HANDLE hproc, DWORD pid, char* note, size_t notecap)
 {
@@ -326,27 +362,51 @@ wintest_hook_inject (HANDLE hproc, DWORD pid, char* note, size_t notecap)
 	}
 	wchar_t dll[MAX_PATH * 4];
 	wchar_t env_miss[MAX_PATH * 4];
-	int found = wintest_hook_dll_path (dll, sizeof dll / sizeof *dll,
+	bool cli_miss = false;
+	int found = wintest_hook_dll_path (dll, sizeof dll / sizeof *dll, &cli_miss,
 					   env_miss, sizeof env_miss / sizeof *env_miss);
+	//NOTE: the configured sources that missed, as the note names them. A hit
+	//NOTE at any source stops the resolve, so miss stays empty on a clean one.
+	bool env_given_missed = env_miss[0] != L'\0';
+	bool both = cli_miss && env_given_missed;
+	char miss[512];
+	miss[0] = '\0';
+	if (both || cli_miss || env_given_missed) {
+		char envu[MAX_PATH * 4] = { 0 };
+		if (env_given_missed)
+			wintest_wtext_to_utf8 (env_miss, (int) wcslen (env_miss), envu, sizeof envu);
+		if (both)
+			snprintf (miss, sizeof miss, "--hook=%s and WINTEST_HOOK_DLL=%s",
+				  wintest_hook_dll_override, envu);
+		else if (cli_miss)
+			snprintf (miss, sizeof miss, "--hook=%s", wintest_hook_dll_override);
+		else
+			snprintf (miss, sizeof miss, "WINTEST_HOOK_DLL=%s", envu);
+	}
 	if (found < 0) {
 		fprintf (stderr, "wintest: hook: no hook DLL beside wintest.exe, in its "
-			 "hook\\ directory, or in WINTEST_HOOK_DLL; pid=%lu runs unhooked\n",
-			 (unsigned long) pid);
-		if (note && notecap)
-			snprintf (note, notecap,
-				  "no hook DLL beside wintest.exe (or in its hook\\ directory) "
-				  "— the app runs unhooked; the message path drives it");
+			 "hook\\ directory, in WINTEST_HOOK_DLL, or in --hook=; pid=%lu runs "
+			 "unhooked\n", (unsigned long) pid);
+		if (note && notecap) {
+			if (miss[0])
+				snprintf (note, notecap,
+					  "the %s configured for this server %s not found, and "
+					  "there is no hook DLL beside wintest.exe (or in its "
+					  "hook\\ directory) either — the app runs unhooked; "
+					  "the message path drives it",
+					  miss, both ? "were" : "was");
+			else
+				snprintf (note, notecap,
+					  "no hook DLL beside wintest.exe (or in its hook\\ directory) "
+					  "— the app runs unhooked; the message path drives it");
+		}
 		return -1;
 	}
-	if (found == 1 && note && notecap) {
-		char envu[MAX_PATH * 4] = { 0 };
+	if (found == 1 && note && notecap && miss[0]) {
 		char dllu[MAX_PATH * 4] = { 0 };
-		wintest_wtext_to_utf8 (env_miss, (int) wcslen (env_miss), envu, sizeof envu);
 		wintest_wtext_to_utf8 (dll, (int) wcslen (dll), dllu, sizeof dllu);
-		snprintf (note, notecap, "WINTEST_HOOK_DLL=%s not found — using %s instead",
-			  envu, dllu);
-		fprintf (stderr, "wintest: hook: WINTEST_HOOK_DLL=%ls not found; using %ls "
-			 "instead\n", env_miss, dll);
+		snprintf (note, notecap, "%s not found — using %s instead", miss, dllu);
+		fprintf (stderr, "wintest: hook: %s not found; using %ls instead\n", miss, dll);
 	}
 	if (!wintest_hook_for_pid (pid)) {
 		//NOTE: the block is what the DLL opens; without one it would load and

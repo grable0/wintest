@@ -667,9 +667,9 @@ struct wintest_launch_job {
 	DWORD desc_pid;			// first live process the child spawned, if any
 	int debug_rc;			// wintest_debug_start's result (0 = attached,
 					// -1 no gdb, -2 the attach failed)
-	char hook_note[512];		// the reply's one-line hook note (empty = silent)
-	char debug_note[512];		// the reply's one-line debug note: a --gdb=
-					// override that was not used or not found
+	char hook_note[1024];		// the reply's one-line hook note (empty = silent)
+	char debug_note[1024];		// the reply's one-line debug note: a configured
+					// gdb source that was not used or not found
 					// at all (empty = silent)
 	char text[2048];
 };
@@ -744,10 +744,11 @@ wintest_launch_run (void* a)
 	//NOTE app runs normally either way, and the reader needs to know whether
 	//NOTE the debug tool has something to drive. Neither a missing gdb nor an
 	//NOTE attach failure is a launch failure: the app runs un-debugged and
-	//NOTE the note says which happened. A --gdb= override that named no file
-	//NOTE comes with its own line (debug_note): which gdb was used instead,
-	//NOTE or — with no gdb anywhere — that the server's configuration is
-	//NOTE wrong, so the agent can tell the user whose config it is.
+	//NOTE the note says which happened. A configured gdb source (--gdb= or
+	//NOTE WINTEST_GDB_PATH) that named no file comes with its own line
+	//NOTE (debug_note): which gdb was used instead, or — with no gdb anywhere
+	//NOTE — that the server's configuration is wrong, so the agent can tell
+	//NOTE the user whose config it is.
 	if (j->debug && rc != 2) {
 		if (j->debug_rc == 0) {
 			strncat (j->text,
@@ -755,20 +756,20 @@ wintest_launch_run (void* a)
 				  "use the debug tool to control it",
 				  sizeof j->text - strlen (j->text) - 1);
 			if (j->debug_note[0]) {
-				char extra[640];
+				char extra[1280];
 				snprintf (extra, sizeof extra, "\n%s", j->debug_note);
 				strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
 			}
 		} else if (j->debug_rc == -1) {
 			if (j->debug_note[0]) {
-				char extra[640];
+				char extra[1280];
 				snprintf (extra, sizeof extra, "\ndebug mode failed: %s",
 					  j->debug_note);
 				strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
 			} else {
 				strncat (j->text,
-					  "\ndebug mode failed: no gdb was found (gdb.exe on PATH, "
-					  WINTEST_GDB_FALLBACK ", or --gdb=PATH) — the app runs "
+					  "\ndebug mode failed: no gdb was found (--gdb=PATH, "
+					  "WINTEST_GDB_PATH, or gdb.exe on PATH) — the app runs "
 					  "un-debugged",
 					  sizeof j->text - strlen (j->text) - 1);
 			}
@@ -781,12 +782,12 @@ wintest_launch_run (void* a)
 	}
 
 	//NOTE: the hook's note on the reply: every way an app can end up unhooked
-	//NOTE — or hooked after a WINTEST_HOOK_DLL miss — is named here, so the
-	//NOTE agent is told at launch instead of finding out later from
+	//NOTE — or hooked after a --hook=/WINTEST_HOOK_DLL miss — is named here,
+	//NOTE so the agent is told at launch instead of finding out later from
 	//NOTE describe_window. Empty when the hook went in cleanly or was not
 	//NOTE asked for.
 	if (j->hook_note[0]) {
-		char extra[640];
+		char extra[1280];
 		snprintf (extra, sizeof extra, "\nhook: %s", j->hook_note);
 		strncat (j->text, extra, sizeof j->text - strlen (j->text) - 1);
 	}
@@ -3593,18 +3594,16 @@ static const struct wintest_tprop launch_props[] = {
 	P_IO ("hook", "Inject the input hook into the app (default 1: on). 0 starts it unhooked "
 		      "— for an app that does not like being hooked, or needs none of it; the "
 		      "message path drives it as before. A 32-bit target is skipped either way, "
-		      "since the hook DLL is 64-bit. A missing hook DLL never fails the launch: "
-		      "the reply says the app runs unhooked and why, and a WINTEST_HOOK_DLL that "
-		      "names no file falls back to the DLL beside the executable. describe_window "
-		      "says which it is."),
+		      "since the hook DLL is 64-bit. An app that cannot be hooked never fails "
+		      "the launch: it runs unhooked and the reply says so and why. "
+		      "describe_window reports whether the hook is alive in the app and which "
+		      "input APIs it uses."),
 	P_IO ("debug", "Launch under gdb (default 0: off). 1 resumes the app on its normal "
 		      "schedule, then gdb attaches to the running process and continues it — the "
 		      "app keeps its real pid and every other tool keeps working against it; the "
-		      "debug tool drives gdb from there. Every gdb candidate is existence-checked "
-		      "and the first hit wins, so a server --gdb=PATH that names no file falls "
-		      "through to the gdb that is there and the reply says which was used; with "
-		      "no gdb anywhere the app still launches and the reply says debug mode failed "
-		      "and that the server's --gdb configuration is wrong."),
+		      "debug tool drives gdb from there. Neither a gdb that cannot be found nor "
+		      "one that fails to attach stops the launch: the app runs un-debugged and "
+		      "the reply says which failed and why."),
 };
 
 static const struct wintest_tprop shot_props[] = {

@@ -382,26 +382,49 @@ static void
 test_gdb_find (void)
 {
 	char out[512];
+	char env_miss[512];
+	bool cli_miss;
+	env_miss[0] = '\0';
+	//NOTE: the test sets its own process environment to exercise the read
+	//NOTE path (wintest itself only ever reads these variables, never writes
+	//NOTE them). _wputenv and the _wgetenv the resolver reads agree on this
+	//NOTE toolchain, so the value lands where wdebug_env_gdb looks for it.
+	_wputenv (L"WINTEST_GDB_PATH=C:\\some\\where\\gdb.exe");
 	//NOTE: the override wins when the file is there — every candidate is
-	//NOTE existence-checked now, so the path has to name something real.
+	//NOTE existence-checked now, so the path has to name something real — and
+	//NOTE the env var behind it is never consulted: the CLI beats the env, so
+	//NOTE neither miss flag is set.
 	wdebug_gdb_override = "C:\\Windows\\System32\\cmd.exe";
-	CHECK (wdebug_find (out, sizeof out));
+	CHECK (wdebug_find (out, sizeof out, &cli_miss, env_miss, sizeof env_miss));
 	CHECK (!strcmp (out, "C:\\Windows\\System32\\cmd.exe"));
+	CHECK (!cli_miss && !env_miss[0]);
 	//NOTE: an override that names no file falls through to the next
 	//NOTE candidate: the resolve still succeeds on a box that has gdb, but
-	//NOTE never with the missing override's own path.
+	//NOTE never with the missing override's own path, and cli_miss says so.
+	//NOTE The env var (also missing here) is consulted next and reported too.
 	wdebug_gdb_override = "C:\\some\\where\\gdb.exe";
-	CHECK (wdebug_find (out, sizeof out));
+	CHECK (wdebug_find (out, sizeof out, &cli_miss, env_miss, sizeof env_miss));
 	CHECK (strcmp (out, "C:\\some\\where\\gdb.exe") != 0);
-	//NOTE: an override too long for the buffer fails rather than truncates.
-	CHECK (!wdebug_find (out, 8));
-	//NOTE: no override: PATH's gdb.exe or the existence-checked w64devkit
-	//NOTE fallback. This box has gdb (the probes ran against it), so the
-	//NOTE resolve succeeds; a machine without it would fail here, which is
-	//NOTE the honest answer.
+	CHECK (cli_miss);
+	CHECK (env_miss[0]);
+	//NOTE: the env var wins when it names a file and there is no override.
+	_wputenv (L"WINTEST_GDB_PATH=C:\\Windows\\System32\\cmd.exe");
 	wdebug_gdb_override = NULL;
-	CHECK (wdebug_find (out, sizeof out));
+	CHECK (wdebug_find (out, sizeof out, &cli_miss, env_miss, sizeof env_miss));
+	CHECK (!strcmp (out, "C:\\Windows\\System32\\cmd.exe"));
+	CHECK (!cli_miss && !env_miss[0]);
+	//NOTE: an override too long for the buffer fails rather than truncates.
+	wdebug_gdb_override = "C:\\some\\where\\gdb.exe";
+	_wputenv (L"WINTEST_GDB_PATH=");
+	CHECK (!wdebug_find (out, 8, &cli_miss, env_miss, sizeof env_miss));
+	//NOTE: no override, no env: PATH's gdb.exe. This box has gdb (the probes
+	//NOTE ran against it), so the resolve succeeds; a machine without it
+	//NOTE would fail here, which is the honest answer.
+	wdebug_gdb_override = NULL;
+	CHECK (wdebug_find (out, sizeof out, &cli_miss, env_miss, sizeof env_miss));
 	CHECK (out[0]);
+	//NOTE: leave the environment clean for whatever runs next.
+	_wputenv (L"WINTEST_GDB_PATH=");
 }
 
 int

@@ -17,7 +17,7 @@
 static void
 usage (FILE* f)
 {
-	fputs ("usage: wintest [--scale=FACTOR] [--desktop=NAME] [--gdb=PATH]\n"
+	fputs ("usage: wintest [--scale=FACTOR] [--desktop=NAME] [--gdb=PATH] [--hook=PATH]\n"
 	       "\n"
 	       "MCP server (stdio) that launches Windows applications on a private\n"
 	       "desktop and drives them with synthesized input and PrintWindow\n"
@@ -32,12 +32,19 @@ usage (FILE* f)
 	       "                  a desktop — they would fight over its foreground and\n"
 	       "                  tear down each other's windows on cleanup.\n"
 	       "  --gdb=PATH      the gdb a `launch debug:1` attaches (the debug tool's\n"
-	       "                  debugger). Default: gdb.exe from PATH, then\n"
-	       "                  C:\\w64devkit\\bin\\gdb.exe — every candidate\n"
-	       "                  existence-checked, first hit wins. A --gdb=PATH that\n"
-	       "                  names no file falls through and the reply says which\n"
-	       "                  gdb was used; with no gdb anywhere the app still\n"
+	       "                  debugger). Default: the WINTEST_GDB_PATH env var, then\n"
+	       "                  gdb.exe from PATH — every candidate existence-checked,\n"
+	       "                  first hit wins, and --gdb= beats the env var. A path\n"
+	       "                  that names no file falls through and the reply says\n"
+	       "                  which gdb was used; with no gdb anywhere the app still\n"
 	       "                  launches and the reply says debug mode failed.\n"
+	       "  --hook=PATH     the hook DLL a launch injects. Default: the\n"
+	       "                  WINTEST_HOOK_DLL env var, then wintest_hook.dll beside\n"
+	       "                  this exe, then its hook\\ subdirectory — every candidate\n"
+	       "                  existence-checked, first hit wins, and --hook= beats the\n"
+	       "                  env var. A path that names no file falls through and the\n"
+	       "                  reply says which DLL was used; with no DLL anywhere the\n"
+	       "                  app still launches, unhooked, and the reply says so.\n"
 	       "  -h, --help      this message\n",
 	       f);
 }
@@ -57,6 +64,7 @@ main (int argc, char** argv)
 		{ "scale",   required_argument, NULL, 's' },
 		{ "desktop", required_argument, NULL, 'd' },
 		{ "gdb",     required_argument, NULL, 'g' },
+		{ "hook",    required_argument, NULL, 'H' },
 		{ "help",    no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -68,6 +76,11 @@ main (int argc, char** argv)
 				//NOTE: argv lives as long as the process, so the
 				//NOTE pointer is stored as-is (debug.c keeps it).
 				wintest_debug_set_gdb (optarg);
+				break;
+			case 'H':
+				//NOTE: argv lives as long as the process, so the
+				//NOTE pointer is stored as-is (hook.c keeps it).
+				wintest_hook_set_dll (optarg);
 				break;
 			case 'd': {
 				//NOTE: converted first and checked: the limit is on the

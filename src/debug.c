@@ -381,26 +381,61 @@ wdebug_path_exists (const char* utf8)
 	return GetFileAttributesW (wbuf) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Resolve the gdb path: the --gdb= override first, then PATH's gdb.exe, then
-// the w64devkit fallback — every candidate existence-checked, first hit wins,
-// and an override that names no file falls through to the next candidate like
-// any other miss (the launch's "no gdb was found" note names all three
-// sources, so it fires only when all three miss; an override "used as given"
-// without a check would make that note dead code). Returns true when found,
-// with the path in out (a caller-owned buffer; MAX_PATH is not enough for
-// long installs, so 32768 at the call site). Pure resolution, no process
-// touched.
+// The WINTEST_GDB_PATH value as UTF-8, or false when unset or empty: the env
+// source of the resolution, existence-checked like the --gdb= override. Read
+// through the W API and converted here, so the notes can quote it as-is.
 static bool
-wdebug_find (char* out, size_t cap)
+wdebug_env_gdb (char* out, size_t cap)
 {
+	const wchar_t* w = _wgetenv (L"WINTEST_GDB_PATH");
+	if (!w || !*w) return false;
+	int n = WideCharToMultiByte (CP_UTF8, 0, w, -1, out, (int) cap, NULL, NULL);
+	if (n <= 0 || (size_t) n >= cap) return false;
+	return true;
+}
+
+// Resolve the gdb path: the --gdb= override, then WINTEST_GDB_PATH, then
+// PATH's gdb.exe — every candidate existence-checked, first hit wins, and a
+// candidate that names no file falls through to the next like any other miss
+// (the launch's notes name every configured source that missed, so they fire
+// only when all of them miss; an override "used as given" without a check
+// would make those notes dead code). The CLI override beats the env var: a
+// --gdb= hit returns before the env is read, so a bogus WINTEST_GDB_PATH
+// behind a working --gdb= is never even noticed. Returns true when found,
+// with the path in out (a caller-owned buffer; MAX_PATH is not enough for
+// long installs, so 32768 at the call site). cli_miss (when not NULL) reports
+// a --gdb= that was given and named no file; env_miss (when not NULL) receives
+// the WINTEST_GDB_PATH value that was set and named no file, for the note.
+// Pure resolution: no process touched, no environment written.
+static bool
+wdebug_find (char* out, size_t cap, bool* cli_miss, char* env_miss, size_t env_cap)
+{
+	if (cli_miss) *cli_miss = false;
+	if (env_miss && env_cap) env_miss[0] = '\0';
 	if (wdebug_gdb_override && *wdebug_gdb_override) {
 		if (strlen (wdebug_gdb_override) >= cap) return false;
 		if (wdebug_path_exists (wdebug_gdb_override)) {
 			snprintf (out, cap, "%s", wdebug_gdb_override);
 			return true;
 		}
+		if (cli_miss) *cli_miss = true;
 		//NOTE: the miss falls through — a gdb that is there is a gdb,
 		//NOTE however it was found.
+	}
+	char env[32768];
+	if (wdebug_env_gdb (env, sizeof env)) {
+		if (strlen (env) >= cap) return false;
+		if (wdebug_path_exists (env)) {
+			snprintf (out, cap, "%s", env);
+			return true;
+		}
+		if (env_miss && env_cap) {
+			size_t len = strlen (env);
+			if (len >= env_cap) len = env_cap - 1;
+			memcpy (env_miss, env, len);
+			env_miss[len] = '\0';
+		}
+		//NOTE: the env miss falls through too.
 	}
 	wchar_t wpath[32768];
 	if (SearchPathW (NULL, L"gdb.exe", L".exe", (DWORD) (sizeof wpath / sizeof *wpath),
@@ -408,10 +443,6 @@ wdebug_find (char* out, size_t cap)
 		int n = WideCharToMultiByte (CP_UTF8, 0, wpath, -1, out, (int) cap - 1,
 					     NULL, NULL);
 		if (n > 0 && (size_t) n < cap) return true;
-	}
-	if (strlen (WINTEST_GDB_FALLBACK) < cap && wdebug_path_exists (WINTEST_GDB_FALLBACK)) {
-		snprintf (out, cap, "%s", WINTEST_GDB_FALLBACK);
-		return true;
 	}
 	return false;
 }
@@ -805,7 +836,7 @@ wintest_debug_set_gdb (const char* path)
 bool
 wintest_debug_probe_gdb (char* out, size_t cap)
 {
-	return wdebug_find (out, cap);
+	return wdebug_find (out, cap, NULL, NULL, 0);
 }
 
 // The entry for pid, or NULL. The caller holds the lock. Slots are never
@@ -934,28 +965,50 @@ wintest_debug_start (DWORD pid, HANDLE job, char* note, size_t notecap)
 {
 	if (!pid) return -2;
 	const char* ov = wdebug_gdb_override;
-	bool override_given = ov && *ov;
+	bool cli_miss = false;
+	char env_miss[512];
+	env_miss[0] = '\0';
 	char gdb[32768];
-	if (!wdebug_find (gdb, sizeof gdb)) {
+	bool found = wdebug_find (gdb, sizeof gdb, &cli_miss, env_miss, sizeof env_miss);
+	//NOTE: the configured sources that missed, as the notes name them: with
+	//NOTE their paths for the head, their names alone for the tail. A hit at
+	//NOTE any source stops the walk, so both stay empty on a clean resolve.
+	bool env_given_missed = env_miss[0] != '\0';
+	bool both = cli_miss && env_given_missed;
+	char miss[512], srcs[64];
+	if (both) {
+		snprintf (miss, sizeof miss, "--gdb=%s and WINTEST_GDB_PATH=%s", ov, env_miss);
+		snprintf (srcs, sizeof srcs, "--gdb and WINTEST_GDB_PATH");
+	} else if (cli_miss) {
+		snprintf (miss, sizeof miss, "--gdb=%s", ov);
+		snprintf (srcs, sizeof srcs, "--gdb");
+	} else if (env_given_missed) {
+		snprintf (miss, sizeof miss, "WINTEST_GDB_PATH=%s", env_miss);
+		snprintf (srcs, sizeof srcs, "WINTEST_GDB_PATH");
+	} else {
+		miss[0] = '\0';
+		srcs[0] = '\0';
+	}
+	if (!found) {
 		//NOTE: the old pre-probe's log line, kept here so operators still
 		//NOTE see it: the launch goes on either way (the reply carries the
 		//NOTE news to the agent).
 		fprintf (stderr, "wintest: debug: launch asked for gdb but none was found "
-			 "(PATH, " WINTEST_GDB_FALLBACK ", or --gdb=); the app runs "
-			 "un-debugged\n");
-		if (note && notecap && override_given)
+			 "(--gdb=, WINTEST_GDB_PATH, or PATH); the app runs un-debugged\n");
+		if (note && notecap && miss[0])
 			snprintf (note, notecap,
-				  "the --gdb=%s configured for this server was not found, and "
-				  "there is no gdb.exe on PATH or at " WINTEST_GDB_FALLBACK " "
-				  "either — the app runs un-debugged; the server's --gdb "
-				  "configuration is wrong", ov);
+				  "the %s configured for this server %s not found, and "
+				  "there is no gdb.exe on PATH either — the app runs "
+				  "un-debugged; the server's %s %s wrong",
+				  miss, both ? "were" : "was", srcs,
+				  both ? "configurations are" : "configuration is");
 		return -1;
 	}
-	//NOTE: an override that named no file: the session runs on a gdb that is
-	//NOTE there instead — say so, with the path, so an agent expecting a
-	//NOTE particular version learns it did not get the one it asked for.
-	if (note && notecap && override_given && strcmp (gdb, ov) != 0)
-		snprintf (note, notecap, "--gdb=%s not found — using %s instead", ov, gdb);
+	//NOTE: a configured source that named no file: the session runs on a gdb
+	//NOTE that is there instead — say so, with the path, so an agent expecting
+	//NOTE a particular version learns it did not get the one it asked for.
+	if (note && notecap && miss[0])
+		snprintf (note, notecap, "%s not found — using %s instead", miss, gdb);
 
 	//NOTE: two pipes, because the directions are separate: gdb's stdin is our
 	//NOTE command channel (we hold its write end), its stdout the MI record

@@ -552,27 +552,24 @@ extern bool wintest_output_has (DWORD pid);
 //	CREATE_SUSPENDED process is broken on this stack, and gdb running the app
 //	itself would move every pid the session knows.
 
-// The gdb fallback path when neither --gdb= nor PATH names one. w64devkit's
-// default install location; present on this machine's box (gdb 17.2). The
-// launch's "no gdb" message quotes it too, so it lives here, not in debug.c.
-#ifndef WINTEST_GDB_FALLBACK
-	#define WINTEST_GDB_FALLBACK	"C:\\w64devkit\\bin\\gdb.exe"
-#endif
-
 // The session table's cap: debugged apps are the exception, not the rule.
 #ifndef WINTEST_MAX_DEBUG
 	#define WINTEST_MAX_DEBUG	32
 #endif
 
 // The gdb override main.c's --gdb= stores; debug.c keeps it (NULL = not
-// given, resolve via PATH then the w64devkit fallback).
+// given). The resolution is --gdb=PATH, then the WINTEST_GDB_PATH env var,
+// then gdb.exe on PATH — every candidate existence-checked, first hit wins,
+// and the CLI override beats the env var. No path is hardcoded: a machine
+// whose gdb is nowhere on PATH sets --gdb= or WINTEST_GDB_PATH.
 extern void wintest_debug_set_gdb (const char* path);
 
-// Resolve the gdb path (override, then PATH, then the fallback — every
-// candidate existence-checked, so a named path that is not there is a miss
-// like any other) into out; false when there is none. The launch resolves
-// through wintest_debug_start instead of probing first: a debug:1 launch with
-// no gdb still launches the app, un-debugged, and the launch reply says so.
+// Resolve the gdb path (--gdb=PATH, then WINTEST_GDB_PATH, then PATH's
+// gdb.exe — every candidate existence-checked, so a named path that is not
+// there is a miss like any other) into out; false when there is none. The
+// launch resolves through wintest_debug_start instead of probing first: a
+// debug:1 launch with no gdb still launches the app, un-debugged, and the
+// launch reply says so.
 extern bool wintest_debug_probe_gdb (char* out, size_t cap);
 
 // One session's state for the status reply and the launch note.
@@ -595,10 +592,11 @@ struct wintest_debug_info {
 // found anywhere — the app runs un-debugged and the launch reply says so;
 // -2 the attach failed — the app keeps running un-debugged and the entry
 // stays FAILED for status. When note/notecap are given, the launch reply's
-// one-line debug note is written there for the two ways a --gdb= override can
-// be wrong: it names no file and another gdb was used instead (the note says
-// which), or it names no file and no gdb is there at all (the note says the
-// server's --gdb configuration is wrong). Empty otherwise.
+// one-line debug note is written there for the two ways a configured gdb
+// source (--gdb=PATH or WINTEST_GDB_PATH) can be wrong: it names no file and
+// another gdb was used instead (the note says which), or it names no file and
+// no gdb is there at all (the note says the server's configuration is wrong).
+// Empty otherwise.
 extern int wintest_debug_start (DWORD pid, HANDLE job, char* note, size_t notecap);
 
 // True when pid has a debug session (exact match on the launch's root pid;
@@ -881,11 +879,12 @@ extern const char* wintest_hit_name (int code);
 //	the input hook (hook.c)
 //
 //	wintest injects its hook DLL into the apps it launches, resolved in this
-//	order: WINTEST_HOOK_DLL when it names a file, else wintest_hook.dll
-//	beside the executable, else the one in its hook\ subdirectory; a
-//	WINTEST_HOOK_DLL that names no file falls back to those and the launch
-//	reply says so, and with no DLL anywhere the app runs unhooked — never a
-//	launch failure. The DLL patches the user32 input imports it knows
+//	order: the --hook=PATH override when it names a file, else WINTEST_HOOK_DLL
+//	when it names a file, else wintest_hook.dll beside the executable, else the
+//	one in its hook\ subdirectory — every candidate existence-checked, first hit
+//	wins, the CLI override beating the env var; a candidate that names no file
+//	falls through to the next and the launch reply says so, and with no DLL
+//	anywhere the app runs unhooked — never a launch failure. The DLL patches the user32 input imports it knows
 //	(GetAsyncKeyState, GetKeyState,
 //	GetRawInputData, RegisterRawInputDevices, GetRawInputBuffer, GetQueueStatus,
 //	MsgWaitForMultipleObjects(+Ex), GetForegroundWindow, GetKeyboardState,
@@ -922,13 +921,19 @@ extern void wintest_hook_drop_all (void);
 // The block's view for a pid, or NULL when the app was not hooked.
 extern struct wintest_hook_abi* wintest_hook_for_pid (DWORD pid);
 
+// The hook DLL override main.c's --hook= stores; hook.c keeps it (NULL = not
+// given). It is checked before WINTEST_HOOK_DLL and the default locations, so
+// the CLI beats the env var; a path that names no file falls through like any
+// other miss. argv lives as long as the process, so the pointer is kept as-is.
+extern void wintest_hook_set_dll (const char* path);
+
 // Load the hook DLL into a process wintest launched. 0 injected, negative why
 // (-1 no DLL to inject, -2 a 32-bit target, -3 the write or the thread failed,
 // -4 the load did not finish in time). When note/notecap are given, the
-// launch reply's one-line hook note is written there on the -1 path and when
-// WINTEST_HOOK_DLL missed and a fallback was used (untouched otherwise). Never
-// a launch failure: the app keeps running and is driven through the message
-// path.
+// launch reply's one-line hook note is written there on the -1 path and when a
+// configured source (--hook=PATH or WINTEST_HOOK_DLL) missed and a fallback
+// was used (untouched otherwise). Never a launch failure: the app keeps
+// running and is driven through the message path.
 extern int wintest_hook_inject (HANDLE hproc, DWORD pid, char* note, size_t notecap);
 
 // The feeds. Each takes the call's mode: WINTEST_INPUT_MODE_MESSAGES skips it,
