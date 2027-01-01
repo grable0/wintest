@@ -1588,8 +1588,8 @@ wintest_hit_run (void* a)
 	}
 	char cls[WINTEST_CLASS_CAP] = { 0 };
 	char title[WINTEST_TITLE_CAP] = { 0 };
-	GetClassNameA (child, cls, (int) sizeof cls);
-	GetWindowTextA (child, title, (int) sizeof title);
+	wintest_window_class_utf8 (child, cls, sizeof cls);
+	wintest_window_title_utf8 (child, title, sizeof title);
 	RECT cr = { 0 };
 	GetClientRect (child, &cr);
 	POINT org = { 0, 0 };

@@ -1356,7 +1356,7 @@ wintest_window_shows (HWND hwnd)
 	// Visible, not a tool window, not cloaked (hidden UWP surfaces), and not
 	// a zero-size stray.
 	if (!IsWindowVisible (hwnd)) return false;
-	LONG_PTR ex = GetWindowLongPtr (hwnd, GWL_EXSTYLE);
+	LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
 	if (ex & WS_EX_TOOLWINDOW) return false;
 	BOOL cloaked = FALSE;
 	if (SUCCEEDED (DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked)
@@ -1364,6 +1364,47 @@ wintest_window_shows (HWND hwnd)
 	RECT r;
 	if (!GetWindowRect (hwnd, &r)) return false;
 	return (r.right - r.left > 0 && r.bottom - r.top > 0) || IsIconic (hwnd);
+}
+
+
+//NOTE: title and class through the W entry points plus an explicit UTF-8
+//NOTE conversion (wintest_wtext_to_utf8 in text.c), because the A ones narrow
+//NOTE through the ANSI code page: every character outside it (an em-dash in a
+//NOTE title, a CJK control label) arrives as '?'.
+ssize_t
+wintest_window_title_utf8 (HWND hwnd, char* out, size_t cap)
+{
+	if (cap == 0)
+		return -1;
+	out[0] = '\0';
+	int n = GetWindowTextLengthW (hwnd);
+	if (n < 0)
+		return -1;
+	if (n == 0)
+		return 0;
+	wchar_t buf[WINTEST_TITLE_CAP];
+	if (n > (int) (sizeof buf / sizeof buf[0]) - 1)
+		n = (int) (sizeof buf / sizeof buf[0]) - 1;
+	//NOTE: nMaxCount counts the terminator too: ask for n+1 or the last
+	//NOTE character of a full-length title is silently dropped.
+	n = GetWindowTextW (hwnd, buf, n + 1);
+	if (n <= 0)
+		return -1;
+	return wintest_wtext_to_utf8 (buf, n, out, cap);
+}
+
+
+ssize_t
+wintest_window_class_utf8 (HWND hwnd, char* out, size_t cap)
+{
+	if (cap == 0)
+		return -1;
+	out[0] = '\0';
+	wchar_t buf[WINTEST_CLASS_CAP];
+	int n = GetClassNameW (hwnd, buf, (int) (sizeof buf / sizeof buf[0]) - 1);
+	if (n <= 0)
+		return -1;
+	return wintest_wtext_to_utf8 (buf, n, out, cap);
 }
 
 
@@ -1394,12 +1435,12 @@ wintest_enum_cb (HWND hwnd, LPARAM lp)
 	if (ctx->pid && pid != ctx->pid) return TRUE;
 	if (ctx->title_contains) {
 		char title[WINTEST_TITLE_CAP];
-		GetWindowTextA (hwnd, title, (int) sizeof title);
+		wintest_window_title_utf8 (hwnd, title, sizeof title);
 		if (!strstr (title, ctx->title_contains)) return TRUE;
 	}
 	if (ctx->cls) {
 		char cls[WINTEST_CLASS_CAP];
-		if (!GetClassNameA (hwnd, cls, (int) sizeof cls)) return TRUE;
+		if (wintest_window_class_utf8 (hwnd, cls, sizeof cls) < 0) return TRUE;
 		if (strcmp (cls, ctx->cls) != 0) return TRUE;
 	}
 	if (ctx->out && ctx->n < (ssize_t) ctx->cap) {
@@ -1407,8 +1448,8 @@ wintest_enum_cb (HWND hwnd, LPARAM lp)
 		w->hwnd = hwnd;
 		w->pid = pid;
 		w->title[0] = w->cls[0] = '\0';
-		GetWindowTextA (hwnd, w->title, (int) sizeof w->title);
-		GetClassNameA (hwnd, w->cls, (int) sizeof w->cls);
+		wintest_window_title_utf8 (hwnd, w->title, sizeof w->title);
+		wintest_window_class_utf8 (hwnd, w->cls, sizeof w->cls);
 		GetWindowRect (hwnd, &w->rect);
 		w->minimized = IsIconic (hwnd);
 		ctx->n++;

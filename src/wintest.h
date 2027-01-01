@@ -655,6 +655,20 @@ extern bool wintest_window_on_desktop (HWND hwnd);
 // window the agent may see and address.
 extern bool wintest_window_shows (HWND hwnd);
 
+// Window title and class name as UTF-8, through the W entry points: the A
+// ones narrow through the ANSI code page and turn every non-ASCII character
+// (an em-dash in a title, say) into '?'. out receives a NUL-terminated prefix
+// of the text, cut on whole characters when it does not fit cap; returns the
+// byte length, 0 when there is no text (title) or the name is unreadable
+// (class), -1 on failure.
+extern ssize_t wintest_window_title_utf8 (HWND hwnd, char* out, size_t cap);
+extern ssize_t wintest_window_class_utf8 (HWND hwnd, char* out, size_t cap);
+
+// The conversion the two above are built on: n wchar (no terminator required)
+// to UTF-8 in out, cut on whole characters until it fits cap-1 bytes.
+// Returns the byte length, 0 when nothing fits, -1 on failure.
+extern ssize_t wintest_wtext_to_utf8 (const wchar_t* w, int n, char* out, size_t cap);
+
 // Launch path (with args and optional cwd) on the agent thread so the child
 // inherits the desktop, then poll up to wait_ms for the first visible window of
 // the child OR of any process it spawns (launcher, bootstrapper, IFEO shim and

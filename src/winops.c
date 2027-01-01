@@ -160,19 +160,19 @@ wintest_wait_cb (HWND hwnd, LPARAM lp)
 	if (ctx->pid && pid != ctx->pid) return TRUE;
 	if (ctx->title_contains) {
 		char title[WINTEST_TITLE_CAP] = { 0 };
-		GetWindowTextA (hwnd, title, (int) sizeof title);
+		wintest_window_title_utf8 (hwnd, title, sizeof title);
 		if (!strstr (title, ctx->title_contains)) return TRUE;
 	}
 	if (ctx->cls) {
 		char cls[WINTEST_CLASS_CAP] = { 0 };
-		if (!GetClassNameA (hwnd, cls, (int) sizeof cls)) return TRUE;
+		if (wintest_window_class_utf8 (hwnd, cls, sizeof cls) < 0) return TRUE;
 		if (strcmp (cls, ctx->cls) != 0) return TRUE;
 	}
 	ctx->found.hwnd = hwnd;
 	ctx->found.pid = pid;
 	ctx->found.title[0] = ctx->found.cls[0] = '\0';
-	GetWindowTextA (hwnd, ctx->found.title, (int) sizeof ctx->found.title);
-	GetClassNameA (hwnd, ctx->found.cls, (int) sizeof ctx->found.cls);
+	wintest_window_title_utf8 (hwnd, ctx->found.title, sizeof ctx->found.title);
+	wintest_window_class_utf8 (hwnd, ctx->found.cls, sizeof ctx->found.cls);
 	GetWindowRect (hwnd, &ctx->found.rect);
 	ctx->found.minimized = IsIconic (hwnd);
 	ctx->have = true;
@@ -225,8 +225,8 @@ wintest_id_of (HWND hwnd, char* buf, size_t cap)
 {
 	char cls[WINTEST_CLASS_CAP] = { 0 };
 	char title[WINTEST_TITLE_CAP] = { 0 };
-	GetClassNameA (hwnd, cls, (int) sizeof cls);
-	GetWindowTextA (hwnd, title, (int) sizeof title);
+	wintest_window_class_utf8 (hwnd, cls, sizeof cls);
+	wintest_window_title_utf8 (hwnd, title, sizeof title);
 	snprintf (buf, cap, "%s \"%s\"", cls, title);
 }
 
@@ -281,15 +281,15 @@ wintest_describe_window (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	DWORD tid = GetWindowThreadProcessId (hwnd, &pid);
 	char title[WINTEST_TITLE_CAP] = { 0 };
 	char cls[WINTEST_CLASS_CAP] = { 0 };
-	GetWindowTextA (hwnd, title, (int) sizeof title);
-	GetClassNameA (hwnd, cls, (int) sizeof cls);
+	wintest_window_title_utf8 (hwnd, title, sizeof title);
+	wintest_window_class_utf8 (hwnd, cls, sizeof cls);
 
 	n = wintest_append (out, cap, n, "hwnd=%llu pid=%u tid=%u\n",
 			    (unsigned long long) (intptr_t) hwnd, (unsigned) pid, (unsigned) tid);
 	n = wintest_append (out, cap, n, "title=\"%s\" class=%s\n", title, cls);
 
-	LONG style = GetWindowLongA (hwnd, GWL_STYLE);
-	LONG exstyle = GetWindowLongA (hwnd, GWL_EXSTYLE);
+	LONG_PTR style = GetWindowLongPtrW (hwnd, GWL_STYLE);
+	LONG_PTR exstyle = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
 	n = wintest_append (out, cap, n, "style=0x%08lx exstyle=0x%08lx\n",
 			    (unsigned long) style, (unsigned long) exstyle);
 

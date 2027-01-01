@@ -68,6 +68,33 @@ wintest_append (char* out, size_t cap, size_t n, const char* fmt, ...)
 }
 
 
+// n wchar (no terminator required) to UTF-8 in out, cut on whole characters
+// until it fits cap-1 bytes: every wchar maps to whole UTF-8 sequences (an
+// unpaired surrogate becomes '?'), so a truncated prefix is always valid and
+// never ends mid-sequence. Returns the byte length, 0 when not even one
+// character fits cap, -1 on failure.
+ssize_t
+wintest_wtext_to_utf8 (const wchar_t* w, int n, char* out, size_t cap)
+{
+	if (cap == 0 || n <= 0)
+		return -1;
+	int k = WideCharToMultiByte (CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
+	if (k <= 0)
+		return -1;
+	while (k > (int) cap - 1 && n > 0) {
+		n--;
+		k = WideCharToMultiByte (CP_UTF8, 0, w, n, NULL, 0, NULL, NULL);
+	}
+	if (n == 0)
+		return 0;
+	int m = WideCharToMultiByte (CP_UTF8, 0, w, n, out, k, NULL, NULL);
+	if (m != k)
+		return -1;
+	out[k] = '\0';
+	return k;
+}
+
+
 struct wintest_child_ctx {
 	char* out;
 	size_t cap;
@@ -84,18 +111,28 @@ wintest_child_cb (HWND hwnd, LPARAM lp)
 	ctx->count++;
 
 	char cls[WINTEST_CLASS_CAP] = { 0 };
-	GetClassNameA (hwnd, cls, (int) sizeof cls);
+	wintest_window_class_utf8 (hwnd, cls, sizeof cls);
 
 	//NOTE: WM_GETTEXT to another process can hang on a wedged app; bound it.
-	//NOTE: WM_GETTEXT copies ANSI text (the system marshals the window's
-	//NOTE: UTF-16 text down for us), so read it into a char buffer; reading the
-	//NOTE: bytes back as UTF-16 garbled every control label into CJK mojibake.
-	//NOTE: Non-ANSI characters come through as '?'; the UIA tree below carries
-	//NOTE: the Unicode names.
+	//NOTE: the W entry point reads the control's text whole — the ANSI version
+	//NOTE: this replaces narrowed every non-ANSI character to '?', and reading
+	//NOTE: those bytes back as UTF-16 garbled the labels into CJK mojibake.
+	//NOTE: The wide buffer converted to UTF-8 below carries every name exactly.
+	wchar_t wtext[1024];
 	char text[1024] = { 0 };
 	DWORD_PTR result = 0;
-	bool sent = SendMessageTimeout (hwnd, WM_GETTEXT, (WPARAM) (sizeof text - 1), (LPARAM) text,
-					SMTO_ABORTIFHUNG, 300, &result) != FALSE;
+	bool sent = SendMessageTimeoutW (hwnd, WM_GETTEXT,
+					(WPARAM) (sizeof wtext / sizeof wtext[0] - 1),
+					(LPARAM) wtext, SMTO_ABORTIFHUNG, 300, &result) != FALSE;
+	if (sent) {
+		//NOTE: WM_GETTEXT's own return is the count of characters copied;
+		//NOTE: clamp it against what the buffer could hold.
+		int tn = (int) result;
+		if (tn < 0) tn = 0;
+		if (tn > (int) (sizeof wtext / sizeof wtext[0]) - 1)
+			tn = (int) (sizeof wtext / sizeof wtext[0]) - 1;
+		wintest_wtext_to_utf8 (wtext, tn, text, sizeof text);
+	}
 
 	//NOTE: a control whose thread did not answer is not an empty control. Its
 	//NOTE text="" sent the agent hunting for a missing label when the label was
@@ -643,9 +680,9 @@ wintest_get_text (HWND hwnd, char* out, size_t cap, size_t* len_out)
 	size_t n = 0;
 
 	char title[WINTEST_TITLE_CAP] = { 0 };
-	GetWindowTextA (hwnd, title, (int) sizeof title);
+	wintest_window_title_utf8 (hwnd, title, sizeof title);
 	char cls[WINTEST_CLASS_CAP] = { 0 };
-	GetClassNameA (hwnd, cls, (int) sizeof cls);
+	wintest_window_class_utf8 (hwnd, cls, sizeof cls);
 	n = wintest_append (out, cap, n, "window title=\"%s\" class=%s\n", title, cls);
 
 	struct wintest_child_ctx ctx = { out, cap, n, 0 };
