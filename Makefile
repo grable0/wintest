@@ -293,6 +293,17 @@ else
 ECHO_BIN := smoke/echo
 endif
 
+#NOTE: the backtrace probe: a window that crashes on purpose, deep inside a
+#NOTE call chain, so the debug tool's backtrace/frame/print actions have real
+#NOTE frames and locals to walk. The only smoke target NOT built with $(OPT) —
+#NOTE its rule pins -O0 -g so every frame and local survives for gdb.
+CRASH_SRC := smoke/crash.c
+ifeq ($(OS),Windows_NT)
+CRASH_BIN := smoke/crash.exe
+else
+CRASH_BIN := smoke/crash
+endif
+
 huewin:
 	$(MAKE) -C $(HUEWIN_DIR)
 
@@ -304,6 +315,15 @@ $(ECHO_BIN): $(ECHO_SRC)
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lgdi32
 
 echo: $(ECHO_BIN)
+
+crash: $(CRASH_BIN)
+
+#NOTE: -O0 -g on purpose: every call in the crash chain keeps its frame and
+#NOTE every local stays on the stack and printable — that is what the debug
+#NOTE tool's backtrace/frame/print actions walk. Do not fold into $(OPT).
+$(CRASH_BIN): $(CRASH_SRC)
+	@mkdir -p smoke
+	$(CC) $(CSTD) $(WARN) -O0 -g $(STDIO) -o $@ $< -lgdi32 -luser32
 
 obj/src/%.o: src/%.c
 	@mkdir -p obj/src
@@ -343,6 +363,7 @@ release:
 clean:
 	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) $(ECHO_BIN) \
+	    $(CRASH_BIN) \
 	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
@@ -359,6 +380,7 @@ help:
 	@echo "  hangwin   build $(HANGWIN_BIN), the window that never answers"
 	@echo "  huewin    build $(HUEWIN_BIN), the tiny window a launch is aimed at"
 	@echo "  echo      build smoke/$(notdir $(ECHO_BIN)), the stdout/stderr capture probe"
+	@echo "  crash     build smoke/$(notdir $(CRASH_BIN)), the deliberate-crash probe for backtrace testing"
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
@@ -374,4 +396,4 @@ help:
 -include $(DEP) $(wildcard obj/tst/*.d)
 
 .PHONY: all test smoke smoke-input smoke-hook hook poll anim pad gfx vpad msglog \
-	hangwin huewin echo release clean help
+	hangwin huewin echo crash release clean help
