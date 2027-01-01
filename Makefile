@@ -15,14 +15,31 @@ EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 MCPC_ROOT := mcpc
 
-# Third-party library roots. Defaults come from pkg-config (its .pc files say
-# where libpng, zlib and SDL2 live); where it knows none, point the variable at
-# a root with include/ and lib/ under it, e.g.  make PNGROOT=C:/libs/png
+# Third-party library roots. pkg-config is the only locator: its .pc files say
+# where libpng, zlib and SDL2 live. Nothing is guessed — if pkg-config cannot
+# find a library, the build that needs it stops with instructions. Point it at a
+# shell that knows the tree (PKG_CONFIG_PATH=<dir>/lib/pkgconfig) or hand the
+# root over directly, e.g.  make PNGROOT=C:/libs/png ZLIBROOT=C:/libs/zlib
 PKG_CONFIG ?= pkg-config
 PNGROOT  ?= $(shell $(PKG_CONFIG) --variable=prefix libpng 2>/dev/null)
 ZLIBROOT ?= $(shell $(PKG_CONFIG) --variable=prefix zlib 2>/dev/null)
 SDLROOT  ?= $(shell $(PKG_CONFIG) --variable=prefix sdl2 2>/dev/null)
 FFMPEG   ?= ffmpeg
+
+#NOTE: fail loudly, never compile against an empty root (-I/include, /lib/...).
+#libpng and zlib are needed by anything linking src/; SDL2 only by the SDL probes.
+define need-root
+	@test -n "$(strip $(2))" || { echo "$(1) not found by pkg-config — set PKG_CONFIG_PATH to its lib/pkgconfig dir, or pass $(3)=<prefix>" >&2; exit 1; }
+endef
+
+#NOTE: a prerequisite, not a parse-time $(error): clean and help must still run
+#when the libs are missing. Defined before `all`, so pin the default goal.
+.PHONY: libcheck
+libcheck:
+	$(call need-root,libpng,$(PNGROOT),PNGROOT)
+	$(call need-root,zlib,$(ZLIBROOT),ZLIBROOT)
+
+.DEFAULT_GOAL := all
 
 #NOTE: MCPC_C23PTCH_* keep mcpc's C23-preferred headers on a C11 floor and also
 #NOTE: affect the mcpc headers our TUs include; is_win/is_mingw pick platform branches.
@@ -131,7 +148,7 @@ smoke-hook: $(SMOKE_BIN) $(BIN) $(HOOK_DLL) $(HOOK_PROBE)
 	    -a ./$(HOOK_PROBE) --check-hook \
 	    --app-log=$(CURDIR)/$(HOOK_PROBE:.exe=.log)
 
-$(PAD_BIN): $(PAD_SRC)
+$(PAD_BIN): $(PAD_SRC) | libcheck
 	@mkdir -p smoke
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(SDLROOT)/include -o $@ $< \
 	    -L$(SDLROOT)/lib -lSDL2 -lSDL2_ttf -lm
@@ -144,7 +161,7 @@ VPAD_BIN := smoke/gfx/vpad.exe
 
 vpad: $(VPAD_BIN)
 
-$(VPAD_BIN): $(VPAD_SRC)
+$(VPAD_BIN): $(VPAD_SRC) | libcheck
 	@mkdir -p smoke/gfx
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(SDLROOT)/include -o $@ $< \
 	    -L$(SDLROOT)/lib -lSDL2 -lole32
@@ -169,7 +186,7 @@ smoke/gfx/gl.exe: smoke/gfx/gl.c
 	@mkdir -p smoke/gfx
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< -lopengl32 -lgdi32 -luser32
 
-smoke/gfx/vk.exe: smoke/gfx/vk.c
+smoke/gfx/vk.exe: smoke/gfx/vk.c | libcheck
 	@mkdir -p smoke/gfx
 ifneq ($(VKS),)
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(VKS)/Include -I$(SDLROOT)/include \
@@ -185,7 +202,7 @@ smoke/gfx/vid.exe: smoke/gfx/vid.c
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -o $@ $< \
 	    -lmfplat -lmfreadwrite -lmfuuid -luuid -lole32 -lgdi32 -luser32
 
-smoke/gfx/sdlinput.exe: smoke/gfx/sdlinput.c
+smoke/gfx/sdlinput.exe: smoke/gfx/sdlinput.c | libcheck
 	@mkdir -p smoke/gfx
 	$(CC) $(CSTD) $(WARN) $(OPT) $(STDIO) -I$(SDLROOT)/include -o $@ $< \
 	    -L$(SDLROOT)/lib -lSDL2 -lm
@@ -245,15 +262,15 @@ $(CRASH_BIN): $(CRASH_SRC)
 	@mkdir -p smoke
 	$(CC) $(CSTD) $(WARN) -O0 -g $(STDIO) -o $@ $< -lgdi32 -luser32
 
-obj/src/%.o: src/%.c
+obj/src/%.o: src/%.c | libcheck
 	@mkdir -p obj/src
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
-obj/mcpc/%.o: $(MCPC_ROOT)/src/%.c
+obj/mcpc/%.o: $(MCPC_ROOT)/src/%.c | libcheck
 	@mkdir -p obj/mcpc
 	$(CC) $(CPPFLAGS) $(CSTD) $(OPT) -MMD -MP -c $< -o $@
 
-obj/tst/%.o: tst/%.c
+obj/tst/%.o: tst/%.c | libcheck
 	@mkdir -p obj/tst
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -277,7 +294,10 @@ PKG_TGZ := $(PKG_DIR)/wintest-$(VERSION)_win64.tgz
 PKG_SRCDIR := $(PKG_DIR)/wintest-$(VERSION)_src
 PKG_SRCTGZ := $(PKG_DIR)/wintest-$(VERSION)_src.tgz
 
-#NOTE: the gate, as a prerequisite so a failed check costs no build.
+#NOTE: the gate, as a prerequisite so a failed check costs no build. The
+#overwrite check lives in the recipe, after release: the guard must not demand
+#FORCE=1 for a plain `make clean`, and a failed build should not have packed
+#anything anyway.
 .PHONY: package-guard
 package-guard:
 	@test -z "$$(git status --porcelain --untracked-files=no)" || { \
@@ -286,6 +306,10 @@ package-guard:
 		echo "package: HEAD is not tagged v$(VERSION) — tag the release commit: git tag -a v$(VERSION)" >&2; exit 1; }
 
 package: package-guard release
+	@for f in $(PKG_TGZ) $(PKG_SRCTGZ); do test -e "$$f" || continue; \
+		test "$(FORCE)" = 1 && continue; \
+		echo "package: $$f already exists — remove it, or re-run with FORCE=1" >&2; exit 1; \
+	done
 	@rm -rf $(PKG_DIR)/wintest-$(VERSION) $(PKG_TGZ)
 	@mkdir -p $(PKG_DIR)/wintest-$(VERSION)
 	cp $(BIN) $(HOOK_DLL) README.md LICENSE VERSION $(PKG_DIR)/wintest-$(VERSION)/
@@ -318,18 +342,19 @@ bench: $(BENCH_BINS)
 	./bench/bench-align1.exe
 	./bench/bench-os.exe
 
-#NOTE: the packages go by name, so one kept under another name survives clean.
+#NOTE: clean removes build products only — the packed .tgz files in dist/ are
+#kept (the package rule refuses to overwrite them without FORCE=1); the staging
+#dir and the current tgz are rebuilt by `package` itself.
 clean:
 	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) $(ECHO_BIN) \
 	    $(CRASH_BIN) $(DLG_APP) $(DLG_DRV) $(BENCH_BINS) \
-	    $(PKG_DIR)/wintest-$(VERSION) $(PKG_TGZ) \
-	    $(PKG_SRCDIR) $(PKG_SRCTGZ) \
 	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
 	@echo "wintest targets:"
 	@echo "  all      build $(BIN) and $(HOOK_DLL) (dev, -O2 -g)"
+	@echo "           needs libpng + zlib via pkg-config (or PNGROOT= / ZLIBROOT=)"
 	@echo "  test     build and run every tst/test*.c unit test"
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  smoke-input  the same, plus the input leg against the SDL probe (smoke/gfx/sdlinput.exe)"
@@ -357,4 +382,4 @@ help:
 -include $(DEP) $(wildcard obj/tst/*.d)
 
 .PHONY: all test smoke smoke-input smoke-hook smoke-dialogs hook poll anim pad gfx vpad msglog \
-	hangwin dialogs huewin echo crash release package package-guard bench clean help
+	hangwin dialogs huewin echo crash release package package-guard libcheck bench clean help
