@@ -2,13 +2,6 @@
 //	huewin — tiny win32 toy: a trackbar recolors the window, a button pops a message.
 //
 
-#ifndef UNICODE
-	#define UNICODE
-#endif
-#ifndef _UNICODE
-	#define _UNICODE
-#endif
-
 #include <windows.h>
 #include <commctrl.h>
 #include <stdint.h>
@@ -120,7 +113,7 @@ int main( void)
 	wc.cbSize = sizeof wc;
 	wc.lpfnWndProc = huewin_wndproc;
 	wc.hInstance = GetModuleHandleW( NULL);
-	wc.hCursor = LoadCursorW( NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.lpszClassName = L"huewin";
 	RegisterClassExW( &wc);
 

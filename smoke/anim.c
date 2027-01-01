@@ -48,7 +48,7 @@ wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			second = CreateWindowExW (0, L"wintest.anim", L"wintest anim child",
 						  WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
 						  CW_USEDEFAULT, 240, 160, hwnd, NULL,
-						  GetModuleHandle (NULL), NULL);
+						  GetModuleHandleW (NULL), NULL);
 			if (second) {
 				ShowWindow (second, SW_SHOW);
 				UpdateWindow (second);
@@ -84,7 +84,10 @@ wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		PostQuitMessage (0);
 		return 0;
 	}
-	return DefWindowProc (hwnd, msg, wp, lp);
+	//NOTE: DefWindowProcW spelled out: the bare name is the *ANSI* entry point
+	//NOTE in this build, and an ANSI proc answering CreateWindowExW's WM_SETTEXT
+	//NOTE with a wide lParam stores the title as its first character only.
+	return DefWindowProcW (hwnd, msg, wp, lp);
 }
 
 int
@@ -92,9 +95,9 @@ main (void)
 {
 	WNDCLASSW wc = { 0 };
 	wc.lpfnWndProc = wndproc;
-	wc.hInstance = GetModuleHandle (NULL);
+	wc.hInstance = GetModuleHandleW (NULL);
 	wc.lpszClassName = L"wintest.anim";
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
 	if (!RegisterClassW (&wc))
 		return 1;

@@ -322,8 +322,12 @@ main (int argc, char** argv)
 								  GWLP_WNDPROC);
 			SetWindowLongPtrW (hwnd, GWLP_WNDPROC,
 					   (LONG_PTR) proc);
-			char cls[64] = { 0 };
-			GetClassNameA (hwnd, cls, (int) (sizeof cls - 1));
+			wchar_t wcls[64];
+			char cls[256] = { 0 };
+			int ncls = GetClassNameW (hwnd, wcls,
+						  (int) (sizeof wcls / sizeof wcls[0] - 1));
+			WideCharToMultiByte (CP_UTF8, 0, wcls, ncls, cls,
+					    (int) sizeof cls, NULL, NULL);
 			logf ("hwnd=%p class=%s", (void*) hwnd, cls);
 		} else {
 			logf ("SDL_GetWindowWMInfo FAILED: %s", SDL_GetError ());

@@ -114,7 +114,11 @@ wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		//NOTE early. The pump below is time-bounded, not message-bounded.
 		return 0;
 	}
-	return DefWindowProc (hwnd, msg, wp, lp);
+	//NOTE: W spelled out: the bare DefWindowProc is the *ANSI* entry point
+	//NOTE in this build, and an ANSI proc answering the WM_SETTEXT that
+	//NOTE CreateWindowExW sends with a wide lParam stores the title as the
+	//NOTE first character before its first null byte — "w", measured.
+	return DefWindowProcW (hwnd, msg, wp, lp);
 }
 
 int
@@ -140,9 +144,9 @@ main (int argc, char** argv)
 
 	WNDCLASSW wc = { 0 };
 	wc.lpfnWndProc = wndproc;
-	wc.hInstance = GetModuleHandle (NULL);
+	wc.hInstance = GetModuleHandleW (NULL);
 	wc.lpszClassName = L"wintest.crash";
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
 	if (!RegisterClassW (&wc))
 		return 1;

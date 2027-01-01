@@ -93,7 +93,7 @@ main (int argc, char **argv)
 	wc.lpfnWndProc = WndProc;
 	wc.hInstance = GetModuleHandleW (NULL);
 	wc.lpszClassName = L"GfxProbe";
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.style = CS_HREDRAW | CS_VREDRAW;
 	RegisterClassW (&wc);
 

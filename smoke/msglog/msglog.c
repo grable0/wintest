@@ -27,13 +27,6 @@
 //	usage: msglog.exe [--log=PATH] [--quiet]
 //
 
-#ifndef UNICODE
-	#define UNICODE
-#endif
-#ifndef _UNICODE
-	#define _UNICODE
-#endif
-
 #include <windows.h>
 #include <commctrl.h>
 #include <windowsx.h>
@@ -435,8 +428,10 @@ msglog_target (HWND hwnd, HWND top, char* buf, size_t cap)
 	}
 	int id = (int) GetDlgCtrlID (hwnd);
 	const char* tag = msglog_ctrl_tag (id);
-	char cls[64] = { 0 };
-	GetClassNameA (hwnd, cls, (int) sizeof cls);
+	wchar_t wcls[64];
+	char cls[128] = { 0 };
+	int ncls = GetClassNameW (hwnd, wcls, (int) (sizeof wcls / sizeof wcls[0] - 1));
+	WideCharToMultiByte (CP_UTF8, 0, wcls, ncls, cls, (int) sizeof cls, NULL, NULL);
 	_snprintf_s (buf, cap, _TRUNCATE, "%s#%d", tag ? tag : (cls[0] ? cls : "?"), id);
 }
 
@@ -819,7 +814,7 @@ msglog_subclass_children (HWND top)
 	icc.dwICC = ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES;
 	InitCommonControlsEx (&icc);
 
-	HINSTANCE hinst = (HINSTANCE) GetWindowLongPtr (top, GWLP_HINSTANCE);
+	HINSTANCE hinst = (HINSTANCE) GetWindowLongPtrW (top, GWLP_HINSTANCE);
 	HFONT font = (HFONT) GetStockObject (DEFAULT_GUI_FONT);
 
 	struct {
@@ -999,17 +994,23 @@ main (int argc, char** argv)
 	//NOTE: stderr to write to — so the log goes to %TEMP%\msglog.log, and the
 	//NOTE: header says where.
 	if (!msglog_file && !GetConsoleWindow ()) {
-		char path[MAX_PATH];
-		if (GetTempPathA ((DWORD) sizeof path, path)) {
-			strncat (path, "msglog.log", sizeof path - strlen (path) - 1);
-			HANDLE hf = CreateFileA (path, GENERIC_WRITE,
+		//NOTE: W throughout: a profile with non-ASCII characters would have
+		//NOTE the ANSI temp path narrow them to '?'.
+		wchar_t wpath[MAX_PATH];
+		if (GetTempPathW ((DWORD) (sizeof wpath / sizeof wpath[0]), wpath)) {
+			wcsncat (wpath, L"msglog.log",
+				 sizeof wpath / sizeof wpath[0] - wcslen (wpath) - 1);
+			HANDLE hf = CreateFileW (wpath, GENERIC_WRITE,
 						 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 						 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 			int fd = hf == INVALID_HANDLE_VALUE ? -1
 				 : _open_osfhandle ((intptr_t) hf, _O_WRONLY);
 			if (fd >= 0) {
 				msglog_file = _fdopen (fd, "w");
-				strncpy_s (msglog_logpath, sizeof msglog_logpath, path,
+				char upath[2 * MAX_PATH];
+				WideCharToMultiByte (CP_UTF8, 0, wpath, -1, upath,
+						     (int) sizeof upath, NULL, NULL);
+				strncpy_s (msglog_logpath, sizeof msglog_logpath, upath,
 					      _TRUNCATE);
 			}
 		}
@@ -1018,7 +1019,7 @@ main (int argc, char** argv)
 	WNDCLASSW wc = { 0 };
 	wc.lpfnWndProc = msglog_wndproc;
 	wc.hInstance = GetModuleHandleW (NULL);
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.lpszClassName = L"msglog";
 	RegisterClassW (&wc);
 

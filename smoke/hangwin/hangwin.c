@@ -31,13 +31,6 @@
 //	usage: hangwin.exe
 //
 
-#ifndef UNICODE
-	#define UNICODE
-#endif
-#ifndef _UNICODE
-	#define _UNICODE
-#endif
-
 #include <windows.h>
 
 static LRESULT CALLBACK
@@ -56,7 +49,7 @@ main (void)
 	WNDCLASSW wc = { 0 };
 	wc.lpfnWndProc = hangwin_proc;
 	wc.hInstance = GetModuleHandleW (NULL);
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.lpszClassName = L"hangwin";
 	RegisterClassW (&wc);
 

@@ -166,7 +166,7 @@ main (void)
 	wc.style = CS_HREDRAW | CS_VREDRAW;
 	wc.lpfnWndProc = proc;
 	wc.hInstance = GetModuleHandleW (NULL);
-	wc.hCursor = LoadCursor (NULL, IDC_ARROW);
+	wc.hCursor = LoadCursorW (NULL, MAKEINTRESOURCEW (32512));	//NOTE: IDC_ARROW
 	wc.lpszClassName = L"GfxProbe";
 	RegisterClassExW (&wc);
 	hwnd = CreateWindowExW (0, L"GfxProbe", L"gfx - direct2d",
