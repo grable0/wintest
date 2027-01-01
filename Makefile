@@ -277,6 +277,20 @@ HANGWIN_BIN := $(HANGWIN_DIR)/hangwin.exe
 hangwin:
 	$(MAKE) -C $(HANGWIN_DIR)
 
+#NOTE: the standard-dialog probe pair: dialogsmoke.exe opens the Win32 common
+#NOTE dialogs (save/open/color/font/message) one modal at a time and records what
+#NOTE each returned; drv.exe spawns wintest, drives every dialog through the
+#NOTE full interacting tool surface and checks the recorded result matches.
+DLG_DIR := smoke/dialogs
+DLG_APP := $(DLG_DIR)/dialogsmoke.exe
+DLG_DRV := $(DLG_DIR)/drv.exe
+
+dialogs:
+	$(MAKE) -C $(DLG_DIR)
+
+smoke-dialogs: dialogs $(BIN)
+	./$(DLG_DRV) -e ./$(BIN) -a ./$(DLG_APP) -d dlgsmk$$RANDOM
+
 #NOTE: the tiny window a launch is aimed at when the point is the window itself:
 #NOTE one top-level window, no children, a title and a class to find. tst/
 #NOTE test_launch.c names smoke/huewin.exe, and the idle-reaper and tree checks
@@ -363,7 +377,7 @@ release:
 clean:
 	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) $(ECHO_BIN) \
-	    $(CRASH_BIN) \
+	    $(CRASH_BIN) $(DLG_APP) $(DLG_DRV) \
 	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
@@ -373,6 +387,8 @@ help:
 	@echo "  smoke    build and run the interactive end-to-end smoke driver"
 	@echo "  smoke-input  the same, plus the input leg against the SDL probe (smoke/gfx/sdlinput.exe)"
 	@echo "  smoke-hook   the same, plus the hook leg against the poll probe ($(HOOK_PROBE))"
+	@echo "  smoke-dialogs  drive every standard Win32 dialog through the full tool surface"
+	@echo "  dialogs      build $(DLG_APP) + $(DLG_DRV), the dialog smoke probe pair"
 	@echo "  hook     build $(HOOK_DLL) alone"
 	@echo "  poll     build $(HOOK_PROBE), the raw-input/polling probe the hook leg drives"
 	@echo "  anim     build smoke/$(notdir $(ANIM_BIN)), an animating test target"
@@ -395,5 +411,5 @@ help:
 #NOTE list is not known until the first build has run.
 -include $(DEP) $(wildcard obj/tst/*.d)
 
-.PHONY: all test smoke smoke-input smoke-hook hook poll anim pad gfx vpad msglog \
-	hangwin huewin echo crash release clean help
+.PHONY: all test smoke smoke-input smoke-hook smoke-dialogs hook poll anim pad gfx vpad msglog \
+	hangwin dialogs huewin echo crash release clean help
