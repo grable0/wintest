@@ -1,7 +1,9 @@
 // Unit tests for the key name table (input.c): every name wintest advertises
 // must resolve, letters/digits must come back as unicode, unknown names zero —
-// and for the typed-character path: what wintest_input_type_text posts has to
-// arrive whole, including the characters above U+00FF.
+// for the typed-character path: what wintest_input_type_text posts has to
+// arrive whole, including the characters above U+00FF — and for the focus walk
+// wintest_key_target does: it must reach a grandchild of the named window and
+// must never leave the named window's subtree.
 
 #include "wintest.h"
 
@@ -127,6 +129,111 @@ test_typed_chars (void)
 	UnregisterClassW (L"wintest-tst-typed", wc.hInstance);
 }
 
+//NOTE: regression test for the descendant walk wintest_key_target does before
+//NOTE: it trusts a focused child. The focus may sit on a grandchild of the
+//NOTE: named window — a file dialog's filename field is nested below containers
+//NOTE: — and the walk used to re-ask GetParent of the same window forever: the
+//NOTE: agent thread wedged until the job deadline and every typed call timed
+//NOTE: out. T > C > G is that nesting; U > UL sits outside the named window and
+//NOTE: must never receive its characters.
+#define WALK_SLOTS 5
+static struct { HWND hwnd; WPARAM wp[4]; unsigned n; } walk_recs[WALK_SLOTS];
+static int walk_nrec;
+
+static LRESULT CALLBACK
+walk_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+	for (int i = 0; i < walk_nrec; i++)
+		if (walk_recs[i].hwnd == h && msg == WM_CHAR && walk_recs[i].n < 4)
+			walk_recs[i].wp[walk_recs[i].n++] = wp;
+	return DefWindowProcW (h, msg, wp, lp);
+}
+
+static HWND
+walk_make (int slot, HWND parent, HINSTANCE h)
+{
+	//NOTE: WS_CHILD matters: a parent handle without it makes an owned popup,
+	//NOTE: and GetParent of a popup is NULL — the walk would never be exercised.
+	HWND w = CreateWindowExW (0, L"wintest-tst-walk", L"x",
+				  parent ? WS_CHILD : 0,
+				  0, 0, 120, 40, parent, NULL, h, NULL);
+	walk_recs[slot].hwnd = w;
+	return w;
+}
+
+static bool
+walk_focus (HWND w)
+{
+	SetFocus (w);
+	GUITHREADINFO gi = { 0 };
+	gi.cbSize = sizeof gi;
+	return GetGUIThreadInfo (GetCurrentThreadId (), &gi) && gi.hwndFocus == w;
+}
+
+static void
+test_descendant_walk (void)
+{
+	WNDCLASSW wc = { 0 };
+	wc.lpfnWndProc = walk_proc;
+	wc.hInstance = GetModuleHandleW (NULL);
+	wc.lpszClassName = L"wintest-tst-walk";
+	if (!RegisterClassW (&wc)) return;	//NOTE: no desktop to register on: skip.
+	walk_nrec = WALK_SLOTS;
+	HWND t = walk_make (0, NULL, wc.hInstance);
+	HWND c = walk_make (1, t, wc.hInstance);
+	HWND g = walk_make (2, c, wc.hInstance);
+	HWND u = walk_make (3, NULL, wc.hInstance);
+	HWND ul = walk_make (4, u, wc.hInstance);
+	if (!t || !c || !g || !u || !ul) { DestroyWindow (t); DestroyWindow (u);
+					  UnregisterClassW (L"wintest-tst-walk", wc.hInstance);
+					  return; }
+
+	//NOTE: focus on the grandchild: the characters must travel down the walk to
+	//NOTE: it, and neither the named window nor anything outside may see them.
+	CHECK (walk_focus (g));
+	CHECK (wintest_input_type_text (t, "ab", WINTEST_INPUT_MODE_MESSAGES) == 0);
+	for (int i = 0; i < 60 && walk_recs[2].n < 2; i++) {
+		MSG m;
+		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
+			TranslateMessage (&m);
+			DispatchMessageW (&m);
+		}
+		Sleep (5);
+	}
+	CHECK (walk_recs[2].n == 2);
+	if (walk_recs[2].n == 2) {
+		CHECK (walk_recs[2].wp[0] == L'a');
+		CHECK (walk_recs[2].wp[1] == L'b');
+	}
+	CHECK (walk_recs[0].n == 0);
+	CHECK (walk_recs[4].n == 0);
+
+	//NOTE: focus outside the named window: the walk must come back false and
+	//NOTE: the characters must not leak to the outside window (they fall back
+	//NOTE: to the named window itself, which has no editable-looking child).
+	CHECK (walk_focus (ul));
+	CHECK (wintest_input_type_text (t, "cd", WINTEST_INPUT_MODE_MESSAGES) == 0);
+	for (int i = 0; i < 60 && walk_recs[0].n < 2; i++) {
+		MSG m;
+		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
+			TranslateMessage (&m);
+			DispatchMessageW (&m);
+		}
+		Sleep (5);
+	}
+	CHECK (walk_recs[4].n == 0);
+	CHECK (walk_recs[0].n == 2);
+	if (walk_recs[0].n == 2) {
+		CHECK (walk_recs[0].wp[0] == L'c');
+		CHECK (walk_recs[0].wp[1] == L'd');
+	}
+
+	SetFocus (NULL);
+	DestroyWindow (t);
+	DestroyWindow (u);
+	UnregisterClassW (L"wintest-tst-walk", wc.hInstance);
+}
+
 int
 main (void)
 {
@@ -134,6 +241,7 @@ main (void)
 	test_unicode ();
 	test_unknown ();
 	test_typed_chars ();
+	test_descendant_walk ();
 	if (fails) {
 		fprintf (stderr, "test_input: %d failure(s)\n", fails);
 		return 1;

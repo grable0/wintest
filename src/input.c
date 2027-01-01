@@ -213,8 +213,14 @@ static bool
 wintest_is_descendant (HWND child, HWND top)
 {
 	HWND p;
-	while ((p = GetParent (child)) != NULL)
+	//NOTE: every hop must advance, and the hops must be bounded: re-asking
+	//NOTE: GetParent of one window (an earlier version did) spun forever on a
+	//NOTE: focus nested below a direct child — the agent thread wedged until
+	//NOTE: the job deadline — and a SetParent cycle would spin it too.
+	for (int hop = 0; hop < 256 && (p = GetParent (child)) != NULL; hop++) {
 		if (p == top) return true;
+		child = p;
+	}
 	return false;
 }
 
