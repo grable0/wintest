@@ -692,10 +692,13 @@ dlg_color (struct sess* s, long hwnd)
 	Sleep (400);
 	char* utxt = uia_text (s, hwnd);
 
-	// mouse_drag across the colour matrix: the mouse-only way to move the
-	// selection. NOTE: on this box the custom-drawn matrix does not react to
-	// synthesized clicks or drags, so this exercises the drag tool without
-	// changing the colour; the set_value calls below are what pick the colour.
+	// mouse_drag across the colour matrix: tool coverage for the drag path.
+	// NOTE: the matrix press is handled by the DIALOG's own window proc; the
+	// NOTE: Static child wintest routes a click to (deepest child under the
+	// NOTE: point) is an inert, unsubclassed drawing surface that ignores
+	// NOTE: WM_LBUTTONDOWN, so a direct mouse click/drag on the matrix is a
+	// NOTE: no-op. A press posted to the dialog hwnd in dialog-client coords is
+	// NOTE: what moves it. The set_value calls below are what pick the colour.
 	int sx, sy, sw, sh;
 	if (find_color_matrix (utxt, &sx, &sy, &sw, &sh)) {
 		int x1, y1, x2, y2;
@@ -715,8 +718,10 @@ dlg_color (struct sess* s, long hwnd)
 	}
 
 	// set_value on the RGB fields: the reliable way to pick the colour.
-	// NOTE: these fields reject keyboard input (WM_CHAR) on this platform, so
-	// NOTE: typing into them is not an option; the value pattern is the way.
+	// NOTE: the fields DO accept WM_CHAR, but comdlg32 validates the resulting
+	// NOTE: value (0-255) and restores the old text when it does not parse;
+	// NOTE: type_text appends at the caret, so a typed value is refused. The
+	// NOTE: UIA value pattern replaces the whole content, so it works.
 	struct { const char* field; const char* val; } rgb[] = {
 		{ "Red:", "200" }, { "Green:", "100" }, { "Blue:", "50" },
 	};
