@@ -327,6 +327,16 @@ therefore also shows up in the session's process tree, and after a `detach` or
 `kill` you may see a "gdb.exe exited by itself" note — that is gdb finishing
 its work, not a fault.
 
+**While the app is paused** (gdb has stopped it — after `interrupt` or a
+breakpoint), the capture tools refuse immediately instead of waiting out the
+PrintWindow deadline on a thread that cannot answer: `screenshot` (window mode)
+and `get_pixel` say the app is paused and point at `debug` `continue` (or
+`capture_frame`, which still serves a frame retained before the pause). The
+input tools (`press_keys`, `type_text`, the mouse tools) still take the input —
+it queues and reaches the app when it continues — but the reply says so, so an
+"ok" is never a silent no-op. `screenshot` in `desktop` mode is unaffected (it
+composites whatever windows are up).
+
 ## Under the hood
 
 - **Private desktop.** At startup wintest creates a desktop in `WinSta0` and

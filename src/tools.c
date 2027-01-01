@@ -228,6 +228,32 @@ touch_hwnd (HWND hwnd)
 }
 
 
+//NOTE: defined with the debug tool below; forward-declared here so the capture
+//NOTE and input tools can ask whether a window's app is under gdb.
+static DWORD debug_session_for (DWORD pid);
+
+// The window's app paused by its debugger? Returns the debug session's pid when
+// the process that owns hwnd has a session gdb has stopped (state "stopped"),
+// else 0. The capture tools refuse on this instead of waiting out the PrintWindow
+// deadline — a stopped window thread cannot answer WM_PRINT, and waking the app
+// to capture it would run it past the very point being inspected. The input tools
+// use it to say the input is queued rather than leave an "ok" that does nothing
+// until the app continues.
+static DWORD
+debug_paused_for_hwnd (HWND hwnd)
+{
+	DWORD pid = 0;
+	GetWindowThreadProcessId (hwnd, &pid);
+	if (!pid) return 0;
+	DWORD sess = debug_session_for ((DWORD) pid);
+	if (!sess) return 0;
+	struct wintest_debug_info info;
+	wintest_debug_info_get (sess, &info);
+	if (info.have && !strcmp (info.state, "stopped")) return sess;
+	return 0;
+}
+
+
 static int
 get_i32 (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, const char* name, int def)
 {
@@ -1091,6 +1117,15 @@ run_input (struct wintest_input_job* j, mcpc_ucbr_t* ucbr, const char* what)
 		}
 	}
 	textf (ucbr, "%s: ok", what);
+	//NOTE: the app is paused by its debugger: this input went into the queue (the
+	//NOTE message queue / hook feed hold it) and reaches the app when it continues.
+	//NOTE Say so — an "ok" with nothing visible until then reads as a silent no-op.
+	DWORD paused = debug_paused_for_hwnd (j->hwnd);
+	if (paused)
+		textf (ucbr, "note: the app (pid %lu) is paused by the debugger — this input "
+			"is queued and will reach the app when it continues (debug "
+			"action:continue)",
+			(unsigned long) paused);
 	return 1;
 }
 
@@ -1377,6 +1412,17 @@ shot_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr, int frames_default, int f
 		}
 		hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 		if (!hwnd) return;
+		//NOTE: the app is paused by its debugger: refuse now rather than wait out
+		//NOTE the PrintWindow deadline on a thread that cannot answer, and say why.
+		DWORD paused = debug_paused_for_hwnd (hwnd);
+		if (paused) {
+			errf (ucbr, "screenshot: the app (pid %lu) is paused by the debugger — "
+			      "its window thread is stopped, so PrintWindow gets no answer. "
+			      "Resume it (debug action:continue) to capture, or fetch a frame "
+			      "retained before the pause with capture_frame.",
+			      (unsigned long) paused);
+			return;
+		}
 	}
 	int fps = fps_default ? fps_default : (slideshow ? get_i32 (tool, ucbr, "fps", 5) : 1);
 	int frames = frames_default ? frames_default
@@ -1634,6 +1680,17 @@ get_pixel_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 {
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
+	//NOTE: paused by the debugger: the pixel would be read from a capture that
+	//NOTE cannot happen (the window thread is stopped). Refuse and say why.
+	DWORD paused = debug_paused_for_hwnd (hwnd);
+	if (paused) {
+		errf (ucbr, "get_pixel: the app (pid %lu) is paused by the debugger — its "
+		      "window thread is stopped, so no capture can be read. Resume it "
+		      "(debug action:continue), or use capture_frame for a frame retained "
+		      "before the pause.",
+		      (unsigned long) paused);
+		return;
+	}
 	int x = get_i32 (tool, ucbr, "x", 0);
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
