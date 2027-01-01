@@ -55,7 +55,8 @@ MCP client at it.
 ## Quick start
 
 Requirements: GCC (developed with [w64devkit]), GNU Make, and static
-libpng16 + zlib (default `~/usr`, override with `PNGROOT=`). The MCP protocol
+libpng16 + zlib (located via pkg-config, or pointed at directly with
+`PNGROOT=` / `ZLIBROOT=`). The MCP protocol
 library [mcpc](https://github.com/matu6968/mcpc) ships with the repo as a
 slightly modified vendored copy under `mcpc/`: a handful of local patches
 (JSON-RPC conformance fixes, a metadata-length bug fix, and compile-time
