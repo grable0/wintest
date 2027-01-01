@@ -237,6 +237,33 @@ test_dispatch_pending (void)
 	free (d);
 }
 
+//NOTE: the console-output accumulator: while a command is in flight, its '~'
+//NOTE records are that command's answer (bt, print, info threads, x/...), so
+//NOTE they pile into pending_out instead of the event ring; once the command is
+//NOTE answered, a late '~' goes back to the ring.
+static void
+test_dispatch_pending_out (void)
+{
+	struct wintest_debug* d = make_session ();
+	snprintf (d->pending_token, sizeof d->pending_token, "5");
+	wdebug_dispatch (d, "~\"#0  main at a.c:3\\n\"");
+	CHECK (d->ring.n == 0);
+	CHECK (!strcmp (d->pending_out, "#0  main at a.c:3\n"));
+	wdebug_dispatch (d, "~\"#1  helper at b.c:8\\n\"");
+	CHECK (d->ring.n == 0);
+	CHECK (!strcmp (d->pending_out, "#0  main at a.c:3\n#1  helper at b.c:8\n"));
+	//NOTE: the tokenised '^done' answers the command; pending_text is its body.
+	wdebug_dispatch (d, "5^done");
+	CHECK (d->pending_done);
+	CHECK (!strcmp (d->pending_text, "done"));
+	//NOTE: answered (pending_done), so a further '~' is no longer the command's
+	//NOTE output: it rides the ring.
+	wdebug_dispatch (d, "~\"late\\n\"");
+	CHECK (d->ring.n == 1);
+	CHECK (strstr (d->ring.ev[0].text, "late"));
+	free (d);
+}
+
 static void
 test_dispatch_state (void)
 {
@@ -330,8 +357,8 @@ test_cmd_path (void)
 	struct cmd_helper_arg ha = { cmd_rd };
 	HANDLE feeder = CreateThread (NULL, 0, cmd_helper, &ha, 0, NULL);
 	CHECK (feeder);
-	int rc = wdebug_cmd (&d, "-data-evaluate-expression \"1+1\"", d.pending_text,
-			     sizeof d.pending_text, 300);
+	int rc = wdebug_cmd (&d, "print 1+1", d.pending_text,
+			     sizeof d.pending_text, 300, NULL, 0);
 	CHECK (rc == -3);
 	CHECK (!d.pending_token[0]);		//NOTE: disarmed after the timeout
 	WaitForSingleObject (feeder, 1000);
@@ -341,7 +368,7 @@ test_cmd_path (void)
 	char out[64];
 	HANDLE answerer = CreateThread (NULL, 0, answer_slot, &d, 0, NULL);
 	CHECK (answerer);
-	rc = wdebug_cmd (&d, "show version", out, sizeof out, 2000);
+	rc = wdebug_cmd (&d, "show version", out, sizeof out, 2000, NULL, 0);
 	CHECK (rc == 0);
 	CHECK (!strcmp (out, "done,value=\"gdb 17.2\""));
 	WaitForSingleObject (answerer, 1000);
@@ -369,75 +396,6 @@ test_gdb_find (void)
 	CHECK (out[0]);
 }
 
-static void
-test_formatters (void)
-{
-	char out[4096];
-	//NOTE: a -stack-list-frames response, fixture-shaped from the gdb 17.2
-	//NOTE probes: two frames, the second without a source file.
-	const char* frames =
-		"done,stack={frame={addr=\"0x140001f40\",func=\"main\",args=\"void\","
-		"file=\"stepprog.c\",line=\"12\"},"
-		"frame={addr=\"0x1400012ab\",func=\"helper\",args=\"int\",file=\"\","
-		"line=\"\"}}";
-	size_t n = wdebug_fmt_frames (frames, out, sizeof out);
-	CHECK (n > 0);
-	CHECK (!strncmp (out, "#0 main (stepprog.c:12)\n", 24));
-	CHECK (strstr (out, "#1 helper\n"));
-	//NOTE: a -thread-info response: two threads.
-	const char* threads =
-		"done,thread-id=\"2\",threads={thread={id=\"2\",state=\"stopped\","
-		"ptid=\"1\"},thread={id=\"1\",state=\"running\",ptid=\"2\"}}";
-	n = wdebug_fmt_threads (threads, out, sizeof out);
-	CHECK (n > 0);
-	CHECK (!strncmp (out, "thread 2 (stopped)\n", 19));
-	CHECK (strstr (out, "thread 1 (running)"));
-	//NOTE: the "thread" key must not match the "threads={" list header: the
-	//NOTE first tuple found is thread id=2, not a bogus one.
-	CHECK (strstr (out, "thread 2"));
-	//NOTE: a -break-list response: one enabled, one disabled.
-	const char* bps =
-		"done,bp_list={bkpt={number=\"1\",type=\"breakpoint\",disp=\"y\","
-		"enabled=\"y\",addr=\"0x140001f40\",func=\"main\",file=\"stepprog.c\","
-		"line=\"12\"},"
-		"bkpt={number=\"2\",type=\"breakpoint\",disp=\"y\",enabled=\"n\","
-		"addr=\"0x140001200\",func=\"helper\",file=\"stepprog.c\",line=\"8\"}}";
-	n = wdebug_fmt_breakpoints (bps, out, sizeof out);
-	CHECK (n > 0);
-	CHECK (!strncmp (out, "#1 enabled at main (stepprog.c:12)\n", 35));
-	CHECK (strstr (out, "#2 disabled at helper (stepprog.c:8)"));
-	//NOTE: a -data-read-memory-bytes response: range, hex bytes, ASCII.
-	const char* mem =
-		"done,memory={next=\"0x7ff61a2b0040\",beg=\"0x7ff61a2b0000\","
-		"end=\"0x7ff61a2b0040\",offset=\"0x0\","
-		"contents=[[\"48 8d 4d 90 48 8b 45\",\"H\\215M\\220E\"]]}}";
-	n = wdebug_fmt_memory (mem, out, sizeof out);
-	CHECK (n > 0);
-	CHECK (!strncmp (out, "0x7ff61a2b0000 - 0x7ff61a2b0040\n", 31));
-	CHECK (strstr (out, "48 8d 4d 90 48 8b 45"));
-	//NOTE: an empty body formats to nothing, not garbage.
-	CHECK (wdebug_fmt_frames ("done,stack={}", out, sizeof out) == 0);
-	CHECK (wdebug_fmt_threads ("done,thread-id=\"1\"", out, sizeof out) == 0);
-}
-
-static void
-test_tuple (void)
-{
-	char tup[64];
-	//NOTE: the nth frame tuple's inner text, and the stand-alone-key rule
-	//NOTE ("thread" must not match "threads=").
-	CHECK (wdebug_tuple ("frame={a=\"1\"},frame={a=\"2\"}", "frame", 0, tup,
-			     sizeof tup) == 5);
-	CHECK (!strcmp (tup, "a=\"1\""));
-	CHECK (wdebug_tuple ("frame={a=\"1\"},frame={a=\"2\"}", "frame", 1, tup,
-			     sizeof tup) == 5);
-	CHECK (!strcmp (tup, "a=\"2\""));
-	CHECK (wdebug_tuple ("threads={thread={id=\"1\"}}", "thread", 0, tup,
-			     sizeof tup) == 6);
-	CHECK (!strcmp (tup, "id=\"1\""));
-	CHECK (wdebug_tuple ("frame={a=\"1\"}", "frame", 2, tup, sizeof tup) < 0);
-}
-
 int
 main (void)
 {
@@ -447,9 +405,8 @@ main (void)
 	test_ring ();
 	test_fmt_stop ();
 	test_noise ();
-	test_tuple ();
-	test_formatters ();
 	test_dispatch_pending ();
+	test_dispatch_pending_out ();
 	test_dispatch_state ();
 	test_cmd_path ();
 	test_gdb_find ();

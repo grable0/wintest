@@ -290,36 +290,42 @@ read the backtrace, and print expressions.
 ```json
 {"tool":"launch","params":{"path":"C:/apps/myapp.exe","debug":1}}
 {"tool":"debug","params":{"pid":1234,"action":"status"}}
-{"tool":"debug","params":{"pid":1234,"action":"breakpoint","op":"set","where":"main"}}
+{"tool":"debug","params":{"pid":1234,"action":"breakpoint","where":"main"}}
 {"tool":"debug","params":{"pid":1234,"action":"continue","wait_ms":5000}}
 {"tool":"debug","params":{"pid":1234,"action":"backtrace"}}
 {"tool":"debug","params":{"pid":1234,"action":"print","expr":"x + 1"}}
+{"tool":"debug","params":{"pid":1234,"raw":"show version"}}
 ```
+
+The actions are `status`, `run`, `continue`, `interrupt`, `step`, `next`,
+`finish`, `backtrace`, `print` (`expr`), `threads`, `memory` (`addr`, `length`),
+`detach`, and `kill`. `breakpoint` sets one with `where` (a function, file:line,
+or address), clears one with `bp` (its number), and lists them with neither.
+Every call also returns the async gdb events it has seen since the last call.
+`raw` runs any other gdb console command verbatim; `raw` and `action` are
+exclusive, the same discipline as the output tools' lines/bytes.
 
 The attach model is: wintest creates and resumes the app normally, then gdb
 attaches afterwards and continues it. The app keeps its real pid, launch-job
 membership, hook injection, output capture, and window wait. Use `--gdb=PATH`
 to point at a specific gdb binary; wintest searches PATH and falls back to
-`C:\w64devkit\bin\gdb.exe`.
+`C:\w64devkit\bin\gdb.exe`. A gdb that cannot be found fails the launch before
+the app is created; a gdb that fails to attach does not (the app runs on,
+un-debugged, and the launch reply and `status` say why).
 
-**Known limitation (gdb 17.2 on Windows):** The automated gdb MI integration
-currently does not work when wintest spawns gdb with piped stdio. gdb starts
-and emits its initial MI record, but then never enters its command loop — even
-`show version` times out. The app's threads freeze (gdb attached at the OS
-level), but gdb never streams the MI attach storm. Manual gdb attachment works
-fine from a terminal. This is under investigation; the debug tool infrastructure
-is complete and tested, but the MI communication path needs a workaround.
-
-**Workaround:** Launch the app normally, then attach gdb manually from a
-terminal:
-```sh
-gdb --interpreter=mi2 -q -nx -ex "set mi-async on" -ex "set confirm off" -ex "set pagination off"
-(gdb) attach <pid>
-```
-
-Once attached, gdb's MI commands work normally. The `debug` tool's `raw`
-passthrough can still drive the session if you attach gdb externally and wire
-the pipes yourself.
+**Console commands, not MI commands.** The gdb on this machine (w64devkit
+17.2) has no MI command table: every `-`-prefixed MI command (`-gdb-attach`,
+`-exec-continue`, …) answers `Undefined command`, under every
+`--interpreter=mi*`. Console commands, however, work and still produce
+MI-style output (records, tokens, `~` console text) under `--interpreter=mi2`,
+so wintest spawns gdb with `--interpreter=mi2` and drives it with console
+commands (`attach`, `bt`, `print`, `break`, `continue&`, …). That is why the
+tool returns gdb's own console text for a backtrace, a print, a thread list, or
+a memory dump rather than a parsed structure, and why `raw` is a *console*
+pass-through. gdb joins the app's launch job, so it dies with the server; it
+therefore also shows up in the session's process tree, and after a `detach` or
+`kill` you may see a "gdb.exe exited by itself" note — that is gdb finishing
+its work, not a fault.
 
 ## Under the hood
 

@@ -321,6 +321,14 @@ struct wintest_debug {
 	char pending_text[16384];
 	size_t pending_len;
 	bool pending_done;
+	//NOTE: the console text the command in flight produced: gdb answers a
+	//NOTE console command (bt, print, info threads, x/...) with '~' records
+	//NOTE that arrive BEFORE its tokenised '^done'. The reader appends them
+	//NOTE here while a command is pending; wdebug_cmd hands them to the
+	//NOTE caller as the command's output. Capped, with a truncation note.
+	char pending_out[8192];
+	size_t pending_out_len;
+	bool pending_out_trunc;
 	HANDLE pending_ev;
 };
 
@@ -426,28 +434,52 @@ wdebug_reader (LPVOID arg)
 				wdebug_unlock ();
 				break;
 			}
+			//NOTE: measured 2026-12-31 — only a PENDING read may wait on
+			//NOTE the completion event. A read that completes synchronously
+			//NOTE (data already in the pipe — gdb's startup records land
+			//NOTE here every time) does NOT set the auto-reset event, so
+			//NOTE waiting on it wedged the reader forever: the session saw
+			//NOTE exactly the first 29 bytes (=thread-group-added) and then
+			//NOTE silence, however many records gdb wrote after that.
+			HANDLE hs[2] = { d->ov.hEvent, d->stop };
+			DWORD w = WaitForMultipleObjects (2, hs, FALSE, INFINITE);
+			if (w == WAIT_OBJECT_0 + 1) {	//NOTE: the stop event
+				CancelIoEx (d->rd, &d->ov);
+				DWORD dummy = 0;
+				GetOverlappedResult (d->rd, &d->ov, &dummy, TRUE);
+				break;
+			}
+			if (!GetOverlappedResult (d->rd, &d->ov, &got, FALSE)) break;
 		}
-		HANDLE hs[2] = { d->ov.hEvent, d->stop };
-		DWORD w = WaitForMultipleObjects (2, hs, FALSE, INFINITE);
-		if (w == WAIT_OBJECT_0 + 1) {	//NOTE: the stop event
-			CancelIoEx (d->rd, &d->ov);
-			DWORD dummy = 0;
-			GetOverlappedResult (d->rd, &d->ov, &dummy, TRUE);
-			break;
-		}
-		if (!GetOverlappedResult (d->rd, &d->ov, &got, FALSE)) break;
+		//NOTE: got is valid here either way: synchronously from the ReadFile
+		//NOTE above, or from GetOverlappedResult after the wait.
 		if (!got) continue;		//NOTE: a zero-byte completion: keep reading
 		//NOTE: split into lines; a partial line at the chunk's end stays in
 		//NOTE linelen for the next chunk (MI records are lines).
+		//NOTE: measured 2026-12-31 — the terminator must NOT be appended: an
+		//NOTE earlier shape flushed on '\n' then fell through and stored the
+		//NOTE '\n' itself, so every record after the first began with a stray
+		//NOTE newline, failed the kind scan (kind 0), and dispatch dropped it.
+		//NOTE The session then saw exactly one record (=thread-group-added) and
+		//NOTE nothing else: no *stopped, no ^done, stuck in "attaching" forever.
 		for (DWORD i = 0; i < got; i++) {
 			char c = (char) chunk[i];
-			if (c == '\n' || linelen >= sizeof line - 1) {
+			if (c == '\r') continue;		//NOTE: the CR of a CRLF: ignore
+			if (c == '\n') {			//NOTE: end of line: flush, do not append
 				line[linelen] = '\0';
 				if (linelen) wdebug_dispatch (d, line);
 				linelen = 0;
-				if (c != '\n') continue;	//NOTE: the cap cut it, not a newline
+				continue;
 			}
-			if (c != '\r') line[linelen++] = c;
+			if (linelen >= sizeof line - 1) {
+				//NOTE: an over-long record: dispatch the head held so far
+				//NOTE and start the next line from c (the tail is kept,
+				//NOTE not dropped — the parser truncates the body anyway).
+				line[linelen] = '\0';
+				if (linelen) wdebug_dispatch (d, line);
+				linelen = 0;
+			}
+			line[linelen++] = c;
 		}
 	}
 	return 0;
@@ -524,175 +556,6 @@ wdebug_is_noise (const char* body)
 	return false;
 }
 
-// Extract the inner text of the `nth` (0-based) `key={...}` tuple of a record
-// body into dst (NUL-terminated, truncated at cap - 1). gdb's frame/bkpt/
-// thread tuples carry no nested braces, so the matching '}' is the first one.
-// The key must stand alone and be followed by "={": "thread" must not match
-// "threads={". Returns the inner length, or -1 when there is no such tuple.
-// Pure.
-static ssize_t
-wdebug_tuple (const char* body, const char* key, size_t nth, char* dst, size_t cap)
-{
-	if (!dst || !cap) return -1;
-	const char* p = body;
-	size_t klen = strlen (key);
-	size_t found = 0;
-	while ((p = strstr (p, key)) != NULL) {
-		const char* after = p + klen;
-		bool left_ok = (p == body)
-			       || (!isalnum ((unsigned char) p[-1]) && p[-1] != '_');
-		if (left_ok && after[0] == '=' && after[1] == '{') {
-			if (found++ == nth) {
-				const char* e = strchr (after + 2, '}');
-				if (!e) return -1;
-				size_t len = (size_t) (e - after - 2);
-				if (len >= cap) len = cap - 1;
-				memcpy (dst, after + 2, len);
-				dst[len] = '\0';
-				return (ssize_t) len;
-			}
-		}
-		p += klen;
-	}
-	return -1;
-}
-
-// The frame cap of the backtrace formatter: a deep stack is noise, the top
-// frames are what the agent steers by.
-#define WDEBUG_FMT_FRAMES	32
-#define WDEBUG_FMT_THREADS	64
-
-// Format a -stack-list-frames response's body into "#N func (file:line)"
-// lines. Pure over the body; returns the chars written.
-static size_t
-wdebug_fmt_frames (const char* body, char* out, size_t cap)
-{
-	size_t o = 0;
-	for (size_t i = 0; i < WDEBUG_FMT_FRAMES; i++) {
-		char tup[384];
-		if (wdebug_tuple (body, "frame", i, tup, sizeof tup) < 0) break;
-		char func[128] = { 0 }, file[160] = { 0 }, line[24] = { 0 };
-		wdebug_field (tup, "func", func, sizeof func);
-		wdebug_field (tup, "file", file, sizeof file);
-		wdebug_field (tup, "line", line, sizeof line);
-		int k = snprintf (out + o, cap - o, "#%llu %s", (unsigned long long) i,
-				   func[0] ? func : "?");
-		if (k < 0 || (size_t) k >= cap - o) break;
-		o += (size_t) k;
-		if (file[0]) {
-			k = snprintf (out + o, cap - o, " (%s%s%s)", file,
-				      line[0] ? ":" : "", line);
-			if (k < 0 || (size_t) k >= cap - o) break;
-			o += (size_t) k;
-		}
-		if (o + 1 >= cap) break;
-		out[o++] = '\n';
-	}
-	return o;
-}
-
-// Format a -thread-info response's body into "thread <id> (<state>)" lines.
-// Pure; returns the chars written.
-static size_t
-wdebug_fmt_threads (const char* body, char* out, size_t cap)
-{
-	size_t o = 0;
-	for (size_t i = 0; i < WDEBUG_FMT_THREADS; i++) {
-		char tup[256];
-		if (wdebug_tuple (body, "thread", i, tup, sizeof tup) < 0) break;
-		char id[32] = { 0 }, state[32] = { 0 };
-		wdebug_field (tup, "id", id, sizeof id);
-		wdebug_field (tup, "state", state, sizeof state);
-		int k = snprintf (out + o, cap - o, "thread %s%s%s%s",
-				   id[0] ? id : "?",
-				   state[0] ? " (" : "", state, state[0] ? ")" : "");
-		if (k < 0 || (size_t) k >= cap - o) break;
-		o += (size_t) k;
-		if (o + 1 >= cap) break;
-		out[o++] = '\n';
-	}
-	return o;
-}
-
-// Format a -break-list response's body into "#N <en|dis> at <func> (file:line)"
-// lines. Pure; returns the chars written.
-static size_t
-wdebug_fmt_breakpoints (const char* body, char* out, size_t cap)
-{
-	size_t o = 0;
-	for (size_t i = 0; i < WDEBUG_FMT_FRAMES; i++) {
-		char tup[384];
-		if (wdebug_tuple (body, "bkpt", i, tup, sizeof tup) < 0) break;
-		char num[24] = { 0 }, enabled[8] = { 0 };
-		char func[128] = { 0 }, file[160] = { 0 }, line[24] = { 0 };
-		wdebug_field (tup, "number", num, sizeof num);
-		wdebug_field (tup, "enabled", enabled, sizeof enabled);
-		wdebug_field (tup, "func", func, sizeof func);
-		wdebug_field (tup, "file", file, sizeof file);
-		wdebug_field (tup, "line", line, sizeof line);
-		int k = snprintf (out + o, cap - o, "#%s %s at %s",
-				   num[0] ? num : "?",
-				   enabled[0] && enabled[0] == 'n' ? "disabled" : "enabled",
-				   func[0] ? func : (file[0] ? file : "?"));
-		if (k < 0 || (size_t) k >= cap - o) break;
-		o += (size_t) k;
-		if (file[0] && func[0]) {
-			k = snprintf (out + o, cap - o, " (%s%s%s)", file,
-				      line[0] ? ":" : "", line);
-			if (k < 0 || (size_t) k >= cap - o) break;
-			o += (size_t) k;
-		}
-		if (o + 1 >= cap) break;
-		out[o++] = '\n';
-	}
-	return o;
-}
-
-// Format a -data-read-memory-bytes response's body: the address range, the
-// bytes as hex, and gdb's own ASCII rendering. Pure; returns the chars
-// written.
-static size_t
-wdebug_fmt_memory (const char* body, char* out, size_t cap)
-{
-	char beg[32] = { 0 }, end[32] = { 0 };
-	wdebug_field (body, "beg", beg, sizeof beg);
-	wdebug_field (body, "end", end, sizeof end);
-	size_t o = 0;
-	int k = snprintf (out + o, cap - o, "%s - %s",
-			  beg[0] ? beg : "?", end[0] ? end : "?");
-	if (k < 0 || (size_t) k >= cap - o) return o;
-	o += (size_t) k;
-	if (o + 1 < cap) out[o++] = '\n';
-	//NOTE: the contents are [["<hex bytes>","<ascii>"]]: the first quoted
-	//NOTE string after `contents=[[` is the hex, the second the ASCII.
-	const char* p = strstr (body, "contents=");
-	if (!p) return o;
-	p = strchr (p, '"');
-	if (!p) return o;
-	p++;
-	const char* e = strchr (p, '"');
-	if (!e) return o;
-	size_t len = (size_t) (e - p);
-	if (o + len + 2 >= cap) len = cap - o - 2;
-	memcpy (out + o, p, len);
-	o += len;
-	if (o + 1 < cap) out[o++] = '\n';
-	//NOTE: the ASCII rendering follows the hex string's closing quote and a
-	//NOTE comma: `","<ascii>"`.
-	p = strchr (e + 1, '"');
-	if (p) {
-		p++;
-		e = strchr (p, '"');
-		if (e) {
-			len = (size_t) (e - p);
-			if (o + len + 2 >= cap) len = cap - o - 2;
-			memcpy (out + o, p, len);
-			o += len;
-		}
-	}
-	return o;
-}
-
 // One record from the stream: feed the pending command's slot when its token
 // matches, else classify it as an async record (state moves, event ring).
 // Runs on the reader thread; the lock is held only for bounded copies.
@@ -702,8 +565,11 @@ wdebug_dispatch (struct wintest_debug* d, const char* line)
 	struct wdebug_rec rec;
 	if (!wdebug_parse (line, &rec)) return;
 	wdebug_lock ();
-	//NOTE: a response to the command in flight: hand it over, done.
-	if (rec.token[0] && !d->pending_done && !strcmp (rec.token, d->pending_token)) {
+	//NOTE: a response to the command in flight: hand it over, done. Only the
+	//NOTE '^' result records answer a command; the stream records ('~','@','&')
+	//NOTE that may carry the same token are the command's output, handled below.
+	if (rec.kind == '^' && rec.token[0] && !d->pending_done
+	    && !strcmp (rec.token, d->pending_token)) {
 		d->pending_len = strlen (rec.body);
 		if (d->pending_len >= sizeof d->pending_text)
 			d->pending_len = sizeof d->pending_text - 1;
@@ -760,6 +626,35 @@ wdebug_dispatch (struct wintest_debug* d, const char* line)
 		wdebug_unlock ();
 		return;
 	}
+	//NOTE: a '~' console record that belongs to the command in flight is that
+	//NOTE command's output, not an async event: it rides pending_out (the caller
+	//NOTE gets it as the command's text). With no command pending it is async
+	//NOTE console output and rides the event ring as before. The record carries
+	//NOTE no token on this gdb; a tokenised '~' (other builds) matches too.
+	if (rec.kind == '~' && d->pending_token[0] && !d->pending_done
+	    && (!rec.token[0] || !strcmp (rec.token, d->pending_token))) {
+		char text[WDEBUG_EVENT_CAP];
+		wdebug_unescape (rec.body, text, sizeof text);
+		//NOTE: gdb quotes the console string (~"text"); drop the surrounding
+		//NOTE quotes so the accumulator holds the console text itself, not
+		//NOTE the MI quoting. The edge quotes are the delimiters; any interior
+		//NOTE \" arrived unescaped above and stays.
+		size_t tlen = strlen (text);
+		if (tlen >= 2 && text[0] == '"' && text[tlen - 1] == '"') {
+			memmove (text, text + 1, tlen - 2);
+			text[tlen - 2] = '\0';
+		}
+		size_t clean = strlen (text);
+		if (d->pending_out_len + clean + 1 < sizeof d->pending_out) {
+			memcpy (d->pending_out + d->pending_out_len, text, clean);
+			d->pending_out_len += clean;
+			d->pending_out[d->pending_out_len] = '\0';
+		} else {
+			d->pending_out_trunc = true;	//NOTE: the tail is lost
+		}
+		wdebug_unlock ();
+		return;
+	}
 	if (rec.kind) {
 		char text[WDEBUG_EVENT_CAP];
 		if (rec.kind == '~' || rec.kind == '@' || rec.kind == '&')
@@ -780,13 +675,16 @@ wdebug_dispatch (struct wintest_debug* d, const char* line)
 // Returns 0 with the record's body in out (NUL-terminated), or negative:
 // -1 no such session, -2 the write failed, -3 the response did not arrive
 // within timeout_ms (a late one lands in the event ring, never in the next
-// command's slot: tokens are unique per session).
+// command's slot: tokens are unique per session). When text/textcap are given,
+// the console text the command produced (its '~' records) is copied there too —
+// that is where bt, print, info threads, x/... answers live, not in the '^' body.
 static int
 wdebug_cmd (struct wintest_debug* d, const char* cmd, char* out, size_t cap,
-	    int timeout_ms)
+	    int timeout_ms, char* text, size_t textcap)
 {
 	if (!d || !d->pid) return -1;
 	if (out && cap) out[0] = '\0';
+	if (text && textcap) text[0] = '\0';
 	//NOTE: arm the pending slot under the lock, write and wait outside it:
 	//NOTE a WriteFile to a full pipe and the response wait must never hold
 	//NOTE the lock (the reader needs it to deliver).
@@ -803,7 +701,15 @@ wdebug_cmd (struct wintest_debug* d, const char* cmd, char* out, size_t cap,
 	}
 	snprintf (d->pending_token, sizeof d->pending_token, "%llu",
 		  (unsigned long long) (++d->token_next));
+	//NOTE: a fresh command starts with an empty output accumulator.
+	d->pending_out_len = 0;
+	d->pending_out[0] = '\0';
+	d->pending_out_trunc = false;
 	char line[16512];
+	//NOTE: the trailing blank line was a flush kick — removed again: the
+	//NOTE live-flush probe of 2026-12-31 showed gdb's MI output arrives live
+	//NOTE through a pipe with or without it (979 bytes at t=1 s), so there is
+	//NOTE no buffering stall to kick.
 	int n = snprintf (line, sizeof line, "%s %s\n", d->pending_token, cmd);
 	if (n <= 0 || (size_t) n >= sizeof line) {
 		d->pending_token[0] = '\0';
@@ -836,6 +742,25 @@ wdebug_cmd (struct wintest_debug* d, const char* cmd, char* out, size_t cap,
 		out[len] = '\0';
 	}
 	d->pending_len = 0;
+	//NOTE: the console text the command produced rides out too (bt, print,
+	//NOTE info threads, x/... answers live here, not in the '^' body).
+	if (text && textcap) {
+		static const char note[] = "\n(output truncated)";
+		size_t len = d->pending_out_len;
+		if (d->pending_out_trunc) {
+			size_t nlen = sizeof note - 1;
+			if (len > textcap - 1 - nlen) len = textcap - 1 - nlen;
+			memcpy (text, d->pending_out, len);
+			memcpy (text + len, note, nlen);
+			text[len + nlen] = '\0';
+		} else {
+			if (len > textcap - 1) len = textcap - 1;
+			memcpy (text, d->pending_out, len);
+			text[len] = '\0';
+		}
+	}
+	d->pending_out_len = 0;
+	d->pending_out_trunc = false;
 	wdebug_unlock ();
 	return 0;
 }
@@ -862,24 +787,6 @@ bool
 wintest_debug_probe_gdb (char* out, size_t cap)
 {
 	return wdebug_find (out, cap);
-}
-
-int
-wintest_debug_fmt (const char* what, const char* body, char* out, size_t cap)
-{
-	if (!what || !body || !out || !cap) return -1;
-	out[0] = '\0';
-	if (!strcmp (what, "frames")) return (int) wdebug_fmt_frames (body, out, cap);
-	if (!strcmp (what, "threads")) return (int) wdebug_fmt_threads (body, out, cap);
-	if (!strcmp (what, "breakpoints")) return (int) wdebug_fmt_breakpoints (body, out, cap);
-	if (!strcmp (what, "memory")) return (int) wdebug_fmt_memory (body, out, cap);
-	return -1;
-}
-
-ssize_t
-wintest_debug_field (const char* body, const char* key, char* dst, size_t cap)
-{
-	return wdebug_field (body, key, dst, cap);
 }
 
 // The entry for pid, or NULL. The caller holds the lock. Slots are never
@@ -1025,9 +932,13 @@ wintest_debug_start (DWORD pid, HANDLE job)
 	SetHandleInformation (mi_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 	SetHandleInformation (cmd_wr, HANDLE_FLAG_INHERIT, 0);
 	SetHandleInformation (mi_rd, HANDLE_FLAG_INHERIT, 0);
+	//NOTE: gdb's console output goes nowhere — everything we need arrives as
+	//NOTE records on mi_rd; stderr is noise (and the pipe would fill).
 	HANDLE nul = CreateFileW (L"NUL:", GENERIC_READ | GENERIC_WRITE,
-				  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-				  OPEN_EXISTING, 0, NULL);
+				   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+				   OPEN_EXISTING, 0, NULL);
+	if (nul != INVALID_HANDLE_VALUE)
+		SetHandleInformation (nul, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
 	wdebug_lock ();
 	//NOTE: a pid the system reused for a new launch: the old session is stale
@@ -1126,6 +1037,22 @@ wintest_debug_start (DWORD pid, HANDLE job)
 	CloseHandle (pi.hThread);
 	d->gdb_pid = pi.dwProcessId;
 	d->hproc = pi.hProcess;
+	//NOTE: gdb joins the app's launch job now, through the handle of our own we
+	//NOTE duplicated above (the caller's if the duplicate failed): the launch
+	//NOTE job is KILL_ON_JOB_CLOSE, so a hard server death takes gdb too. The
+	//NOTE deterministic TerminateProcess at teardown is the primary guarantee —
+	//NOTE this covers the crash case. Tolerated failure: a job that refuses the
+	//NOTE assignment still dies with the session through the terminate path.
+	{
+		HANDLE gjob = d->gjob ? d->gjob : job;
+		if (gjob && !AssignProcessToJobObject (gjob, pi.hProcess)) {
+			DWORD aerr = GetLastError ();
+			fprintf (stderr, "wintest: debug: gdb (pid=%lu) could not join "
+				 "the launch job (err %lu); it still dies with the "
+				 "session through the terminate path\n",
+				 (unsigned long) d->gdb_pid, (unsigned long) aerr);
+		}
+	}
 	//NOTE: the reader takes ownership of the MI read end and the stop event;
 	//NOTE start it before the first command so nothing is missed.
 	d->thr = CreateThread (NULL, 0, wdebug_reader, d, 0, NULL);
@@ -1152,7 +1079,8 @@ wintest_debug_start (DWORD pid, HANDLE job)
 	{
 		char cmd[64];
 		snprintf (cmd, sizeof cmd, "attach %lu", (unsigned long) pid);
-		int crc = wdebug_cmd (d, cmd, resp, sizeof resp, WINTEST_DEBUG_ATTACH_MS);
+		int crc = wdebug_cmd (d, cmd, resp, sizeof resp, WINTEST_DEBUG_ATTACH_MS,
+				      NULL, 0);
 		if (crc == -3)
 			fprintf (stderr, "wintest: debug: attach of pid=%lu did not answer "
 				 "within %d ms; waiting for the stop anyway\n",
@@ -1198,10 +1126,11 @@ wintest_debug_start (DWORD pid, HANDLE job)
 		return -2;
 	}
 	//NOTE: the app runs normally from here: gdb's attach left it stopped, and
-	//NOTE one -exec-continue puts it on its schedule. A timeout here is not
-	//NOTE fatal (the continue may land after the wait); the state settles on
-	//NOTE its own.
-	wdebug_cmd (d, "-exec-continue", resp, sizeof resp, WINTEST_DEBUG_CMD_MS);
+	//NOTE one `continue&` (console, backgrounded — the MI -exec-continue form
+	//NOTE does not exist on this build) puts it on its schedule. A timeout here
+	//NOTE is not fatal (the continue may land after the wait); the state settles
+	//NOTE on its own.
+	wdebug_cmd (d, "continue&", resp, sizeof resp, WINTEST_DEBUG_CMD_MS, NULL, 0);
 	fprintf (stderr, "wintest: debug: pid=%lu under gdb (pid=%lu), session %s\n",
 		 (unsigned long) pid, (unsigned long) d->gdb_pid,
 		 wdebug_state_name (state));
@@ -1248,11 +1177,12 @@ wintest_debug_wait_stop (DWORD pid, int timeout_ms, uint64_t* new_stops)
 }
 
 int
-wintest_debug_exec (DWORD pid, const char* cmd, char* out, size_t cap, int timeout_ms)
+wintest_debug_exec (DWORD pid, const char* cmd, char* out, size_t cap,
+		    int timeout_ms, char* text, size_t textcap)
 {
 	struct wintest_debug* d = wdebug_for (pid);
 	if (!d) return -1;
-	return wdebug_cmd (d, cmd, out, cap, timeout_ms);
+	return wdebug_cmd (d, cmd, out, cap, timeout_ms, text, textcap);
 }
 
 void
@@ -1345,7 +1275,7 @@ wintest_debug_detach_pid (DWORD pid)
 	wdebug_unlock ();
 	if (st == WD_RUNNING || st == WD_STOPPED) {
 		char resp[256];
-		wdebug_cmd (d, "detach", resp, sizeof resp, 1000);
+		wdebug_cmd (d, "detach", resp, sizeof resp, 1000, NULL, 0);
 	}
 	wdebug_lock ();
 	if (wdebug_find_locked (pid) == d) wdebug_free_entry (d);

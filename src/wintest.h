@@ -546,8 +546,9 @@ extern bool wintest_output_has (DWORD pid);
 //	`launch debug:1` resumes the app on its normal schedule, then gdb is
 //	spawned on the agent desktop and attaches to the running process (the
 //	app keeps its real pid, its launch job, its hook and its output capture);
-//	one -exec-continue puts it back on its schedule and the `debug` tool
-//	drives gdb from here. Resume-then-attach, never run-model: attaching to a
+//	one `continue&` puts it back on its schedule and the `debug` tool drives
+//	gdb from here (console commands — this gdb has no MI command table).
+//	Resume-then-attach, never run-model: attaching to a
 //	CREATE_SUSPENDED process is broken on this stack, and gdb running the app
 //	itself would move every pid the session knows.
 
@@ -572,19 +573,6 @@ extern void wintest_debug_set_gdb (const char* path);
 // so a debug:1 launch with no gdb fails outright instead of silently running
 // un-debugged.
 extern bool wintest_debug_probe_gdb (char* out, size_t cap);
-
-// Format one MI response record's body (a -stack-list-frames / -thread-info /
-// -break-list / -data-read-memory-bytes answer) into a report: what is one of
-// "frames", "threads", "breakpoints", "memory". 0 with the text in out, -1
-// for an unknown what or an empty body. The tool layer's formatting half; the
-// formatters themselves are pure and unit-tested.
-extern int wintest_debug_fmt (const char* what, const char* body, char* out, size_t cap);
-
-// Pull key="value" (unescaped) out of an MI record body: the tool layer reads
-// the print action's value= field through here. The chars written, or -1 when
-// the key is not in the body.
-extern ssize_t wintest_debug_field (const char* body, const char* key, char* dst,
-				    size_t cap);
 
 // One session's state for the status reply and the launch note.
 struct wintest_debug_info {
@@ -615,13 +603,15 @@ extern bool wintest_debug_has (DWORD pid);
 // outside the lock, the output tools' pattern).
 extern void wintest_debug_info_get (DWORD pid, struct wintest_debug_info* out);
 
-// Send one gdb command (console-style or MI) and wait (bounded) for its
-// response record. 0 with the record's body in out, -1 no session, -2 the
-// write failed or a command is already in flight, -3 the response did not
-// arrive in time (a late one lands in the event ring, never in the next
-// command's slot: tokens are unique per session).
+// Send one gdb command (console-style; this gdb has no MI command table) and
+// wait (bounded) for its response record. 0 with the record's body in out, -1
+// no session, -2 the write failed or a command is already in flight, -3 the
+// response did not arrive in time (a late one lands in the event ring, never in
+// the next command's slot: tokens are unique per session). When text/textcap are
+// given, the console text the command produced (gdb answers bt, print, info
+// threads, x/... with '~' records, not in the '^' body) is copied there.
 extern int wintest_debug_exec (DWORD pid, const char* cmd, char* out, size_t cap,
-			       int timeout_ms);
+			       int timeout_ms, char* text, size_t textcap);
 
 // Wait up to timeout_ms for the next inferior stop. True when one arrived,
 // with how many stops it counted in *new_stops (the caller's baseline is the

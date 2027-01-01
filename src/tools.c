@@ -2320,31 +2320,60 @@ grep_output_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 }
 
 //
-//	debug (gdb MI)
+//	debug (gdb console)
 //
 
 //NOTE: the debug tool drives the gdb attached to a launched app (debug.c).
 //NOTE Like get_output it runs on the server thread and posts no agent job: a
 //NOTE wedged app must not be able to block debug control — gdb stays
 //NOTE responsive because mi-async is on, and every command wait is bounded.
+//NOTE The commands are gdb CONSOLE commands, not MI: this box's gdb (w64devkit
+//NOTE 17.2) has no MI command table at all (every -prefixed command is
+//NOTE "Undefined command"), and the console forms work on every gdb anyway.
 
-// Quote one argument the MI way: wrapped in double quotes, embedded quotes and
-// backslashes escaped (gdb's command lines use C-string quoting).
-static ssize_t
-dbg_quote (char* dst, size_t cap, const char* s)
+//NOTE: a command fragment the agent supplies (an expression, a breakpoint
+//NOTE location, an address) is placed on gdb's command line verbatim: console
+//NOTE commands take the rest of the line as their argument, so no quoting is
+//NOTE applied. Reject the characters that would break the line protocol —
+//NOTE control characters and newlines would split or corrupt the command.
+static bool
+dbg_fragment_ok (const char* s)
 {
-	ssize_t n = snprintf (dst, cap, "\"");
-	if (n < 0 || (size_t) n >= cap) return -1;
 	for (const char* p = s; *p; p++) {
-		if ((size_t) n + 3 >= cap) return -1;
-		if (*p == '"' || *p == '\\')
-			n += snprintf (dst + n, cap - (size_t) n, "\\%c", *p);
-		else
-			n += snprintf (dst + n, cap - (size_t) n, "%c", *p);
+		unsigned char c = (unsigned char) *p;
+		if (c < 0x20 || c == 0x7f) return false;
 	}
-	if ((size_t) n + 2 >= cap) return -1;
-	n += snprintf (dst + n, cap - (size_t) n, "\"");
-	return n;
+	return true;
+}
+
+//NOTE: gdb answers a bad command with `^error,msg="..."`; wdebug_cmd returns 0
+//NOTE for any tokenised answer, error or not. Report the error (with its msg=
+//NOTE unescaped as far as a small walk manages) and let the caller stop.
+//NOTE Returns true when resp is an error and was reported.
+static bool
+dbg_report_error (mcpc_ucbr_t* ucbr, const char* resp)
+{
+	if (!resp || strncmp (resp, "error", 5)) return false;
+	const char* p = strstr (resp, "msg=\"");
+	if (!p) {
+		errf (ucbr, "gdb: %s", resp);
+		return true;
+	}
+	p += 5;
+	char msg[512];
+	size_t i = 0;
+	while (*p && *p != '"' && i < sizeof msg - 1) {
+		if (*p == '\\' && p[1]) {
+			p++;
+			msg[i++] = (p[1] == 'n') ? '\n' : p[1];
+		} else {
+			msg[i++] = *p;
+		}
+		p++;
+	}
+	msg[i] = '\0';
+	errf (ucbr, "gdb: %s", msg);
+	return true;
 }
 
 // The session for a pid the agent names: exact match first (the session is
@@ -2376,17 +2405,17 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 
 	//NOTE: the two families are exclusive, the same discipline as get_output's
-	//NOTE lines/bytes: a raw MI command line, or one action — never both, and
+	//NOTE lines/bytes: a raw gdb command line, or one action — never both, and
 	//NOTE never neither.
 	bool has_raw = mcpc_tool_has_tpropval (tool, "raw");
 	bool has_action = mcpc_tool_has_tpropval (tool, "action");
 	if (has_raw && has_action) {
-		errf (ucbr, "'raw' and 'action' cannot be combined (one MI command line, or "
+		errf (ucbr, "'raw' and 'action' cannot be combined (one gdb command line, or "
 		      "one action)");
 		return;
 	}
 	if (!has_raw && !has_action) {
-		errf (ucbr, "'action' is required (or 'raw' for a raw MI command line)");
+		errf (ucbr, "'action' is required (or 'raw' for a raw gdb command line)");
 		return;
 	}
 
@@ -2407,7 +2436,9 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		char raw[4096] = { 0 };
 		if (!get_str (tool, ucbr, "raw", raw, sizeof raw, true)) return;
 		if (!raw[0]) { errf (ucbr, "'raw' cannot be empty"); return; }
-		int rc = wintest_debug_exec (pid, raw, resp, sizeof resp, timeout_ms);
+		char text[4096];
+		int rc = wintest_debug_exec (pid, raw, resp, sizeof resp, timeout_ms,
+					      text, sizeof text);
 		if (rc == -1) { errf (ucbr, "the debug session vanished"); return; }
 		if (rc == -2) {
 			errf (ucbr, "the command could not be written (gdb gone?)");
@@ -2418,9 +2449,15 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 				  "no response within %d ms (the command may still land; "
 				  "its record rides the next call's events)\n", timeout_ms);
 			textf (ucbr, "%s", head);
+		} else if (dbg_report_error (ucbr, resp)) {
+			//NOTE: reported through the error channel; the events below
+			//NOTE still ride along.
 		} else {
 			snprintf (head, sizeof head, "pid=%u: %s\n", (unsigned) pid, resp);
 			textf (ucbr, "%s", head);
+			//NOTE: the console text the command produced (the bt, print,
+			//NOTE info ... answers live here, not in the '^' record).
+			if (text[0]) textf (ucbr, "%s", text);
 		}
 		//NOTE: the async records drained so far ride along, capped.
 		size_t ne = wintest_debug_drain (pid, events, sizeof events);
@@ -2469,14 +2506,14 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			return;
 		}
 		textf (ucbr, "the app is already running under gdb; use continue/step/next/"
-		      "finish/interrupt (or raw -exec-run is not available to an attached "
-		      "inferior)");
+		      "finish/interrupt (gdb cannot restart an attached inferior)");
 		return;
 	}
 	if (!strcmp (action, "continue")) {
-		int rc = wintest_debug_exec (pid, "-exec-continue", resp, sizeof resp,
-					      timeout_ms);
+		int rc = wintest_debug_exec (pid, "continue&", resp, sizeof resp,
+					      timeout_ms, NULL, 0);
 		if (rc) { errf (ucbr, "the continue did not complete (rc %d)", rc); return; }
+		if (dbg_report_error (ucbr, resp)) return;
 		if (eff_wait > 0) {
 			uint64_t stops = 0;
 			if (wintest_debug_wait_stop (pid, eff_wait, &stops))
@@ -2496,12 +2533,11 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	}
 	if (!strcmp (action, "interrupt") || !strcmp (action, "step")
 	    || !strcmp (action, "next") || !strcmp (action, "finish")) {
-		const char* cmd = !strcmp (action, "interrupt") ? "-exec-interrupt"
-				: (!strcmp (action, "step") ? "-exec-step"
-				   : (!strcmp (action, "next") ? "-exec-next"
-				      : "-exec-finish"));
-		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		const char* cmd = action;	//NOTE: the console forms share the action's name
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms,
+					      NULL, 0);
 		if (rc) { errf (ucbr, "the %s did not complete (rc %d)", action, rc); return; }
+		if (dbg_report_error (ucbr, resp)) return;
 		uint64_t stops = 0;
 		bool stopped = wintest_debug_wait_stop (pid, eff_wait, &stops);
 		snprintf (head, sizeof head, "%s: %s\n", action,
@@ -2512,51 +2548,49 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		return;
 	}
 	if (!strcmp (action, "backtrace")) {
-		int rc = wintest_debug_exec (pid, "-stack-list-frames", resp, sizeof resp,
-					      timeout_ms);
+		char text[4096];
+		int rc = wintest_debug_exec (pid, "bt", resp, sizeof resp, timeout_ms,
+					      text, sizeof text);
 		if (rc) { errf (ucbr, "the backtrace did not complete (rc %d)", rc); return; }
-		char fmt[4096];
-		if (wintest_debug_fmt ("frames", resp, fmt, sizeof fmt) <= 0) {
+		if (dbg_report_error (ucbr, resp)) return;
+		if (!text[0]) {
 			textf (ucbr, "no frames (the inferior may not be stopped)\n");
 			return;
 		}
-		textf (ucbr, "pid=%u backtrace:\n%s", (unsigned) pid, fmt);
+		textf (ucbr, "pid=%u backtrace:\n%s", (unsigned) pid, text);
 		return;
 	}
 	if (!strcmp (action, "print")) {
 		char expr[2048] = { 0 };
 		if (!get_str (tool, ucbr, "expr", expr, sizeof expr, true)) return;
 		if (!expr[0]) { errf (ucbr, "'expr' cannot be empty"); return; }
-		//NOTE: the prefix is 26 chars (no NUL copied); the quoted expr
-		//NOTE follows it in the same buffer.
-		static const char prefix[] = "-data-evaluate-expression ";
-		char cmd[2200];
-		if (dbg_quote (cmd + sizeof prefix - 1, sizeof cmd - (sizeof prefix - 1),
-			       expr) < 0) {
-			errf (ucbr, "'expr' is too long to quote");
+		if (!dbg_fragment_ok (expr)) {
+			errf (ucbr, "'expr' contains a control character (a newline would "
+			      "split the gdb command)");
 			return;
 		}
-		memcpy (cmd, prefix, sizeof prefix - 1);
-		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		char cmd[2200];
+		snprintf (cmd, sizeof cmd, "print %s", expr);
+		char text[4096];
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms,
+					      text, sizeof text);
 		if (rc) { errf (ucbr, "the print did not complete (rc %d)", rc); return; }
-		//NOTE: the value lives in the response's value="..." field.
-		char val[4096];
-		if (wintest_debug_field (resp, "value", val, sizeof val) >= 0)
-			textf (ucbr, "%s = %s\n", expr, val);
-		else
-			textf (ucbr, "%s: %s\n", expr, resp);
+		if (dbg_report_error (ucbr, resp)) return;
+		//NOTE: gdb answers `print 1+1` with `$1 = 2` as console text.
+		textf (ucbr, "%s\n", text[0] ? text : "(no value)");
 		return;
 	}
 	if (!strcmp (action, "threads")) {
-		int rc = wintest_debug_exec (pid, "-thread-info", resp, sizeof resp,
-					      timeout_ms);
+		char text[4096];
+		int rc = wintest_debug_exec (pid, "info threads", resp, sizeof resp,
+					      timeout_ms, text, sizeof text);
 		if (rc) { errf (ucbr, "the thread list did not complete (rc %d)", rc); return; }
-		char fmt[4096];
-		if (wintest_debug_fmt ("threads", resp, fmt, sizeof fmt) <= 0) {
+		if (dbg_report_error (ucbr, resp)) return;
+		if (!text[0]) {
 			textf (ucbr, "no threads reported\n");
 			return;
 		}
-		textf (ucbr, "pid=%u threads:\n%s", (unsigned) pid, fmt);
+		textf (ucbr, "pid=%u threads:\n%s", (unsigned) pid, text);
 		return;
 	}
 	if (!strcmp (action, "breakpoint")) {
@@ -2570,34 +2604,42 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 			char where[1024] = { 0 };
 			if (!get_str (tool, ucbr, "where", where, sizeof where, true)) return;
 			if (!where[0]) { errf (ucbr, "'where' cannot be empty"); return; }
-			char cmd[1100];
-			if (dbg_quote (cmd + 14, sizeof cmd - 14, where) < 0) {
-				errf (ucbr, "'where' is too long");
+			if (!dbg_fragment_ok (where)) {
+				errf (ucbr, "'where' contains a control character");
 				return;
 			}
-			memcpy (cmd, "-break-insert ", 14);
-			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+			char cmd[1100];
+			snprintf (cmd, sizeof cmd, "break %s", where);
+			char text[2048];
+			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp,
+						      timeout_ms, text, sizeof text);
 			if (rc) { errf (ucbr, "the breakpoint was not set (rc %d)", rc); return; }
-			textf (ucbr, "breakpoint set at %s\n", where);
+			if (dbg_report_error (ucbr, resp)) return;
+			//NOTE: gdb answers `break helper` with "Breakpoint 1 at 0x...:
+			//NOTE file ..., line 13." as console text.
+			textf (ucbr, "%s\n", text[0] ? text : "breakpoint set");
 		} else if (has_bp) {
 			int32_t bp = get_i32 (tool, ucbr, "bp", 0);
 			if (bp == INT32_MIN) return;
 			if (bp < 1) { errf (ucbr, "'bp' must be a positive breakpoint number"); return; }
 			char cmd[32];
-			snprintf (cmd, sizeof cmd, "-break-delete %d", (int) bp);
-			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+			snprintf (cmd, sizeof cmd, "delete %d", (int) bp);
+			int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp,
+						      timeout_ms, NULL, 0);
 			if (rc) { errf (ucbr, "the breakpoint was not cleared (rc %d)", rc); return; }
+			if (dbg_report_error (ucbr, resp)) return;
 			textf (ucbr, "breakpoint %d cleared\n", (int) bp);
 		} else {
-			int rc = wintest_debug_exec (pid, "-break-list", resp, sizeof resp,
-						      timeout_ms);
+			char text[4096];
+			int rc = wintest_debug_exec (pid, "info break", resp, sizeof resp,
+						      timeout_ms, text, sizeof text);
 			if (rc) { errf (ucbr, "the breakpoint list did not complete (rc %d)", rc); return; }
-			char fmt[4096];
-			if (wintest_debug_fmt ("breakpoints", resp, fmt, sizeof fmt) <= 0) {
+			if (dbg_report_error (ucbr, resp)) return;
+			if (!text[0]) {
 				textf (ucbr, "no breakpoints\n");
 				return;
 			}
-			textf (ucbr, "pid=%u breakpoints:\n%s", (unsigned) pid, fmt);
+			textf (ucbr, "pid=%u breakpoints:\n%s", (unsigned) pid, text);
 		}
 		return;
 	}
@@ -2605,21 +2647,27 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		char addr[64] = { 0 };
 		if (!get_str (tool, ucbr, "addr", addr, sizeof addr, true)) return;
 		if (!addr[0]) { errf (ucbr, "'addr' cannot be empty"); return; }
+		if (!dbg_fragment_ok (addr)) {
+			errf (ucbr, "'addr' contains a control character");
+			return;
+		}
 		int32_t length = get_i32 (tool, ucbr, "length", 64);
 		if (length == INT32_MIN) return;
 		if (length < 1) length = 1;
 		if (length > 4096) length = 4096;
 		char cmd[128];
-		snprintf (cmd, sizeof cmd, "-data-read-memory-bytes %s %d", addr, (int) length);
-		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms);
+		snprintf (cmd, sizeof cmd, "x/%dxb %s", (int) length, addr);
+		char text[8192];
+		int rc = wintest_debug_exec (pid, cmd, resp, sizeof resp, timeout_ms,
+					      text, sizeof text);
 		if (rc) { errf (ucbr, "the memory read did not complete (rc %d)", rc); return; }
-		char fmt[8192];
-		if (wintest_debug_fmt ("memory", resp, fmt, sizeof fmt) <= 0) {
+		if (dbg_report_error (ucbr, resp)) return;
+		if (!text[0]) {
 			textf (ucbr, "no memory reported\n");
 			return;
 		}
 		textf (ucbr, "pid=%u memory at %s (%d bytes%s):\n%s", (unsigned) pid, addr,
-		      (int) length, length == 4096 ? ", capped" : "", fmt);
+		      (int) length, length == 4096 ? ", capped" : "", text);
 		return;
 	}
 	if (!strcmp (action, "detach")) {
@@ -2634,14 +2682,14 @@ debug_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	if (!strcmp (action, "kill")) {
 		//NOTE: the console kill (set confirm off at spawn means no prompt):
 		//NOTE gdb terminates the inferior, then the session is dropped.
-		wintest_debug_exec (pid, "kill", resp, sizeof resp, 2000);
+		wintest_debug_exec (pid, "kill", resp, sizeof resp, 2000, NULL, 0);
 		wintest_debug_detach_pid (pid);
 		textf (ucbr, "killed: the inferior exited and the session is dropped\n");
 		return;
 	}
 	errf (ucbr, "unknown action '%s' (status, run, continue, interrupt, step, next, "
 	      "finish, backtrace, print, breakpoint, threads, memory, detach, kill — or "
-	      "'raw' for any other MI command)", action);
+	      "'raw' for any other gdb command)", action);
 }
 
 static void
@@ -3608,19 +3656,20 @@ static const struct wintest_tprop debug_props[] = {
 	P_SO ("action", "One of: status, run, continue, interrupt, step (into), next (over), "
 		      "finish, backtrace, print, breakpoint, threads, memory, detach, kill. "
 		      "Mutually exclusive with 'raw'."),
-	P_SO ("expr", "print: the C expression to evaluate (gdb's -data-evaluate-expression)."),
-	P_SO ("where", "breakpoint: function name or file:line to break at (-break-insert). "
-		       "Absent with 'bp' lists the breakpoints; 'where' clears none."),
-	P_IO ("bp", "breakpoint: the breakpoint number to clear (-break-delete)."),
-	P_SO ("addr", "memory: the address to read from (hex, e.g. \"0x7ff61a2b0000\")."),
-	P_IO ("length", "memory: bytes to read (default 64, max 4096)."),
+	P_SO ("expr", "print: the C expression to evaluate (gdb's print command)."),
+	P_SO ("where", "breakpoint: function name, file:line, or *address to break at (gdb's "
+		       "break command). Absent with 'bp' lists the breakpoints; 'where' clears none."),
+	P_IO ("bp", "breakpoint: the breakpoint number to clear (gdb's delete command)."),
+	P_SO ("addr", "memory: the address to read from (hex, e.g. \"0x7ff61a2b0000\", or a "
+		      "gdb expression like \"$pc\")."),
+	P_IO ("length", "memory: bytes to read (default 64, max 4096; large reads are truncated)."),
 	P_IO ("wait_ms", "Milliseconds to wait for the next stop after continue (default 0: "
 		      "return immediately with the buffered events). step/next/finish/"
 		      "interrupt wait 2000 by default — their stop IS the result."),
-	P_SO ("raw", "One raw MI command line (console-style or -prefixed), e.g. \"show "
-		     "version\" or \"-data-read-memory-bytes 0x7ff61a2b0000 16\". wintest "
-		     "assigns the token; the reply is the raw record plus the async records "
-		     "drained so far. Mutually exclusive with 'action'."),
+	P_SO ("raw", "One raw gdb command line (console-style; this gdb has no MI command "
+		     "table), e.g. \"show version\" or \"info registers\". wintest assigns the "
+		     "token; the reply is the raw record, the console text it produced, and the "
+		     "async records drained so far. Mutually exclusive with 'action'."),
 	P_IO ("timeout_ms", "Raw command's response bound (default 5000, max 60000); on "
 			   "timeout the command may still land and its record rides the next "
 			   "call's events."),
@@ -3797,12 +3846,13 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "surface: status (state + stop counters), continue (+wait_ms for the next "
 	  "stop), interrupt, step/next/finish (source-level stepping; stepi via raw), "
 	  "backtrace, print (C expression), breakpoint set/clear/list, threads, memory "
-	  "(read), detach (the app runs on, un-debugged), kill. raw passes one MI command "
-	  "line through (wintest assigns the token) — the escape hatch for everything "
-	  "outside the core set (registers, watchpoints, set options, disassemble, "
-	  "catch...). Replies lead with the events drained since the last call "
-	  "(breakpoint hits, signals, gdb's console text; library/thread churn filtered) "
-	  "and carry the stop counters, seq-style.",
+	  "(read), detach (the app runs on, un-debugged), kill. raw passes one gdb "
+	  "command line through (console-style — this gdb has no MI command table; "
+	  "wintest assigns the token) — the escape hatch for everything outside the "
+	  "core set (registers, watchpoints, set options, disassemble, catch...). "
+	  "Replies lead with the events drained since the last call (breakpoint hits, "
+	  "signals, gdb's console text; library/thread churn filtered) and carry the "
+	  "stop counters, seq-style.",
 	  debug_call, debug_props),
 	T ("list_outputs",
 	  "List every app whose stdout/stderr wintest has captured this session — pid, "
