@@ -4088,8 +4088,6 @@ add_tool (mcpc_server_t* sv, const struct wintest_toolent* e)
 }
 
 
-#define COORD_NOTE "Coordinates are in screenshot-pixel space (the space images and reported rects use)."
-
 int
 wintest_tools_register (struct mcpc_server* sv_)
 {
@@ -4097,18 +4095,30 @@ wintest_tools_register (struct mcpc_server* sv_)
 	wintest_sv = sv;
 
 	mcpc_server_set_instructions (sv,
-		"wintest drives Windows applications on a private desktop away from the user's "
-		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
-		"giving its size, the window's real size and the scale factor. A session starts "
-		"with launch; a launched app's stdout and stderr are captured per app and "
-		"readable with get_output/grep_output. Inspect with list_windows, "
-		"describe_window, hit_test, get_pixel and uia_tree; drive controls directly "
-		"with send_message and uia_action. The screen a hooked app sees is virtual and "
-		"configurable with set_screen; display changes from an app are refused. "
-		"An app the agent has not touched for 5 minutes is closed by wintest (and "
-		"terminated if it does not go away); whatever happened to the apps since the last "
-		"call — a crash, an exit of its own, an idle close — is reported in a leading "
-		"'note:' line of the next response.");
+		"wintest launches Windows applications on a private desktop away from the "
+		"user's screen and input devices, and drives them with synthesized input and "
+		"off-screen captures. Apps never see the user's cursor, keyboard, clipboard or "
+		"real screen, and never appear on it. "
+		"With it you can: launch apps and wait for their first window; inspect the "
+		"session (window list, geometry, state and styles, the UI control tree, what "
+		"lies under a screen point, pixel colors); manipulate windows (move, resize, "
+		"minimize, maximize, restore, activate); drive input (pointer move, click, "
+		"drag, scroll; text and key-chord typing, including held keys for apps that "
+		"poll key state); send window messages directly and invoke UI control "
+		"actions; capture a still or record a sequence of frames around the actions; "
+		"read a launched app's stdout and stderr, which stay readable for 5 minutes "
+		"after it exits; debug a launched app under gdb — breakpoints, stepping, "
+		"backtraces and memory reads while the app keeps its real pid and every other "
+		"tool keeps working against it; and give hooked apps a virtual clipboard and a "
+		"virtual screen — their clipboard writes and display changes stay inside the "
+		"session. "
+		"Coordinates are in screenshot-pixel space (the space images and reported "
+		"rects use); every image comes with a text line giving its size, the "
+		"window's real size and the scale factor. "
+		"An app untouched for 5 minutes is closed by wintest (and terminated if it "
+		"does not go away); whatever happened to the apps since the last call — a "
+		"crash, an exit of its own, an idle close — is reported in a leading 'note:' "
+		"line of the next response.");
 
 	for (size_t i = 0; i < WINTEST_COUNTOF (wintest_tooltable); i++)
 		if (!add_tool (sv, &wintest_tooltable[i])) return -1;
