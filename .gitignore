@@ -21,3 +21,9 @@ smoke/poll/poll.exe
 
 #NOTE: the polling probe's log (smoke/poll/poll.c --log=), written by make smoke-hook
 smoke/poll/poll.log
+
+#NOTE: the distribution packages and their staging directories (make package)
+dist/
+
+#NOTE: the RTF the dialog smoke's save leg writes into the repo root
+smoke_save.rtf

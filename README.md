@@ -6,6 +6,8 @@ hidden desktop inside the user's own window station; wintest synthesizes their
 input and captures their screen there, and the user's mouse, keyboard and
 monitor are never touched.
 
+Source repository: <https://github.com/grable0/wintest>.
+
 Windows only, stdio transport. A release is **two files**: the server (~1 MiB)
 and `wintest_hook.dll`, expected beside the server executable (its `hook\`
 subdirectory also works, and `WINTEST_HOOK_DLL` or `--hook=PATH` can point

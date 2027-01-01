@@ -50,6 +50,10 @@ else
 BIN := wintest
 endif
 
+#NOTE: the version the package carries. The VERSION file at the root is the one
+#NOTE source of truth: bump it there and the package name follows.
+VERSION := $(strip $(file < VERSION))
+
 #NOTE: the input hook (hook/wintest_hook.h): the DLL wintest injects into the apps
 #NOTE it launches, plus the PE import walker both it and wintest use — one
 #NOTE definition of the block's ABI, one of the walk. 64-bit only: a 32-bit target
@@ -353,31 +357,96 @@ obj/tst/%.o: tst/%.c
 
 #NOTE: the release build: no debug info, no symbols, and nothing in the binary
 #NOTE that is not code or data — the asserts in mcpc's anydata.c and server.c
-#NOTE compiled out with NDEBUG, no .ident, no async unwind tables, and no
-#NOTE alignment padding. Every number below measured on this toolchain, in
-#NOTE MiB: dev (-O2 -g) 2.9, -O2 -s alone 1.12, this 1.09. Two things that do
-#NOTE not work here: -ffunction-sections with -Wl,--gc-sections is 2.1, because
-#NOTE every function lands in a PE section of its own and each one costs up to
-#NOTE 511 bytes of file padding — far more than the unreferenced code it would
-#NOTE drop; and LTO, which this gcc is configured without. -Os instead of -O2
-#NOTE is 4.7% smaller still (1.05): pass REL_OPT="-Os ..." for that.
+#NOTE compiled out with NDEBUG, no .ident, no async unwind tables, no alignment
+#NOTE padding, and the unreferenced functions dropped by --gc-sections. Numbers
+#NOTE measured on this toolchain: exe dev (-O2 -g) 3.66 MiB, -O2 -s alone 1.55,
+#NOTE this 1.48; hook DLL dev 136 KiB, this 28.5. --gc-sections once bloated
+#NOTE this link 2x — every function in a PE section of its own, up to 511 bytes
+#NOTE of file padding each, far more than the code it dropped — but on the
+#NOTE current tree it drops ~45 KiB, so it stays. LTO is not an option: this
+#NOTE gcc is configured without it. -Os instead of -O2 is 4.3% smaller still
+#NOTE (1.42): pass REL_OPT="-Os ..." for that.
 REL_OPT ?= -O2 -s -DNDEBUG -fno-ident -fno-asynchronous-unwind-tables \
-	   -falign-functions=1 -falign-loops=1 -falign-jumps=1
+	   -falign-functions=1 -falign-loops=1 -falign-jumps=1 \
+	   -ffunction-sections -Wl,--gc-sections
 
 release:
 	$(MAKE) clean
-	$(MAKE) OPT="$(REL_OPT)" $(BIN)
-	@echo "$(BIN): release build ($(REL_OPT))"
+	$(MAKE) OPT="$(REL_OPT)" $(BIN) $(HOOK_DLL)
+	@echo "$(BIN) + $(HOOK_DLL): release build ($(REL_OPT))"
 	@echo "objects stay release-built: 'make clean && make' for a dev build"
+
+#NOTE: the distribution packages. The binaries one: the release build plus the
+#NOTE hook DLL — next to the exe, the first place wintest looks for it — the
+#NOTE two documents, the VERSION file, and the linked-in libraries' license
+#NOTE notices for full attribution: mcpc's as LICENSE.mcpc and the mjson
+#NOTE module's Cesanta notice as LICENSE.mcpc.mjson (they live in mcpc/license/,
+#NOTE not at mcpc/LICENSE; mcpc is linked statically, so its MIT terms ship with
+#NOTE it). The source one is a git archive of HEAD — exactly what is committed,
+#NOTE so an uncommitted edit ships in neither package until it is committed.
+#NOTE Both are plain .tgz tagged _win64 because the binaries are Windows x64
+#NOTE and _src for the tree; git gzips the source one itself, the binaries one
+#NOTE with the recipe shell's own tar — BusyBox's gzips fine. Staging is
+#NOTE removed and rebuilt every time, so neither package carries a stale file.
+PKG_DIR := dist
+PKG_TGZ := $(PKG_DIR)/wintest-$(VERSION)_win64.tgz
+PKG_SRCDIR := $(PKG_DIR)/wintest-$(VERSION)_src
+PKG_SRCTGZ := $(PKG_DIR)/wintest-$(VERSION)_src.tgz
+
+package: release
+	@rm -rf $(PKG_DIR)/wintest-$(VERSION) $(PKG_TGZ)
+	@mkdir -p $(PKG_DIR)/wintest-$(VERSION)
+	cp $(BIN) $(HOOK_DLL) README.md LICENSE VERSION $(PKG_DIR)/wintest-$(VERSION)/
+	cp $(MCPC_ROOT)/license/LICENSE.txt $(PKG_DIR)/wintest-$(VERSION)/LICENSE.mcpc
+	cp $(MCPC_ROOT)/license/LICENSE-mjson.txt $(PKG_DIR)/wintest-$(VERSION)/LICENSE.mcpc.mjson
+	cd $(PKG_DIR) && tar -czf $(notdir $(PKG_TGZ)) wintest-$(VERSION)
+	@rm -rf $(PKG_SRCDIR) $(PKG_SRCTGZ)
+	git archive --format=tgz --prefix=$(notdir $(PKG_SRCDIR))/ -o $(PKG_SRCTGZ) HEAD
+	@ls -la $(PKG_TGZ) $(PKG_SRCTGZ)
+
+#NOTE: the build-flag benchmark: this one probe, compiled three ways — natural
+#NOTE alignment at -O2, the release alignment flags (-falign-functions/loops/
+#NOTE jumps=1) at -O2, and -Os — each running the same fixed workloads, so the
+#NOTE two open questions get numbers from this toolchain: does 1-byte alignment
+#NOTE cost front-end speed, and what does -Os cost beyond size? The workloads
+#NOTE are code shapes wintest is full of (small functions behind a table and a
+#NOTE switch, wide-string scans, a pointer chase, coordinate packing); they are
+#NOTE not wintest's own code, so read the table as the flags' effect on those
+#NOTE shapes. All three builds carry -DNDEBUG: the benchmark compares flags,
+#NOTE not assert overhead.
+BENCH_SRC := bench/bench.c
+BENCH_BINS := bench/bench-align.exe bench/bench-align1.exe bench/bench-os.exe
+
+bench/bench-align.exe: $(BENCH_SRC)
+	@mkdir -p bench
+	$(CC) $(CSTD) $(WARN) -O2 -DNDEBUG -DBENCH_VARIANT='"-O2, natural alignment"' -o $@ $<
+
+bench/bench-align1.exe: $(BENCH_SRC)
+	@mkdir -p bench
+	$(CC) $(CSTD) $(WARN) -O2 -DNDEBUG -falign-functions=1 -falign-loops=1 -falign-jumps=1 \
+	    -DBENCH_VARIANT='"-O2, alignment 1 (the release flags)"' -o $@ $<
+
+bench/bench-os.exe: $(BENCH_SRC)
+	@mkdir -p bench
+	$(CC) $(CSTD) $(WARN) -Os -DNDEBUG -DBENCH_VARIANT='"-Os, natural alignment"' -o $@ $<
+
+bench: $(BENCH_BINS)
+	./bench/bench-align.exe
+	./bench/bench-align1.exe
+	./bench/bench-os.exe
 
 #NOTE: everything a build leaves behind, including the probes built by their own
 #NOTE makefiles and the SDL2 runtime DLLs the pad and vk recipes copy next to
 #NOTE their exes (those two are the only things that keep a probe runnable from
-#NOTE another directory, and they are regenerable).
+#NOTE another directory, and they are regenerable). The package tarball and its
+#NOTE staging directory go by name, so a package kept under another name — the
+#NOTE user's copy — survives clean.
 clean:
 	rm -rf obj $(BIN) $(HOOK_DLL) $(TESTS) $(patsubst %,%-test,$(TESTS)) $(SMOKE_BIN) $(ANIM_BIN) \
 	    $(PAD_BIN) $(VPAD_BIN) $(GFX_BINS) $(MSGLOG_BIN) $(HANGWIN_BIN) $(HUEWIN_BIN) $(ECHO_BIN) \
-	    $(CRASH_BIN) $(DLG_APP) $(DLG_DRV) \
+	    $(CRASH_BIN) $(DLG_APP) $(DLG_DRV) $(BENCH_BINS) \
+	    $(PKG_DIR)/wintest-$(VERSION) $(PKG_TGZ) \
+	    $(PKG_SRCDIR) $(PKG_SRCTGZ) \
 	    $(HOOK_PROBE) smoke/gfx/clip.mp4 smoke/gfx/sdlinput.log smoke/*.dll smoke/gfx/*.dll
 
 help:
@@ -400,7 +469,9 @@ help:
 	@echo "  pad      build smoke/$(notdir $(PAD_BIN)), the SDL2 gamepad game"
 	@echo "  gfx      build the smoke/gfx capture probes (d2d d3d11 gl vk vid)"
 	@echo "  vpad     build smoke/gfx/$(notdir $(VPAD_BIN)), the gamepad probe"
-	@echo "  release  size-optimized rebuild of $(BIN)"
+	@echo "  release  size-optimized rebuild of $(BIN) and $(HOOK_DLL)"
+	@echo "  package  release binaries and the source tree, packed as dist/wintest-$(VERSION)_win64.tgz and _src.tgz"
+	@echo "  bench    build-flag benchmark: alignment and -Os, measured on this box"
 	@echo "  clean    remove objects and binaries"
 	@echo "  help     this message"
 
@@ -412,4 +483,4 @@ help:
 -include $(DEP) $(wildcard obj/tst/*.d)
 
 .PHONY: all test smoke smoke-input smoke-hook smoke-dialogs hook poll anim pad gfx vpad msglog \
-	hangwin dialogs huewin echo crash release clean help
+	hangwin dialogs huewin echo crash release package bench clean help
