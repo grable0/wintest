@@ -35,6 +35,11 @@ release build). No installation: build it, point an MCP client at it.
   with line numbers and offsets on every hit, and `list_outputs` inventories
   every captured app in the session. The output outlives the app — a crash's
   last words are still readable for 5 minutes after it exits.
+- **A debugger beside the driver.** `launch` with `debug:1` attaches gdb to
+  the app after it starts: breakpoints, stepping, backtraces, memory reads
+  and expression printing through the `debug` tool — while the app keeps its
+  real pid, its hook and its output capture, and the other tools keep working
+  against it. See [Debugging](#debugging).
 - **Robust against the weird.** A hung app cannot take the server down (bounded
   capture, retired agent threads), forgotten apps are closed, and an app that
   dies on its own is reported to the agent instead of vanishing.
@@ -74,10 +79,12 @@ Point an MCP client at it:
 }
 ```
 
-Flags: `--scale=FACTOR` (downscale captures, `(0, 1]`, default `1.0`) and
+Flags: `--scale=FACTOR` (downscale captures, `(0, 1]`, default `1.0`),
 `--desktop=NAME` (desktop to use; the default `wintest-<pid>` is unique per
-server process). **One wintest process owns one desktop** — run one server
-per desktop you want isolated, and never two servers on the same name.
+server process) and `--gdb=PATH` (the gdb binary for [debug mode](#debugging);
+the default searches `PATH`, then `C:\w64devkit\bin\gdb.exe`). **One wintest
+process owns one desktop** — run one server per desktop you want isolated, and
+never two servers on the same name.
 
 ## Tools
 
@@ -88,7 +95,7 @@ for.
 
 | Tool | Properties |
 | --- | --- |
-| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000), `hook` (default 1; 0 starts the app unhooked — see [Hooking](#hooking-the-input-apis)) |
+| `launch` | `path*`, `args[]`, `cwd`, `wait_ms` (default 3000, max 20000), `hook` (default 1; 0 starts the app unhooked — see [Hooking](#hooking-the-input-apis)), `debug` (default 0; 1 attaches gdb after the app starts — see [Debugging](#debugging)) |
 | `list_windows` | — (the apps' window set: hwnd, pid, exe, title, class, rect; the frontmost is marked `[front]`) |
 | `screenshot` | `hwnd` (required in window mode), `mode` (`window` the default, or `desktop`: every visible window composited at its real position on the virtual screen) |
 | `capture_start` | `every_ms` (time trigger, 0 = off, min 200), `before` (default 1), `after` (default 1), `max_frames` (default 120, max 500) — at least one trigger |
@@ -104,6 +111,7 @@ for.
 | `window_state` | `hwnd*`, `action*` (`minimize`, `maximize`, `restore` or `front`) |
 | `close_window` | `hwnd*`, `timeout_ms` (default 3000) |
 | `kill` | `pid*` |
+| `debug` | `pid*` (any pid of the app, resolved through the launch tree), `action` (`status`, `run`, `continue`, `interrupt`, `step`, `next`, `finish`, `backtrace`, `print`, `breakpoint`, `threads`, `memory`, `detach` or `kill`), `expr`, `where`, `bp`, `addr`, `length`, `wait_ms`, `timeout_ms`, and `raw` (one gdb console command verbatim, exclusive with `action`) — see [Debugging](#debugging) |
 | `get_output` | `pid*` (any pid of the app, resolved to its launch), `stream` (`stdout`, `stderr` or `both`, default), `mode` (`lines` default — `line` (1-based first line, negative from the end) and `count` (how many, default to the end); or `bytes` — `offset`, `length`, `tail` (newest N bytes); the wrong mode family's parameters are an error), `peek` (1: sizes/counts only, dropped bytes reported with their `evicted_lines` count), `clear` (1: drop the buffers — a finished app with both streams empty is released at once), `clear_after_read` (1: clear the returned streams in the same call); every reply carries `seq` (the entry's clear counter) so a poller can tell "cleared under me" from "new output" |
 | `grep_output` | `pid*`, `pattern*` (case-insensitive substring, per line, no regex), `stream`, `line`/`count` (scan only this line range), `max_lines` (default 256); matching lines come with their line number and byte offset — `@line` feeds `get_output {line}`, `@off` its bytes mode; the reply counts the lines ring eviction lost at the head |
 | `list_outputs` | no arguments; every app whose output this session has captured — pid, exe, running state, `seq` and per-stream line/byte counts (dropped bytes with their line counts) |
