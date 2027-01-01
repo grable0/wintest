@@ -3660,7 +3660,7 @@ static const struct wintest_tprop keys_props[] = {
 	HWND_PROP,
 	P_J ("keys", "Key names in press order, e.g. [\"ctrl\",\"shift\",\"s\"]."),
 	P_IO ("hold_ms", "How long the keys stay down before the releases, in ms (0 or "
-			"omitted = 20). Pass a larger value to drive an app that reads "
+			"omitted = 20, max 10000). Pass a larger value to drive an app that reads "
 			"held-key state (SDL_GetKeyboardState, GetAsyncKeyState, "
 			"DirectInput) — a game polling at 60 Hz needs the key down for "
 			"at least one of its frames, and a 20ms tap is invisible to it. "
@@ -3779,10 +3779,10 @@ static const struct wintest_tprop wait_props[] = {
 static const struct wintest_tprop rec_start_props[] = {
 	P_IO ("every_ms",
 	       "Time trigger: one frame every this many ms, driven by the agent thread's "
-	       "idle tick (WINTEST_TICK_MS); a value below the tick is clamped to it. "
+	       "idle tick (200 ms); a value below the tick is clamped to it. "
 	       "0 (default) disables it."),
-	P_IO ("before", "Capture before every state-changing tool call (default 1)."),
-	P_IO ("after", "Capture after every state-changing tool call (default 1)."),
+	P_IO ("before", "Capture before every action tool call (default 1)."),
+	P_IO ("after", "Capture after every action tool call (default 1)."),
 	P_IO ("max_frames",
 	       "Frame cap (default 120, max 500); at the cap events keep recording but frames stop."),
 };
@@ -3890,11 +3890,8 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  "focused control, or to the control last clicked on this window when the app "
 	  "reports no focus. Key names: ctrl, alt, shift, "
 	  "win, enter, esc, tab, space, backspace, delete, insert, home, end, pgup, pgdn, "
-	  "up, down, left, right, f1..f24, or single letters/digits. hold_ms says how long "
-	  "the keys stay down (default 20): an app that reads held-key state rather than "
-	  "events — SDL_GetKeyboardState, GetAsyncKeyState, DirectInput, most games — sees "
-	  "nothing of a 20ms tap, so pass 150-400 to walk, or post WM_KEYDOWN with "
-	  "send_message and WM_KEYUP when you let go.",
+	  "up, down, left, right, f1..f24, or single letters/digits. For an app that "
+	  "polls held-key state rather than reading events, see hold_ms.",
 	  press_keys_call, keys_props),
 	T ("set_window_rect",
 	  "Move and/or resize the window. Give the x/y pair for a new top-left corner "
@@ -3915,15 +3912,14 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	T ("get_output",
 	  "Read what a launched app wrote to its stdout/stderr. Every launch captures both "
 	  "into per-app ring buffers (64 KiB each, oldest bytes dropped at the cap); the "
-	  "output outlives the app — 5 minutes after it exits, longer only until then — so a "
-	  "crashed app's last words are still readable. Line-first by default: 'line'/"
-	  "'count' address the kept lines (1-based, negative counts from the end); "
-	  "mode:'bytes' switches to offset/length/tail paging. peek=1 answers with sizes "
-	  "only; clear=1 drops the buffers; clear_after_read=1 clears after the text. Every "
-	  "reply carries seq — the entry's clear counter — so a poller can tell 'cleared "
-	  "under me' from 'new output'. For incremental reads: peek reports per-stream counts "
-	  "for change detection; next_offset is the stable anchor (line numbers shift when "
-	  "bytes are evicted at the cap, byte offsets never do).",
+	  "output outlives the app by 5 minutes, so a crashed app's last words are still "
+	  "readable. Line-first by default: 'line'/'count' address the kept lines (1-based, "
+	  "negative counts from the end); mode:'bytes' switches to offset/length/tail paging. "
+	  "peek=1 answers with sizes only; clear=1 drops the buffers; clear_after_read=1 "
+	  "clears after the text. Every reply carries seq — the entry's clear counter — so a "
+	  "poller can tell 'cleared under me' from 'new output'; next_offset is the stable "
+	  "anchor for paging (line numbers shift when bytes are evicted, byte offsets never "
+	  "do).",
 	  get_output_call, output_props),
 	T ("grep_output",
 	  "Search a launched app's captured stdout/stderr line by line for a "
@@ -3936,17 +3932,15 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  grep_output_call, grep_props),
 	T ("debug",
 	  "Drive the gdb attached to an app launched with debug:1 (attach model: the app "
-	  "keeps its real pid and every other tool keeps working against it). Action "
-	  "surface: status (state + stop counters), continue (+wait_ms for the next "
-	  "stop), interrupt, step/next/finish (source-level stepping; stepi via raw), "
-	  "backtrace, print (C expression), breakpoint set/clear/list, threads, memory "
-	  "(read), detach (the app runs on, un-debugged), kill. raw passes one gdb "
-	  "command line through (console-style — this gdb has no MI command table; "
-	  "wintest assigns the token) — the escape hatch for everything outside the "
-	  "core set (registers, watchpoints, set options, disassemble, catch...). "
+	  "keeps its real pid and every other tool keeps working against it). Actions: "
+	  "status, continue (+wait_ms for the next stop), interrupt, step/next/finish "
+	  "(source-level stepping; stepi via raw), backtrace, print (C expression), "
+	  "breakpoint set/clear/list, threads, memory read, detach (the app runs on, "
+	  "un-debugged), kill. raw passes one gdb console command line through (no MI "
+	  "command table; wintest assigns the token) — the escape hatch for everything "
+	  "outside the core set (registers, watchpoints, set options, disassemble...). "
 	  "Replies lead with the events drained since the last call (breakpoint hits, "
-	  "signals, gdb's console text; library/thread churn filtered) and carry the "
-	  "stop counters, seq-style.",
+	  "signals, gdb's console text) and carry the stop counters.",
 	  debug_call, debug_props),
 	T ("list_outputs",
 	  "List every app whose stdout/stderr wintest has captured this session — pid, "
@@ -3996,8 +3990,9 @@ static const struct wintest_toolent wintest_tooltable[] = {
 	  uia_action_call, uact_props),
 	T ("capture_start",
 	  "Start a capture recording: an initial frame is taken immediately, then frames "
-	  "arrive from the time trigger (every_ms) and/or action triggers (before/after every "
-	  "state-changing tool call). The front window is the target, identical captures become "
+	  "arrive from the time trigger (every_ms) and/or action triggers (before/after "
+	  "every action tool call — input, window ops, send_message, uia_action, launch, "
+	  "kill). The front window is the target, identical captures become "
 	  "duplicate frames (no pixels; capture_frame serves them as a copy of the frame they "
 	  "match, noted in the manifest). Starting replaces any frames kept from a "
 	  "previous session.",
@@ -4104,11 +4099,12 @@ wintest_tools_register (struct mcpc_server* sv_)
 	mcpc_server_set_instructions (sv,
 		"wintest drives Windows applications on a private desktop away from the user's "
 		"screen and input devices. " COORD_NOTE " Every image is accompanied by a text line "
-		"giving its size, the window's real size and the scale factor. Inspect with "
-		"list_windows, describe_window, hit_test, get_pixel and uia_tree; drive "
-		"controls directly with send_message and uia_action. The screen a hooked "
-		"app sees is virtual and configurable with set_screen; display changes "
-		"from an app are refused. "
+		"giving its size, the window's real size and the scale factor. A session starts "
+		"with launch; a launched app's stdout and stderr are captured per app and "
+		"readable with get_output/grep_output. Inspect with list_windows, "
+		"describe_window, hit_test, get_pixel and uia_tree; drive controls directly "
+		"with send_message and uia_action. The screen a hooked app sees is virtual and "
+		"configurable with set_screen; display changes from an app are refused. "
 		"An app the agent has not touched for 5 minutes is closed by wintest (and "
 		"terminated if it does not go away); whatever happened to the apps since the last "
 		"call — a crash, an exit of its own, an idle close — is reported in a leading "
