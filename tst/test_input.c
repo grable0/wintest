@@ -107,7 +107,7 @@ test_typed_chars (void)
 
 	//NOTE: written as escapes so this file stays ASCII: a is U+0061, then
 	//NOTE U+4E2D (one wchar_t, three UTF-8 bytes), a space and z.
-	int rc = wintest_input_type_text (hwnd, "a\u4e2d z", WINTEST_INPUT_MODE_MESSAGES);
+	int rc = wintest_input_type_text (hwnd, "a\u4e2d z", WINTEST_INPUT_MODE_MESSAGES, false);
 	CHECK (rc == 0);
 
 	for (int i = 0; i < 60 && typed_n < 4; i++) {
@@ -191,7 +191,7 @@ test_descendant_walk (void)
 	//NOTE: focus on the grandchild: the characters must travel down the walk to
 	//NOTE: it, and neither the named window nor anything outside may see them.
 	CHECK (walk_focus (g));
-	CHECK (wintest_input_type_text (t, "ab", WINTEST_INPUT_MODE_MESSAGES) == 0);
+	CHECK (wintest_input_type_text (t, "ab", WINTEST_INPUT_MODE_MESSAGES, false) == 0);
 	for (int i = 0; i < 60 && walk_recs[2].n < 2; i++) {
 		MSG m;
 		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
@@ -212,7 +212,7 @@ test_descendant_walk (void)
 	//NOTE: the characters must not leak to the outside window (they fall back
 	//NOTE: to the named window itself, which has no editable-looking child).
 	CHECK (walk_focus (ul));
-	CHECK (wintest_input_type_text (t, "cd", WINTEST_INPUT_MODE_MESSAGES) == 0);
+	CHECK (wintest_input_type_text (t, "cd", WINTEST_INPUT_MODE_MESSAGES, false) == 0);
 	for (int i = 0; i < 60 && walk_recs[0].n < 2; i++) {
 		MSG m;
 		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
@@ -234,6 +234,34 @@ test_descendant_walk (void)
 	UnregisterClassW (L"wintest-tst-walk", wc.hInstance);
 }
 
+//NOTE: regression test for type_text's replace mode. An edit validates what it
+//NOTE: ends up holding, so text typed at the caret after existing content is
+//NOTE: appended and often refused — a dialog's numeric field turns "120" plus a
+//NOTE: typed "199" into "120199", which does not parse, and restores the old
+//NOTE: value. replace selects the whole content first (EM_SETSEL 0,-1), so the
+//NOTE: typed text stands on its own and the field ends up holding exactly it.
+static void
+test_replace (void)
+{
+	HWND e = CreateWindowExW (0, L"EDIT", L"120", WS_OVERLAPPED | ES_AUTOHSCROLL,
+				  0, 0, 120, 40, NULL, NULL, GetModuleHandleW (NULL), NULL);
+	if (!e) return;		//NOTE: no desktop to create on: skip.
+	CHECK (wintest_input_type_text (e, "999", WINTEST_INPUT_MODE_MESSAGES, true) == 0);
+	wchar_t buf[16] = { 0 };
+	for (int i = 0; i < 60; i++) {
+		MSG m;
+		while (PeekMessageW (&m, NULL, 0, 0, PM_REMOVE)) {
+			TranslateMessage (&m);
+			DispatchMessageW (&m);
+		}
+		GetWindowTextW (e, buf, (int) WINTEST_COUNTOF (buf));
+		if (wcscmp (buf, L"999") == 0) break;
+		Sleep (5);
+	}
+	CHECK (wcscmp (buf, L"999") == 0);
+	DestroyWindow (e);
+}
+
 int
 main (void)
 {
@@ -242,6 +270,7 @@ main (void)
 	test_unknown ();
 	test_typed_chars ();
 	test_descendant_walk ();
+	test_replace ();
 	if (fails) {
 		fprintf (stderr, "test_input: %d failure(s)\n", fails);
 		return 1;

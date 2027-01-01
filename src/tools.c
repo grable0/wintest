@@ -1000,6 +1000,10 @@ struct wintest_input_job {
 	//NOTE: run_input so the agent is told instead of getting a bare "ok".
 	const char* frame;
 	enum { MOVE, CLICK, DRAG, SCROLL, TYPE, KEYS } kind;
+	//NOTE: after kind so the positional initialisers in the *_call handlers keep
+	//NOTE: their meaning; the TYPE handler sets replace by name (the init value
+	//NOTE: is the default).
+	bool replace;			// TYPE: select an edit's content before typing
 };
 
 
@@ -1022,7 +1026,7 @@ wintest_input_run (void* a)
 		case DRAG:   return wintest_input_drag (j->hwnd, j->x, j->y, j->x2, j->y2, j->button,
 							j->duration_ms, j->mode);
 		case SCROLL: return wintest_input_scroll (j->hwnd, j->delta, j->mode);
-		case TYPE:   return wintest_input_type_text (j->hwnd, j->text, j->mode);
+		case TYPE:   return wintest_input_type_text (j->hwnd, j->text, j->mode, j->replace);
 		case KEYS:   return wintest_input_press_keys (j->hwnd, (const char* const*) j->keys.v,
 							      j->keys.n, j->hold_ms, j->mode);
 	}
@@ -1173,7 +1177,7 @@ mouse_move_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int y = get_i32 (tool, ucbr, "y", 0);
 	if (x == INT32_MIN || y == INT32_MIN) return;
 	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
-				       { NULL, 0, 0 }, NULL, MOVE };
+				       { NULL, 0, 0 }, NULL, MOVE, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
 	run_input (&j, ucbr, "mouse_move");
@@ -1193,7 +1197,7 @@ mouse_click_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int clicks = get_i32 (tool, ucbr, "clicks", 1);
 	if (clicks == INT32_MIN) return;
 	struct wintest_input_job j = { hwnd, x, y, 0, 0, { 0 }, clicks, 0, 0, 0, 0, NULL,
-				       { NULL, 0, 0 }, NULL, CLICK };
+				       { NULL, 0, 0 }, NULL, CLICK, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
 	snprintf (j.button, sizeof j.button, "%s", button);
@@ -1216,7 +1220,7 @@ mouse_drag_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	int duration_ms = get_i32 (tool, ucbr, "duration_ms", 300);
 	if (duration_ms == INT32_MIN) return;
 	struct wintest_input_job j = { hwnd, x1, y1, x2, y2, { 0 }, 1, duration_ms, 0, 0, 0, NULL,
-				       { NULL, 0, 0 }, NULL, DRAG };
+				       { NULL, 0, 0 }, NULL, DRAG, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
 	snprintf (j.button, sizeof j.button, "%s", button);
@@ -1245,7 +1249,7 @@ mouse_scroll_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 		textf (ucbr, "mouse_scroll: delta was clamped to %d notches — one wheel "
 		      "message carries no more", WINTEST_WHEEL_MAX);
 	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, delta, 0, NULL,
-				       { NULL, 0, 0 }, NULL, SCROLL };
+				       { NULL, 0, 0 }, NULL, SCROLL, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
 	run_input (&j, ucbr, "mouse_scroll");
@@ -1264,9 +1268,16 @@ type_text_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	//NOTE (see dup_str), and two static buffers would mix two calls' text.
 	if (!get_str (tool, ucbr, "text", buf, sizeof buf, true)) return;
 	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
-				       { NULL, 0, 0 }, NULL, TYPE };
+				       { NULL, 0, 0 }, NULL, TYPE, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
+	int replace = get_i32 (tool, ucbr, "replace", 0);
+	if (replace == INT32_MIN) return;
+	if (replace != 0 && replace != 1) {
+		errf (ucbr, "'replace' must be 0 or 1");
+		return;
+	}
+	j.replace = (bool) replace;
 	j.text = dup_str (buf);
 	if (!j.text) {
 		errf (ucbr, "out of memory");
@@ -1284,7 +1295,7 @@ press_keys_call (const mcpc_tool_t* tool, mcpc_ucbr_t* ucbr)
 	HWND hwnd = touch_hwnd (get_hwnd (tool, ucbr));
 	if (!hwnd) return;
 	struct wintest_input_job j = { hwnd, 0, 0, 0, 0, { 0 }, 1, 0, 0, 0, 0, NULL,
-				       { NULL, 0, 0 }, NULL, KEYS };
+				       { NULL, 0, 0 }, NULL, KEYS, 0 };
 	j.mode = get_mode (tool, ucbr);
 	if (j.mode == INT32_MIN) return;
 	if (!parse_str_array (tool, ucbr, "keys", &j.keys)) return;
@@ -3653,6 +3664,10 @@ static const struct wintest_tprop type_props[] = {
 	HWND_PROP,
 	P_S ("text", "UTF-8 text to type. One call types 4095 characters at most; a "
 		     "longer text is refused, so send it in parts."),
+	P_IO ("replace", "1 = select the target's whole content first, so the text replaces "
+			 "it; 0 (default) = type at the caret, appending to it. Only an edit "
+			 "replaces; on any other target it is ignored. Use it for a field that "
+			 "already holds a value you want to overwrite."),
 	MODE_PROP,
 };
 

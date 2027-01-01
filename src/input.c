@@ -793,7 +793,7 @@ wintest_input_scroll (HWND hwnd, int delta, int mode)
 
 
 int
-wintest_input_type_text (HWND hwnd, const char* text, int mode)
+wintest_input_type_text (HWND hwnd, const char* text, int mode, bool replace)
 {
 	if (!text || !*text) return 0;
 	wchar_t wbuf[WINTEST_TYPE_CHARS];
@@ -814,6 +814,20 @@ wintest_input_type_text (HWND hwnd, const char* text, int mode)
 	int wn = MultiByteToWideChar (CP_UTF8, 0, text, -1, wbuf, (int) WINTEST_COUNTOF (wbuf));
 	if (wn <= 0) return -1;
 	HWND target = wintest_key_target (hwnd);
+	if (replace) {
+		//NOTE: select the whole content first so the characters that follow
+		//NOTE: replace it instead of appending at the caret. A control that
+		//NOTE: validates what it ends up holding (a dialog's numeric field)
+		//NOTE: refuses "120" plus a typed "199" — "120199" does not parse —
+		//NOTE: and restores the old value, while "199" on its own is fine.
+		//NOTE: Only an edit replaces; on any other target this is a no-op.
+		wchar_t cls[64];
+		bool edit = false;
+		if (GetClassNameW (target, cls, (int) WINTEST_COUNTOF (cls)) > 0)
+			edit = _wcsicmp (cls, L"EDIT") == 0
+			    || _wcsnicmp (cls, L"RICHEDIT", 8) == 0;
+		if (edit) SendMessageW (target, EM_SETSEL, (WPARAM) 0, (LPARAM) -1);
+	}
 	for (int i = 0; i < wn - 1; i++) {
 		//NOTE: a character outside the BMP (an emoji, most of CJK extension B)
 		//NOTE: is two wchar_t — a high surrogate and a low one — and they go

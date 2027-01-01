@@ -838,7 +838,7 @@ extern int wintest_input_scroll (HWND hwnd, int delta, int mode);	// positive = 
 // One type_text call types this many UTF-16 units at most; a longer text is
 // refused whole (wintest_input_type_text returns -2) rather than typed half.
 #define WINTEST_TYPE_CHARS	4096
-extern int wintest_input_type_text (HWND hwnd, const char* text, int mode);	// UTF-8
+extern int wintest_input_type_text (HWND hwnd, const char* text, int mode, bool replace);	// UTF-8
 // Chord: press all keys in order, hold them hold_ms, release in reverse. Key
 // names: modifier and special names (ctrl, alt, shift, win, enter, esc, tab,
 // space, backspace, delete, insert, home, end, pgup, pgdn, arrows, f1..f24) or
